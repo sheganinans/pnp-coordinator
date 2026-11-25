@@ -9,7 +9,7 @@ import tempfile
 import time
 
 import desk
-from brief import receipt_fields
+from brief import add_frontier_note_argument, receipt_fields
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / '.workdir'
@@ -32,7 +32,7 @@ def current_receipt(gap):
         return receipt, posted, token
 
 
-def prepare(gap, ref, evidence):
+def prepare(gap, ref, evidence, frontier_notes=()):
     receipt, posted, token = current_receipt(gap)
     runs = WORK / 'runs'
     runs.mkdir(parents=True, exist_ok=True)
@@ -59,6 +59,8 @@ def prepare(gap, ref, evidence):
             command = [sys.executable, ROOT / 'brief.py', '--checkout', BASE, '--ref', ref, '--receipt', receipt]
             if evidence is not None:
                 command.extend(['--evidence', evidence])
+            for note_id in frontier_notes:
+                command.extend(['--frontier-note', str(note_id)])
             with (run / 'brief.md').open('wb') as out:
                 subprocess.run(command, stdout=out, check=True)
         _, _, current_token = current_receipt(gap)
@@ -79,12 +81,13 @@ def main():
     parser.add_argument('gap', help='one exact gap from desk.py status:undispatched')
     parser.add_argument('--ref', help='exact accepted SHA from proof.sh fetch; omit to fetch it now')
     parser.add_argument('--evidence', type=Path, help='one operator-reviewed reoffer note for brief.py')
+    add_frontier_note_argument(parser)
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if not desk.valid_gap(args.gap):
             raise ValueError('invalid gap ID')
-        result = prepare(args.gap, args.ref, args.evidence)
+        result = prepare(args.gap, args.ref, args.evidence, args.frontier_note)
     except subprocess.CalledProcessError as exc:
         parser.exit(1, f'prepare: prerequisite command failed (exit {exc.returncode})\n')
     except (desk.DeskError, OSError, ValueError, KeyError) as exc:

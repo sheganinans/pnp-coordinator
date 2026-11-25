@@ -11,6 +11,7 @@ import time
 from brief import UUID
 from frontier import DEFAULT, encode, evidence_row, get, journal
 from frontier_prs import summarize as summarize_prs
+from frontier_resume import LANES, small_json
 
 REPO = Path(__file__).resolve().parent
 MODEL = 'openai-codex/gpt-6.2-sol'
@@ -136,9 +137,13 @@ def next_batch(root, cursor, kind):
                 else evidence_row(row) for row in rows]
 
 
+def batch_name(rows):
+    return f"{rows[0]['kind']}-{rows[0]['seq']}-{rows[-1]['seq']}"
+
+
 def run_batch(rows):
     kind = rows[0]['kind']
-    batch = f"{kind}-{rows[0]['seq']}-{rows[-1]['seq']}"
+    batch = batch_name(rows)
     attempt = DEFAULT / 'attempts' / batch
     if (attempt / 'complete.json').is_file():
         completed = json.loads(bounded(attempt / 'complete.json', 2048))
@@ -175,30 +180,64 @@ def emit(report):
         print('frontier significant ' + encode(report), flush=True)
 
 
+def reconcile_activity(root, state, cursors):
+    blocked = set()
+    for kind in LANES:
+        activity = root / f'analysis-{kind}.json'
+        saved = small_json(activity, 2048)
+        if not saved:
+            continue
+        pending = saved[0]
+        first, last = pending['first'], pending['last']
+        name = f'{kind}-{first}-{last}'
+        if type(first) is not int or type(last) is not int or not 0 < first <= last:
+            raise ValueError('invalid interrupted analysis range')
+        path = root / 'attempts' / name
+        if last <= cursors[kind] or (path / 'complete.json').is_file():
+            cursors[kind] = max(last, cursors[kind])
+            save(state, cursors)
+        elif path.exists() or (
+            (luna := path.with_name(name + '-luna')).exists() and not (luna / 'reports.json').is_file()
+        ):
+            # An ambiguous native call must not be replayed even if new evidence
+            # has since changed the next batch range.
+            blocked.add(kind)
+            save(activity, {**pending, 'phase': 'needs-reconciliation'})
+            print(f'frontier analyst fault {kind} {first} {last}', flush=True)
+            continue
+        activity.unlink()
+    return blocked
+
+
 def watch():
     DEFAULT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (DEFAULT / 'analyst.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = DEFAULT / 'analysis-cursor.json'
         cursors = json.loads(bounded(state, 2048)) if state.exists() else {'accepted': 0, 'advisory': 0}
-        blocked = set()
+        blocked = reconcile_activity(DEFAULT, state, cursors)
         print('frontier analyst ready', flush=True)
         while True:
-            for kind in ('accepted', 'advisory'):
+            for kind in LANES:
                 if kind in blocked:
                     continue
                 rows = next_batch(DEFAULT, cursors[kind], kind)
                 if not rows:
                     continue
+                activity = DEFAULT / f'analysis-{kind}.json'
+                pending = {'attempt': batch_name(rows), 'first': rows[0]['seq'], 'last': rows[-1]['seq']}
+                save(activity, {**pending, 'phase': 'in-flight'})
                 try:
                     report = run_batch(rows)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     # Preserve the interrupted attempt without blocking the other source.
                     blocked.add(kind)
+                    save(activity, {**pending, 'phase': 'needs-reconciliation'})
                     print(f"frontier analyst fault {kind} {rows[0]['seq']} {rows[-1]['seq']}", flush=True)
                     continue
                 cursors[kind] = rows[-1]['seq']
                 save(state, cursors)
+                activity.unlink()
                 emit(report)
             time.sleep(180)
 

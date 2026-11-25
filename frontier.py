@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import frontier_sources as sources
 from brief import UUID
+from frontier_resume import DISPOSITIONS, resume as resume_frontier, review as review_alert
 from frontier_catalog import build as build_catalog, git_history, query as query_catalog
 
 WORK = Path(__file__).resolve().parent / '.workdir'
@@ -38,6 +39,9 @@ CREATE TABLE IF NOT EXISTS note (
     evidence TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS core_note (
     note INTEGER PRIMARY KEY REFERENCES note(id), pin TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS alert_review (
+    attempt TEXT NOT NULL, revision TEXT NOT NULL, disposition TEXT NOT NULL, reviewed INTEGER NOT NULL,
+    PRIMARY KEY (attempt, revision));
 '''
 
 
@@ -316,6 +320,12 @@ def main():
     sub.add_parser('watch', help='supervised collector; keep proofs and desk untouched')
     sub.add_parser('scan', help='collect once without notifying or launching a model')
     sub.add_parser('status', help='read source freshness and unreviewed count')
+    resume = sub.add_parser('resume', help='read bounded compaction state and unread saved alerts')
+    resume.add_argument('--limit', type=int, choices=range(1, 9), metavar='1..8', default=4)
+    review = sub.add_parser('alert-review', help='mark this exact saved push reviewed by Main')
+    review.add_argument('attempt')
+    review.add_argument('revision')
+    review.add_argument('disposition', choices=DISPOSITIONS)
     peek = sub.add_parser('inbox', help='read a bounded page of current unreviewed evidence')
     peek.add_argument('--limit', type=int, choices=range(1, 33), metavar='1..32', default=16)
     focus = sub.add_parser('targets', help='set the public gap IDs to prioritize; no desk reads')
@@ -371,6 +381,9 @@ def main():
             with journal(root, write=True) as db:
                 print(encode({'note': record(db, root, args.title, args.file, args.observation, args.source,
                                              core=args.core)}))
+        elif args.command == 'alert-review':
+            with journal(root, write=True) as db:
+                review_alert(root, db, args.attempt, args.revision, args.disposition)
         elif args.command == 'targets':
             if len(args.gaps) > 32 or any(not GAP.fullmatch(gap) or len(gap) > 160 for gap in args.gaps):
                 raise ValueError('expected at most 32 canonical public gap IDs')
@@ -389,7 +402,11 @@ def main():
                 print(encode({'state': 'standby', 'pending': 0}))
             else:
                 with journal(root) as db:
-                    print(encode(inbox(db, args.limit) if args.command == 'inbox' else summary(db)))
+                    if args.command == 'resume':
+                        result = resume_frontier(root, db, summary(db), args.limit)
+                    else:
+                        result = inbox(db, args.limit) if args.command == 'inbox' else summary(db)
+                    print(encode(result))
     except BlockingIOError:
         parser.exit(1, 'frontier: a collector already owns this state\n')
     except (sources.SourceError, OSError, sqlite3.Error, ValueError) as exc:

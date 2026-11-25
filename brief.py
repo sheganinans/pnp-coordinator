@@ -16,6 +16,7 @@ import sys
 OUTSIDE = "lean/PEqualNP/Outside/"
 STEM = r"L_[a-z0-9_]{1,160}"
 UUID = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Don't let ubiquitous imports, binder names, or elementary types select an exemplar.
 STOP = set("""theorem lemma by fun forall exists let have show from in if then else
     match with true false True False Prop Type Nat Int Bool Fin List Set Finset
@@ -47,6 +48,21 @@ def family_signature(text):
 
 class BriefError(ValueError):
     pass
+
+
+class _SelectFrontierNote(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        selected = getattr(namespace, self.dest)
+        if len(selected) == 3:
+            raise argparse.ArgumentError(self, "select at most three reviewed notes")
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) >= 2**63:
+            raise argparse.ArgumentError(self, "expected a positive decimal SQLite note ID")
+        setattr(namespace, self.dest, (*selected, int(value)))
+
+
+def add_frontier_note_argument(parser):
+    parser.add_argument("--frontier-note", action=_SelectFrontierNote, default=(), metavar="ID",
+                        help="include a reviewed frontier note by numeric ID (repeat up to three times)")
 
 
 def digest(data):
@@ -131,7 +147,7 @@ def inspect_blob(path, data, posted):
                    family_signature(signature))
 
 
-def snapshot(checkout, ref, gap):
+def snapshot(checkout, ref, gap, note_paths=()):
     # Read only Git objects; disable promisor fetching and replacement refs even in partial clones.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
@@ -152,18 +168,22 @@ def snapshot(checkout, ref, gap):
     posted = " ".join(gap["statement"].split())
     already_present = False
     examples = []
+    note_blobs = {}
     with subprocess.Popen(git + ["cat-file", "--batch"], env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
         try:
             for entry in tree.split(b"\0"):
                 if not entry:
                     continue
                 meta, filename = entry.split(b"\t", 1)
                 path = os.fsdecode(filename)
+                mode, kind, oid = meta.split()
+                if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
+                    note_blobs[path] = oid.decode("ascii")
                 if path == gap["file"]:
                     already_present = True
                     continue
-                mode, kind, oid = meta.split()
                 if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
                     continue
                 proc.stdin.write(oid + b"\n")
@@ -181,7 +201,7 @@ def snapshot(checkout, ref, gap):
             proc.stdin.close()
         if proc.wait() != 0:
             raise BriefError("cannot read pinned proof corpus")
-    return commit, already_present, examples
+    return commit, already_present, examples, note_blobs
 
 
 def leads(examples, statement):
@@ -214,10 +234,89 @@ def leads(examples, statement):
     return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
 
 
+@dataclass(frozen=True)
+class _FrontierNote:
+    title: str
+    text: str
+    anchors: tuple[tuple[str, str, str], ...]
+
+
+def _reviewed_notes(ids, secret):
+    # The frontier writer imports this module. Neither that import nor the
+    # journal is needed for an ordinary brief.
+    from contextlib import closing
+    import sqlite3
+    from frontier import DEFAULT, SHA, sources
+
+    selected = {}
+    try:
+        path = DEFAULT / "frontier.sqlite3"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            placeholders = ",".join("?" for _ in ids)
+            rows = db.execute(
+                f"SELECT id,title,text,evidence FROM note WHERE id IN ({placeholders}) "
+                "AND length(CAST(title AS BLOB))<=560 AND length(CAST(text AS BLOB))<=8192 "
+                "AND length(CAST(evidence AS BLOB))<=8192", ids,
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return selected
+
+    for note_id, title, text, encoded in rows:
+        if not all(isinstance(value, str) and value.strip() for value in (title, text, encoded)):
+            continue
+        rendered = title + "\n\n" + text
+        if len(rendered.encode("utf-8")) > 3072 or secret in rendered or UUID.search(rendered) or CONTROL.search(rendered):
+            continue
+        try:
+            evidence = json.loads(encoded)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(evidence, list) or not 1 <= len(evidence) <= 8:
+            continue
+        anchors = []
+        for entry in evidence:
+            if not isinstance(entry, dict) or entry.get("kind") != "accepted":
+                break
+            pin, path, blob = (entry.get(key) for key in ("tip", "path", "blob"))
+            if (not all(isinstance(oid, str) and oid != "0" * 40 and SHA.fullmatch(oid) for oid in (pin, blob))
+                    or not isinstance(path, str) or not sources.is_proof_path(path)):
+                break
+            anchors.append((pin, path, blob))
+        else:
+            # Free-form notes can mix claims from multiple sources. Do not
+            # drop an advisory citation and then present the prose as accepted-backed.
+            selected[note_id] = _FrontierNote(title, text, tuple(dict.fromkeys(anchors)))
+    return selected
+
+
+def _frontier_section(ids, notes, blobs):
+    sections = [
+        "## Operator-selected reviewed frontier notes",
+        "Reference only: these are transfer leads, not proofs or additional lease hypotheses. "
+        "Recheck the first applicability premise and scope against the posted statement. "
+        "Matching source bytes at this proof pin do not verify the argument or its dependencies.",
+    ]
+    for note_id in ids:
+        note = notes.get(note_id)
+        if note is None:
+            sections.append(f"- Frontier note {note_id}: unavailable (no eligible local reviewed note).")
+            continue
+        if any(blobs.get(path) != blob for _, path, blob in note.anchors):
+            sections.append(f"- Frontier note {note_id}: unavailable (source missing or changed at this proof pin).")
+            continue
+        anchors = "\n".join(f"- Accepted pin `{pin}`; path `{path}`; blob `{blob}`."
+                            for pin, path, blob in note.anchors)
+        sections.extend([f"### Frontier note {note_id}\n{anchors}", fence(note.title + "\n\n" + note.text)])
+    return sections
+
+
 def brief(args):
     gap, secret = receipt_fields(args.receipt)
     statement = gap["statement"]
-    commit, present, examples = snapshot(args.checkout, args.ref, gap)
+    note_ids = tuple(dict.fromkeys(args.frontier_note))
+    notes = _reviewed_notes(note_ids, secret) if note_ids else {}
+    note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
+    commit, present, examples, note_blobs = snapshot(args.checkout, args.ref, gap, note_paths)
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
                 f"Proof repository snapshot: `{commit}`",
                 "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
@@ -245,17 +344,25 @@ def brief(args):
             raise BriefError("evidence exceeds 64 KiB; select a shorter credential-free note")
         sections.extend(["## Operator-selected prior evidence (not independently verified)",
                          "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
+    if note_ids:
+        sections.extend(_frontier_section(note_ids, notes, note_blobs))
     sections.extend(["## Nearby proofs to inspect",
                      "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
                      "Read a lead with `git show COMMIT:PATH` (omit the line number). Find the first differing hypothesis and replay the certificate, witness or transfer argument before formalizing. Record the source commit/path, changed parameters, passed checks and uncovered cases. A similar statement does not authorize copying proof bytes or importing its module.",
+                     "## Optional frontier lookup",
+                     "If mounted, `frontier_lookup` is read-only. For `catalog` and `commits`, use the exact proof "
+                     f"pin `{commit}`, not a newer default. Continue without it if unavailable or unindexed; never "
+                     "delay proof work for a lookup or summarizer, or request a new summary. When delegating, give "
+                     "specialists only the relevant reviewed excerpt with its provenance, first premise and scope "
+                     "limits by default, not the lookup tool.",
                      "## Return condition",
                      "Work in assigned scratch only. Keep the posted statement unchanged and follow the pinned `CONTRIBUTING.md`. From the proof tree’s `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the coordinator-supplied environment and absolute candidate path. A successful build is not submission acceptance.",
                      "Return the candidate file, command and actual result, or the precise failed claim, evidence limits and next discriminating check. Do not take desk or submission actions."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
-    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", result):
+    if CONTROL.search(result):
         raise BriefError("selected material contains control characters; no brief emitted")
     return result
 
@@ -266,6 +373,7 @@ def main():
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
+    add_frontier_note_argument(parser)
     try:
         result = brief(parser.parse_args()).encode("utf-8")
     except BriefError as exc:

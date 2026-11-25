@@ -1,4 +1,5 @@
 """Replay the public frontier offline through the production Git and journal readers."""
+from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -10,9 +11,11 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import brief
 import frontier
 import frontier_analyze
 import frontier_prs
+import frontier_read
 import frontier_sources as sources
 
 
@@ -181,6 +184,67 @@ class FrontierReplay(unittest.TestCase):
             current, original = frontier.history(db, 'L-meta-101', None, 8)['observations']
         self.assertEqual(current, accepted)
         self.assert_identity(original, current=False, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
+
+    def test_cold_resume_and_worker_lookup_do_not_need_a_model_session(self):
+        pin, blobs = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
+        self.pr_unavailable = True
+        self.scan()
+        self.command('bootstrap')
+        method = self.root / 'reviewed.txt'
+        method.write_text('Transfer only when the target is closed and its proposition is True.', encoding='utf-8')
+        result = json.loads(self.command('record', 'Closed proposition method', method,
+                                         '--core', '--source', f'{pin}:{ALPHA}'))
+        self.command('bootstrap', '--caught-up')
+        attempt = 'accepted-1-1'
+        directory = self.root / 'attempts' / attempt
+        directory.mkdir(parents=True)
+        update = directory / 'parent-update.json'
+        report = {'attempt': attempt, 'headline': 'Known proof', 'impact': 'Check the exact proposition first.'}
+        update.write_text(json.dumps(report))
+        state = self.root / 'analysis-cursor.json'
+        state.write_text('{"accepted":1,"advisory":0}')
+        (self.root / 'analysis-advisory.json').write_text(
+            '{"phase":"in-flight","attempt":"advisory-2-2","first":2,"last":2}')
+
+        # Fresh commands and the actual child-process reader, without starting Sol.
+        cli = ['python3', str(frontier.WORK.parent / 'frontier.py'), '--state-dir', str(self.root)]
+        def cold_resume():
+            return json.loads(subprocess.check_output(cli + ['resume', '--limit', '1']))
+
+        resumed = cold_resume()
+        saved, = resumed['unread_alerts']
+        self.assertEqual(resumed['core']['pin'], pin)
+        self.assertEqual(resumed['analysis_cursors']['accepted'], 1)
+        self.assertEqual(resumed['analysis_activity']['advisory']['attempt'], 'advisory-2-2')
+        self.assertEqual(resumed['sources']['advisory']['status'], 'unavailable')
+        self.assertEqual(saved['attempt'], attempt)
+        page = frontier_read.read_page(self.root, 'catalog', 'L-meta-101', pin=pin)
+        self.assertEqual(page['pin'], pin)
+        self.assertEqual([(row['path'], row['blob']) for row in page['rows']], [(ALPHA, blobs[ALPHA])])
+
+        receipt = self.root / 'operator-only.json'
+        token = 'fixture-token-not-in-brief'
+        receipt.write_text(json.dumps({'lease': {'id': token}, 'gap': {
+            'id': 'L-meta-102', 'module': 'PEqualNP.Outside.L_meta_102', 'file': BETA,
+            'statement': 'True', 'imports': [],
+        }}))
+        args = Namespace(receipt=receipt, checkout=self.store, ref=pin, evidence=None,
+                         frontier_note=(result['note'],))
+        with patch.object(frontier, 'DEFAULT', self.root):
+            handoff = brief.brief(args)
+            self.assertIn(method.read_text(), handoff)
+            self.assertIn(blobs[ALPHA], handoff)
+            self.assertNotIn(token, handoff)
+            args.ref, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := True.intro\n'})
+            stale = brief.brief(args)
+        self.assertNotIn(method.read_text(), stale)
+        self.assertIn('source missing or changed at this proof pin', stale)
+
+        subprocess.run(cli + ['alert-review', attempt, saved['revision'], 'retained'], check=True)
+        self.assertEqual(cold_resume()['unread_alerts'], [])
+        update.write_text(json.dumps({**report, 'impact': 'The alert now calls for a different check.'}))
+        self.command('alert-review', attempt, saved['revision'], 'applied', exit_code=1)
+        self.assertNotEqual(cold_resume()['unread_alerts'][0]['revision'], saved['revision'])
 
     def test_bootstrap_core_and_incremental_catalog_are_separately_retrievable(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'

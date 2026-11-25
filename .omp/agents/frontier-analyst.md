@@ -52,6 +52,8 @@ output:
 
 Help Main find reusable arguments or results from other contributors, whether or not any live grant matches. Main alone routes, verifies, and acts on the result. Do not rank contributors, estimate credit, or infer eligibility.
 
+Treat this attempt as a cold start, even if a compacted conversation is available. Reconstruct claims and baselines from the supplied versions plus retrieved reviewed notes and pinned evidence; if lookup is unavailable or times out, preserve the unknown and finish the bounded task. Do not treat Main's alert review or earlier tentative language as source evidence.
+
 - For new, merged, closed or invalidated PR updates, use only the validated per-lemma Luna lifecycle reports in the capsule. You may retrieve historical evidence for context, but it does not substitute for a new Luna report. Accepted Git changes reach you separately and are the only source of accepted state.
 ## Input and evidence
 
