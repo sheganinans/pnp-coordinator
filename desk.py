@@ -52,7 +52,7 @@ BACKOFF = 180
 CAPACITY = 5
 BEAT_INTERVAL = 600
 STANDARD_EMPTY_WAIT = 300
-FAST_EMPTY_WAIT = 15
+FAST_EMPTY_WAIT = 5
 FAST_EMPTY = f"empty ({FAST_EMPTY_WAIT}-second retry)"
 # Observed empty intake backoff plus one request allowance.
 INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
@@ -556,10 +556,12 @@ def _schedule(work, clock, transport, sleep):
                 if reported.get(gap) != alerts[gap]:
                     print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
             reported = alerts
-            if _schedule_plan(state, now).action is None:
+            plan = _schedule_plan(state, now)
+            if plan.action is None:
                 # State can change on arm/disarm, renewal, recovery or release.
                 # Recheck locally without holding the writer while asleep.
-                sleep(2)
+                delay = 2.0 if plan.reconsider_at is None else min(2.0, plan.reconsider_at - now)
+                sleep(delay if delay > 0 else 2.0)
                 continue
             with writer(work, blocking=True) as db:
                 a = authority(work)
