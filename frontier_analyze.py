@@ -66,8 +66,8 @@ def verify_route(path):
                 tools = set(row.get('tools') or ())
                 if (row.get('agent') != 'frontier-analyst' or row.get('resolvedModel') != MODEL
                         or row.get('spawns') != 'frontier-specialist' or row.get('mountedTools') != []
-                        or tools - {'task', 'wait', 'yield', 'frontier_lookup'}
-                        or not {'task', 'yield', 'frontier_lookup'} <= tools):
+                        or tools - {'task', 'wait', 'yield', 'frontier_lookup', 'frontier_grant'}
+                        or not {'task', 'yield', 'frontier_lookup', 'frontier_grant'} <= tools):
                     raise ValueError('unexpected effective frontier role; review the retained session')
                 observed = True
             if row.get('type') == 'model_change' and (row.get('model') != MODEL or row.get('resolvedModelIsFallback')):
@@ -88,7 +88,7 @@ def analyze(batch, attempt, capsule, *, scope=None):
                                       encoding='utf-8')
     prompt = (
         f'Initialize Python eval with `%load frontier_tools.py`. Use native task exactly once with agent '
-        f'`frontier-analyst`, name `{AGENT}`, tools `["frontier_lookup"]`. Tell it to use batch_id '
+        f'`frontier-analyst`, name `{AGENT}`, tools `["frontier_lookup","frontier_grant"]`. Tell it to use batch_id '
         f'`{batch}`, attempt_id `{attempt}`. Pass the capsule below as context and ask it to '
         'answer the question in the capsule. Wait for the native structured result. Do not '
         'substitute your own interpretation, edit files, use network tools, or start other work.'

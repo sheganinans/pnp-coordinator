@@ -1,6 +1,7 @@
 """Load in an authorized Python eval with `%load frontier_tools.py`; mount by exact name."""
 from frontier import DEFAULT as _frontier_root
 from frontier_read import read_page as _read_page
+from frontier_read import read_grant as _read_grant
 
 
 @tool  # type: ignore[name-defined]  # omp's Python eval prelude registers this capability.
@@ -12,3 +13,13 @@ def frontier_lookup(view: str, key: str, cursor: str = '', pin: str = '') -> dic
     This tool does not call a model, access a network, or write frontier state.
     """
     return _read_page(_frontier_root, view, key, cursor, pin)
+
+
+@tool  # type: ignore[name-defined]
+def frontier_grant(gap: str) -> dict:
+    """Sol-only: read one exact gap's prepared theorem context (not lease status).
+
+    Use a canonical gap ID from the current question or evidence. A missing projection
+    means unavailable; do not infer lease activity, eligibility, or proof acceptance.
+    """
+    return _read_grant(_frontier_root, gap)

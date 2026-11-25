@@ -10,6 +10,7 @@ import time
 
 import desk
 from brief import add_frontier_note_argument, receipt_fields
+from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / '.workdir'
@@ -70,6 +71,11 @@ def prepare(gap, ref, evidence, frontier_notes=()):
                         '[Race preflight](race-dispatch.json).\n\n' + (
                             'Exact assigned path is already present; reconcile, do not dispatch.\n' if present else
                             '[Exact brief](brief.md), `tree/`, `scratch/`. Prepared; lead not yet dispatched.\n'))
+        if not present:
+            try:
+                prepare_frontier_grant(WORK / 'frontier', posted, ref, token)
+            except (OSError, ValueError):
+                print('prepare: optional frontier grant context unavailable', file=sys.stderr)
     except (OSError, ValueError, desk.DeskError, subprocess.SubprocessError):
         print(f'prepare: incomplete run retained at {run}', file=sys.stderr)
         raise

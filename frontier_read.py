@@ -27,6 +27,14 @@ def _child_page(root: str, view: str, key: str, cursor: str, pin: str) -> bytes:
     from frontier import encode, lookup
 
     try:
+        if view == 'prepared-grant':
+            from frontier_grants import lookup as lookup_grant
+            grant = lookup_grant(Path(root).absolute(), key)
+            page = {'grant': grant} if grant is not None else _unavailable('source', 'no prepared grant context')
+            payload = encode(page).encode('ascii')
+            if len(payload) <= _MAX_BYTES:
+                return payload
+            return encode(_unavailable('oversize', 'prepared grant exceeds the local page cap')).encode('ascii')
         for limit in (8, 4, 2, 1):
             page = lookup(Path(root).absolute(), view, key, cursor, pin, limit)
             if 'state' in page:
@@ -70,10 +78,21 @@ def _stop(proc: subprocess.Popen, deadline: float) -> None:
 
 def read_page(root: Path | str, view: str, key: str, cursor: str = '', pin: str = '') -> dict:
     """Replay an allowlisted lookup under one 1.5-second budget and a 16 KiB JSON cap."""
+    if view not in _VIEWS:
+        return _unavailable('invalid', 'invalid frontier view')
+    return _read(root, view, key, cursor, pin)
+
+
+def read_grant(root: Path | str, gap: str) -> dict:
+    """Read a Sol-only, exact target projection under the existing local deadline."""
+    return _read(root, 'prepared-grant', gap, '', '')
+
+
+def _read(root, view, key, cursor, pin):
     deadline = monotonic() + _WALL_SECONDS
-    if view not in _VIEWS or any(not isinstance(value, str) or len(value) > bound or '\0' in value
-                                for value, bound in ((key, 240), (cursor, 240), (pin, 40))):
-        return _unavailable('invalid', 'invalid frontier view or selector')
+    if any(not isinstance(value, str) or len(value) > bound or '\0' in value
+           for value, bound in ((key, 240), (cursor, 240), (pin, 40))):
+        return _unavailable('invalid', 'invalid local frontier selector')
 
     try:
         proc = subprocess.Popen(

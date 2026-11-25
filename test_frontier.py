@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import brief
 import frontier
 import frontier_analyze
+import frontier_grants
 import frontier_prs
 import frontier_read
 import frontier_sources as sources
@@ -184,6 +185,26 @@ class FrontierReplay(unittest.TestCase):
             current, original = frontier.history(db, 'L-meta-101', None, 8)['observations']
         self.assertEqual(current, accepted)
         self.assert_identity(original, current=False, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
+
+    def test_only_sol_lookup_can_read_prepared_grant_fields(self):
+        pin, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
+        with frontier.journal(self.root, write=True):
+            pass
+        token = 'private-test-receipt-token'
+        posted = {'id': 'L-meta-101', 'module': 'PEqualNP.Outside.L_meta_101', 'file': ALPHA,
+                  'kind': 'refute', 'statement': '∀ n : Nat, n = n', 'imports': ['PEqualNP.Defs'],
+                  'level': 'hard', 'lease': token, 'sketch': RAW, 'search_assignment': {'shard': 9}}
+        self.assertTrue(frontier_grants.publish(self.root, posted, pin, token))
+        projection = frontier_read.read_grant(self.root, posted['id'])['grant']
+        self.assertEqual((projection['kind'], projection['statement'], projection['proof_pin']),
+                         ('refute', posted['statement'], pin))
+        self.assertEqual(projection['source'], 'prepared-posted-target-not-lease-status')
+        self.assertNotIn(token, json.dumps(projection))
+        self.assertNotIn(RAW, json.dumps(projection))
+        self.assertFalse(set(projection) & {'lease', 'sketch', 'search_assignment', 'receipt', 'expiry'})
+        self.assertEqual(frontier_read.read_page(self.root, 'prepared-grant', posted['id'])['reason'], 'invalid')
+        self.assertEqual(frontier_read.read_grant(self.root, '../operator-only')['state'], 'unavailable')
+        self.assertFalse(frontier_grants.publish(self.root, {**posted, 'statement': 'True -- ' + token}, pin, token))
 
     def test_cold_resume_and_worker_lookup_do_not_need_a_model_session(self):
         pin, blobs = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
