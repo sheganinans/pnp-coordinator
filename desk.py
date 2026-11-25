@@ -51,8 +51,10 @@ SPACING = 5
 BACKOFF = 180
 CAPACITY = 5
 BEAT_INTERVAL = 600
+STANDARD_EMPTY_WAIT = 300
+TRIAL_EMPTY = "empty (five-poller trial)"
 # Observed empty intake backoff plus one request allowance.
-INTAKE_BACKOFF_RESERVE = 300 + 30
+INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -318,19 +320,27 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def finish(db, req, reply, received, a, now, evidence=None):
+def finish(db, req, reply, received, a, now, evidence=None, *, trial_empty=False):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
         floor = response_floor(reply, received, BACKOFF if outcome in ("empty", "rate_limited", "already_held") else SPACING)
         # A recovered reply must never shorten the original persisted retry floor.
-        if evidence is not None or req["status"] is not None:
+        recovering = evidence is not None or req["status"] is not None
+        if recovering:
             floor = max(floor, req["floor"])
+        shortened = False
+        if (trial_empty and not recovering and outcome == "empty"
+                and reply.status == 200 and reply.retry_after is None):
+            body = response_object(reply.body)
+            if body is not None and body.get("retry_after_s") == STANDARD_EMPTY_WAIT:
+                floor = received + STANDARD_EMPTY_WAIT // CAPACITY
+                shortened = True
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
-    return code, outcome
+    return code, TRIAL_EMPTY if shortened else outcome
 
 
-def dispatch(db, args, a, clock, transport):
+def dispatch(db, args, a, clock, transport, *, trial_empty=False):
     action, now = args.command, clock()
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
@@ -379,7 +389,7 @@ def dispatch(db, args, a, clock, transport):
         db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
                    (received, reply.status, reply.body, response_floor(reply, received, BACKOFF), rid))
     try:
-        return finish(db, req, reply, received, a, clock())
+        return finish(db, req, reply, received, a, clock(), trial_empty=trial_empty)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -521,12 +531,15 @@ def _schedule_plan(state, now):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
-def _schedule(work, clock, transport, sleep):
+def _schedule(work, clock, transport, sleep, *, trial_five_poller=False):
     authority(work)
     with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
         with writer(work, blocking=True) as db, db:
             db.execute("UPDATE intake SET armed=0")
         print("scheduler ready (intake disarmed)", flush=True)
+        trial_left = 3 if trial_five_poller else 0
+        if trial_left:
+            print("five-poller trial armed for three standard empty replies", flush=True)
         reported = {}
         while True:
             now = clock()
@@ -556,10 +569,20 @@ def _schedule(work, clock, transport, sleep):
                 if args is None:
                     continue
                 try:
-                    code, message = dispatch(db, args, a, clock, transport)
+                    code, message = dispatch(db, args, a, clock, transport,
+                                             trial_empty=trial_left > 0 and args.command == "next")
                 except _UncertainRequest as exc:
                     print(exc, file=sys.stderr, flush=True)
+                    if trial_left:
+                        trial_left = 0
+                        print("five-poller trial stopped on uncertain request", file=sys.stderr, flush=True)
                     continue  # The pending row fences this request, not unrelated leases.
+            if message == TRIAL_EMPTY:
+                trial_left -= 1
+                message += f"; {trial_left} shortened waits left after this one"
+            elif trial_left and message in ("empty", "rate_limited"):
+                trial_left = 0
+                print("five-poller trial stopped on a different wait or throttle", file=sys.stderr, flush=True)
             if message in ("gone", "renewal_expired"):
                 message = f"{message} {args.gap}"
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
@@ -570,7 +593,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
-    sub.add_parser("schedule", help="supervise renewals and continuously fill armed ordinary intake")
+    p = sub.add_parser("schedule", help="supervise renewals and continuously fill armed ordinary intake")
+    p.add_argument("--trial-five-poller", action="store_true",
+                   help="compare three standard empty-reply waits at five times the usual cadence")
     sub.add_parser("arm", help="enable ordinary intake up to the lease cap")
     sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
@@ -596,7 +621,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             print(json.dumps(state))
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep)
+            _schedule(work, clock, transport, sleep, trial_five_poller=args.trial_five_poller)
             return 0
         if args.command == "next":
             a = authority(work)

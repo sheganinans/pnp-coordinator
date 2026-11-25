@@ -60,6 +60,14 @@ Readiness means the process is running, not that a lease has renewed. Inspect th
 
 The top-level `undispatched` list contains gap IDs of registered leases without a dispatch marker, including expired-but-registered leases that still need reconciliation. Markers survive restart and apply to a specific lease identity; a regrant with a new UUID is undispatched again.
 
+### Optional staggered-cadence trial
+
+For an operator-selected comparison with the cadence of the old staggered pollers, append `--trial-five-poller` to the scheduler command (`python3 desk.py schedule --trial-five-poller`). This is not the default and still uses one scheduler, not five pollers.
+
+The trial records a 60-second shared retry floor instead of 300 seconds for at most three fresh, ordinary `/desk/next` replies that are HTTP 200, report no assignment, and contain `"retry_after_s": 300` in the JSON body. A response with an HTTP `Retry-After` header is never eligible, even if its body has that exact hint. Each shortened wait logs `empty (five-poller trial)` with the remaining count.
+
+The trial ends after the third shortened wait, or sooner on HTTP 429, an uncertain request, or any nonstandard empty reply. The scheduler then uses normal backoff. It never shortens an already persisted retry floor, applies the trial to recovered requests, or changes any other wait. Readiness, arm behavior, the five-lease cap, and renewal reserve budgeting are unchanged.
+
 ## One assignment, end to end
 
 1. **Intake and renewal.** Only the main session operates the desk. When authorized, [reconcile existing grants, alerts and jobs](#resume-after-compaction) first, then keep exactly one supervised `python3 desk.py schedule` running for the handle. It prints `scheduler ready`, starts disarmed, and normally renews held, nonexpired leases every ten minutes whether or not intake is armed. `python3 desk.py arm` enables continuous, serialized ordinary intake up to five confirmed active leases, including those still undispatched. `python3 desk.py disarm` prevents new intake but cannot undo a request already sent. At capacity, no `next` is sent, but normal renewals continue; if armed, the scheduler fills a slot when the intake policy next permits it.
