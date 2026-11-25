@@ -282,9 +282,14 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in state["active"]], grants)
         self.assertCountEqual(state["undispatched"], grants)
 
-    def test_schedule_protects_two_renewals_then_registers_one_grant(self):
+    def test_schedule_renews_two_leases_early_then_registers_one_grant(self):
         first, second = self.two_live_leases()
         start = self.now
+        replay_at = start + 80
+        # With two leases, the reserve is 300 backoff + 30 request + 2 * 5
+        # spacing. Each early beat lands exactly 340 seconds before its due time.
+        first_early, second_early = first + 260, second + 260
+        grant_at = second_early + desk.SPACING
         params = {"handle": desk.HANDLE, "another": "1"}
         self.cmd("arm")  # A previous arm must not survive scheduler startup.
 
@@ -295,19 +300,17 @@ class DeskCommands(unittest.TestCase):
 
         log = self.run_schedule(
             before_arm=concurrent_next,
-            jumps=[start + 40, start + 80, first + 260, first + 280, first + 599,
-                   first + 600, second + 600, second + 605],
+            jumps=[start + 40, replay_at, first_early - 1, first_early,
+                   second_early - 1, second_early, grant_at - 1, grant_at],
             requests=[
                 (start, "next", params, reply({"gap": None}, retry="40")),
                 (start + 40, "next", params, reply(status=429, retry="40")),
-                (start + 80, "next", params, reply(receipt(1), retry="40")),
-                (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
-                (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
-                (second + 605, "next", params, reply(receipt(3))),
+                (replay_at, "next", params, reply(receipt(1), retry=str(int(first_early - replay_at)))),
+                (first_early, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
+                (second_early, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (grant_at, "next", params, reply(receipt(3))),
             ],
         )
-        # At first + 260 the shared floor is clear, but exactly 340 seconds
-        # remain before the first beat: 300 backoff + 30 request + 2 * 5 spacing.
         self.assertIn("renewed L-meta-1 until ", log)
         self.assertIn("renewed L-meta-2 until ", log)
         self.assertEqual(log.splitlines().count("grant L-meta-3"), 1)
@@ -315,12 +318,13 @@ class DeskCommands(unittest.TestCase):
         self.assertTrue(state["intake_armed"])
         self.assertEqual(state["pending"], [])
         self.assertEqual([(r["gap"], r["beat"]) for r in state["active"]],
-                         [("L-meta-1", first + 600), ("L-meta-2", second + 600), ("L-meta-3", None)])
+                         [("L-meta-1", first_early), ("L-meta-2", second_early), ("L-meta-3", None)])
 
-    def test_status_distinguishes_retry_floor_from_renewal_reserve(self):
+    def test_status_distinguishes_retry_floor_early_renewal_and_due_renewal(self):
         first, _ = self.two_live_leases()
         self.assertEqual(self.status()["intake"]["blocker"], "disarmed")
         self.cmd("arm")
+        self.now = first + 259  # One second before the two-lease reserve.
         self.assertIsNone(self.status()["intake"]["blocker"])
         self.now = first + 260  # Inclusive edge of the two-lease reserve.
         self.authorize(not_before=self.now + 5)
@@ -331,11 +335,25 @@ class DeskCommands(unittest.TestCase):
         state = self.status()
         self.assertEqual(state["wait_seconds"], 0)
         self.assertEqual(state["intake"], {
-            "blocker": "renewal_reserve", "reconsider_at": first + 600, "gap": "L-meta-1",
+            "blocker": "renewal_early", "reconsider_at": None, "gap": "L-meta-1",
         })
         self.now = first + 600
         self.assertEqual(self.status()["intake"], {
             "blocker": "renewal_due", "reconsider_at": None, "gap": "L-meta-1",
+        })
+
+    def test_schedule_reserves_to_recorded_expiry_when_normal_beat_is_not_earlier(self):
+        expiry = self.now + desk.SPACING + desk.BEAT_INTERVAL
+        data = receipt(1)
+        data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
+        self.cmd("next", response=reply(data))
+        self.advance()
+        self.cmd("beat", "L-meta-1", response=reply({"lease": data["lease"]}))
+        # This confirmed beat leaves the next normal beat exactly at expiry.
+        self.now = expiry - 335  # Inclusive edge of the one-lease reserve.
+        self.run_schedule(jumps=[expiry - 1], requests=[])
+        self.assertEqual(self.status()["intake"], {
+            "blocker": "renewal_reserve", "reconsider_at": expiry, "gap": "L-meta-1",
         })
 
     def test_schedule_reports_risk_then_expiry_without_repeating_or_sending(self):
@@ -358,7 +376,7 @@ class DeskCommands(unittest.TestCase):
         first, second = self.two_live_leases()
         start = self.now
         log = self.run_schedule(
-            jumps=[first + 250, first + 600, second + 600, first + 800],
+            jumps=[first + 260, first + 600, second + 600, first + 800],
             requests=[
                 (start, "next", {"handle": desk.HANDLE, "another": "1"}, TimeoutError("private-value")),
                 (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
@@ -374,18 +392,19 @@ class DeskCommands(unittest.TestCase):
 
     def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
         first, second = self.two_live_leases()
-        self.now = first + 280
-        floor = first + 600 + desk.BACKOFF
+        early = first + 599
+        self.now = early
+        floor = early + desk.BACKOFF
         self.run_schedule(
             jumps=[first + 600, second + 600, floor, floor + 100],
             requests=[
-                (first + 600, "beat", {"lease": str(UUID(int=1))}, TimeoutError()),
+                (early, "beat", {"lease": str(UUID(int=1))}, TimeoutError()),
                 (floor, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
         )
         state = self.status()
         item, = state["pending"]
-        self.assertEqual((item["action"], item["gap"]), ("beat", "L-meta-1"))
+        self.assertEqual((item["action"], item["gap"], item["sent"]), ("beat", "L-meta-1", early))
         self.assertEqual([r["beat"] for r in state["active"]], [first, floor])
 
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
@@ -398,7 +417,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         due = expiry - 600
         log = self.run_schedule(
-            jumps=[self.now + 1, due, due + 5, due + 73, due + 100],
+            jumps=[self.now + 1, due - 1, due, due + 5, due + 73, due + 100],
             requests=[
                 (due, "beat", {"lease": str(UUID(int=1))}, reply(status=410, retry="73")),
                 (due + 73, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),

@@ -508,10 +508,16 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="retry_floor", reconsider_at=floor)
     if beat:
         return _SchedulePlan(beat, "renewal_due", gap=beat.gap)
-    deadline = min(((min(due, expiry), gap) for due, expiry, gap in deadlines), default=None)
+    deadline = min(((min(due, expiry), expiry <= due, gap)
+                    for due, expiry, gap in deadlines), default=None)
     reserve = INTAKE_BACKOFF_RESERVE + SPACING * len(active)
     if deadline and now + reserve >= deadline[0]:
-        return _SchedulePlan(blocker="renewal_reserve", reconsider_at=deadline[0], gap=deadline[1])
+        limiting_at, expires_first, gap = deadline
+        if not expires_first:
+            # The desk floor has cleared. Renew now rather than idle until
+            # the usual beat, then reconsider with the confirmed new expiry.
+            return _SchedulePlan(argparse.Namespace(command="beat", gap=gap), "renewal_early", gap=gap)
+        return _SchedulePlan(blocker="renewal_reserve", reconsider_at=limiting_at, gap=gap)
     return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
