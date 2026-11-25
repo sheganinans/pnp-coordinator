@@ -1,5 +1,12 @@
 {
   "servers": {
+    "pyright": {
+      "command": "/home/ace/src/pnp/.workdir/python-lsp/node_modules/.bin/pyright-langserver",
+      "args": ["--stdio"],
+      "fileTypes": [".py"],
+      "languageId": "python",
+      "rootMarkers": ["pyrightconfig.json"]
+    },
     "lean4": {
       "command": "/home/ace/src/pnp/proof.sh",
       "args": ["serve"],

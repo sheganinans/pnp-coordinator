@@ -47,7 +47,7 @@ class DeskCommands(unittest.TestCase):
         data = dict(handle=desk.HANDLE, not_before=0, retired=[], handoff="confirmed offline fixture")
         return self.file("authority.json", data | fields)
 
-    def cmd(self, *args, response=None, code=0):
+    def cmd(self, *args, response=None, code=0, sleep=None):
         def transport(action, params):
             self.assertIsNotNone(response, "unexpected transport call")
             self.calls.append((action, params.copy()))
@@ -57,7 +57,8 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            actual = desk.main(args, work=self.work, clock=lambda: self.now, transport=transport)
+            actual = desk.main(args, work=self.work, clock=lambda: self.now, transport=transport,
+                               sleep=self.fail if sleep is None else sleep)
         self.assertEqual(actual, code, (out.getvalue(), err.getvalue()))
         for _, params in self.calls:
             if "lease" in params:
@@ -86,6 +87,7 @@ class DeskCommands(unittest.TestCase):
         auth.unlink()
         self.assertIn("standby", self.status()["authority"])
         self.cmd("next", code=2)
+        self.cmd("wait", code=2)
         self.cmd("beat", "L-meta-1", code=2)
         self.cmd("release", "L-meta-1", "other", code=2)
         self.assertFalse((self.work / "desk").exists())
@@ -106,6 +108,7 @@ class DeskCommands(unittest.TestCase):
             action, params = self.calls[-1]
             self.assertEqual((action, params), ("next", {"handle": desk.HANDLE, "hard": "1"} |
                                                 ({"another": "1"} if n > 1 else {})))
+        self.cmd("wait", code=2)  # Full even though the last grant's floor is still ahead.
         self.advance()
         self.cmd("next", code=2)
         self.assertEqual(len(self.calls), 5)
@@ -168,6 +171,72 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         self.cmd("next", response=reply(status=429), code=1)
         self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
+
+    def test_wait_retries_confirmed_no_grants_then_prints_one_grant(self):
+        self.acquire(1)
+        self.advance()
+        replies = iter([reply({"gap": None}, retry="23"), reply(status=429, retry="47"),
+                        reply(receipt(1), retry="61"), reply(receipt(2))])
+        delays = []
+
+        def sleep(seconds):
+            self.assertLess(len(delays), 3, "unexpected fourth sleep")
+            delays.append(seconds)
+            self.now += seconds
+
+        out = self.cmd("wait", response=lambda: next(replies), sleep=sleep)
+        self.assertEqual(out, "grant L-meta-2")
+        self.assertEqual(delays, [23, 47, 61])
+        self.assertEqual(self.calls[1:], [("next", {"handle": desk.HANDLE, "another": "1"})] * 4)
+        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-1", "L-meta-2"])
+
+    def test_wait_keeps_intake_exclusive_but_release_can_extend_floor(self):
+        gap = self.acquire(1)
+        self.authorize(not_before=self.now + 31)
+        delays = []
+
+        def sleep(seconds):
+            self.assertEqual(seconds, (31, 73)[len(delays)])
+            delays.append(seconds)
+            self.now += seconds
+            if len(delays) == 1:
+                self.assertEqual(self.status()["wait_seconds"], 0)
+                # The floor has passed, so it cannot mask a missing intake lock.
+                self.cmd("wait", code=2)
+                self.cmd("next", code=2)
+                self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}, retry="73"))
+
+        self.assertEqual(self.cmd("wait", response=reply(receipt(2)), sleep=sleep), "grant L-meta-2")
+        self.assertEqual(delays, [31, 73])
+        self.assertEqual([action for action, _ in self.calls], ["next", "release", "next"])
+        self.assertEqual(self.calls[-1][1], {"handle": desk.HANDLE})
+
+    def test_wait_rechecks_authority_after_sleep(self):
+        self.authorize(not_before=self.now + 15)
+
+        def park(seconds):
+            self.assertEqual(seconds, 15)
+            self.now += seconds
+            (self.work / "authority.json").unlink()
+
+        self.cmd("wait", sleep=park, code=2)
+        self.assertFalse((self.work / "authority.json").exists())
+        self.assertFalse(self.calls)
+
+    def test_wait_preserves_expired_grant_without_retrying(self):
+        data = receipt(1)
+        data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
+        self.assertEqual(self.cmd("wait", response=reply(data), code=1), "grant L-meta-1")
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-1"])
+
+    def test_wait_stops_on_uncertainty_and_refuses_existing_pending_request(self):
+        self.cmd("wait", response=TimeoutError(), code=2)
+        item, = self.status()["pending"]
+        self.assertEqual(item["action"], "next")
+        self.cmd("wait", code=2)
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.status()["pending"], [item])
 
     def test_final_beat_release_and_reissue(self):
         g = self.acquire(1)

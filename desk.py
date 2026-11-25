@@ -59,6 +59,12 @@ class DeskError(Exception):
     """Messages must contain no remote text, URLs, private UUIDs or credentials."""
 
 
+class _RetryFloor(DeskError):
+    def __init__(self, seconds):
+        self.seconds = seconds
+        super().__init__(f"retry floor: wait {seconds} seconds")
+
+
 def require(ok, message):
     if not ok:
         raise DeskError(message)
@@ -120,17 +126,23 @@ CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 
 
 @contextmanager
-def writer(work):
+def _desk_lock(work, name, busy_message, *, blocking=False):
     directory = work / "desk"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
             "unsafe desk directory permissions")
-    with os.fdopen(os.open(directory / "lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600), "rb+") as lock:
+    with os.fdopen(os.open(directory / name, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600), "rb+") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise DeskError("another desk command is in progress") from None
+            raise DeskError(busy_message) from None
+        yield directory
+
+
+@contextmanager
+def writer(work, *, blocking=False):
+    with _desk_lock(work, "lock", "another desk command is in progress", blocking=blocking) as directory:
         path = directory / "state.sqlite3"
         os.close(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600))
         with closing(sqlite3.connect(path)) as db:
@@ -305,7 +317,7 @@ def finish(db, req, reply, received, a, now, evidence=None):
 
 
 def dispatch(db, args, a, clock, transport):
-    action, now = args.command, clock()
+    action, now = ("next" if args.command == "wait" else args.command), clock()
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
     target = reason = gap = None
@@ -334,7 +346,8 @@ def dispatch(db, args, a, clock, transport):
             else:
                 require(args.program is None, "--program is only for exhausted")
     floor = max(a["not_before"], db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
-    require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
+    if now < floor:
+        raise _RetryFloor(math.ceil(floor - now))
     rid = secrets.token_hex(12)
     with db:
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
@@ -436,11 +449,32 @@ def export_receipt(db, work, gap):
     return str(path)
 
 
-def main(argv=None, *, work=WORK, clock=time.time, transport=send):
-    parser = argparse.ArgumentParser(description="Coordinator only. No automatic polling or retries.")
+def _intake(args, work, clock, transport, sleep):
+    waiting = args.command == "wait"
+    authority(work)  # Standby must not create desk state.
+    with _desk_lock(work, "intake-wait.lock", "another intake command owns the waiter"):
+        while True:
+            try:
+                with writer(work, blocking=waiting) as db:
+                    result = dispatch(db, args, authority(work), clock, transport)
+            except _RetryFloor as pause:
+                if not waiting:
+                    raise
+                print(pause, file=sys.stderr, flush=True)
+                # Release the writer while sleeping. Recheck state and authority
+                # under that lock even if another operation moved the floor.
+                sleep(min(pause.seconds, 3600))
+                continue
+            if not waiting or result[1] not in ("empty", "rate_limited", "already_held"):
+                return result
+
+
+def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
+    parser = argparse.ArgumentParser(description="Coordinator only. Only wait schedules further intake.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read sanitized local status, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    sub.add_parser("wait", help="wait for one new ordinary lease below capacity; stop on uncertainty").set_defaults(hard=False)
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
                                ("release", "release one held gap")]:
@@ -458,15 +492,18 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send):
         if args.command == "status":
             print(json.dumps(status(work, clock())))
             return 0
-        a = None if args.command == "receipt" else authority(work)
-        with writer(work) as db:
-            if args.command == "receipt":
-                print(export_receipt(db, work, args.gap))
-                return 0
-            if args.command == "recover":
-                code, message = recover(db, args, a, clock())
-            else:
-                code, message = dispatch(db, args, a, clock, transport)
+        if args.command in ("next", "wait"):
+            code, message = _intake(args, work, clock, transport, sleep)
+        else:
+            a = None if args.command == "receipt" else authority(work)
+            with writer(work) as db:
+                if args.command == "receipt":
+                    print(export_receipt(db, work, args.gap))
+                    return 0
+                if args.command == "recover":
+                    code, message = recover(db, args, a, clock())
+                else:
+                    code, message = dispatch(db, args, a, clock, transport)
         print(message)
         return code
     except DeskError as exc:
