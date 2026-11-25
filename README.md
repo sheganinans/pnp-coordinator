@@ -50,11 +50,13 @@ For an authorized replacement or new live session, start one named omp `bash` se
   "name": "desk-schedule",
   "command": "exec python3 -u desk.py schedule",
   "ready": {"log": "^scheduler ready", "timeout": 15},
-  "notify": "^(grant |renewed |gone |renewal_expired |renewal at risk |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
+  "notify": "^(grant |renewed |gone |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
 }
 ```
 
-Readiness means the process is running, not that a lease has renewed. Inspect the actual service with `proc://desk-schedule`; the desk ledger records confirmed grants and renewals. On `renewal at risk`, check the lease expiry, shared floor and pending actions; don't assume the notice itself confirms loss. If the scheduler exits, reconcile live leases and in-flight requests before replacing it. Arm explicitly after reconciling and dispatching any existing grants.
+Readiness means the process is running, not that a lease has renewed. Inspect the actual service with `proc://desk-schedule`; the desk ledger records confirmed grants and renewals. `renewal at risk GAP` means the shared floor reaches or exceeds the recorded expiry. Check the floor and pending actions; the warning alone does not confirm loss. `lease expired GAP` means the recorded deadline has passed without a confirmed renewal: stop that proof subtree, preserve evidence and reconcile the lease. An expiry notice does not clear the ledger or authorize a new request. If the scheduler exits, reconcile live leases and in-flight requests before replacing it. Arm explicitly after reconciling and dispatching any existing grants.
+
+`desk.py status` reports the intake policy's current `intake.blocker` (`standby`, `pending_request`, `expired_lease`, `disarmed`, `at_capacity`, `retry_floor`, `renewal_due`, `renewal_reserve`, or `null` when eligible). `intake.gap` names the affected gap when known. `intake.reconsider_at` is a Unix timestamp for a timed check, or `null` if the blocker must clear through a state change or no blocker exists. It is not a promised grant time. `wait_seconds` still describes only the shared desk floor. Status does not attest that the scheduler is live.
 
 ## One assignment, end to end
 

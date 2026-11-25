@@ -266,6 +266,43 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([(r["gap"], r["beat"]) for r in state["active"]],
                          [("L-meta-1", first + 600), ("L-meta-2", second + 600), ("L-meta-3", None)])
 
+    def test_status_distinguishes_retry_floor_from_renewal_reserve(self):
+        first, _ = self.two_live_leases()
+        self.assertEqual(self.status()["intake"]["blocker"], "disarmed")
+        self.cmd("arm")
+        self.assertIsNone(self.status()["intake"]["blocker"])
+        self.now = first + 260  # Inclusive edge of the two-lease reserve.
+        self.authorize(not_before=self.now + 5)
+        self.assertEqual(self.status()["intake"], {
+            "blocker": "retry_floor", "reconsider_at": self.now + 5, "gap": None,
+        })
+        self.advance()
+        state = self.status()
+        self.assertEqual(state["wait_seconds"], 0)
+        self.assertEqual(state["intake"], {
+            "blocker": "renewal_reserve", "reconsider_at": first + 600, "gap": "L-meta-1",
+        })
+        self.now = first + 600
+        self.assertEqual(self.status()["intake"], {
+            "blocker": "renewal_due", "reconsider_at": None, "gap": "L-meta-1",
+        })
+
+    def test_schedule_reports_risk_then_expiry_without_repeating_or_sending(self):
+        expiry = self.now + 1200
+        data = receipt(1)
+        data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
+        self.cmd("next", response=reply(data, retry="1260"))
+        log = self.run_schedule(jumps=[expiry - 1, expiry, expiry + 1, expiry + 61], requests=[])
+        lines = log.splitlines()
+        risk = [i for i, line in enumerate(lines) if line.startswith("renewal at risk L-meta-1;")]
+        expired = [i for i, line in enumerate(lines) if line.startswith("lease expired L-meta-1;")]
+        self.assertEqual((len(risk), len(expired)), (1, 1))
+        self.assertLess(risk[0], expired[0])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.status()["intake"], {
+            "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
+        })
+
     def test_schedule_never_replays_ambiguous_next_but_still_renews_both_leases(self):
         first, second = self.two_live_leases()
         start = self.now

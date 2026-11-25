@@ -455,29 +455,49 @@ def export_receipt(db, work, gap):
     return str(path)
 
 
-def _schedule_action(state, now):
-    if now < state["not_before"]:
-        return None
+@dataclass(frozen=True)
+class _SchedulePlan:
+    action: argparse.Namespace | None = None
+    blocker: str | None = None
+    reconsider_at: float | None = None
+    gap: str | None = None
+
+
+def _schedule_plan(state, now):
+    if state["authority"] != "authorized":
+        return _SchedulePlan(blocker="standby")
+    floor = state["not_before"]
     pending = {req["gap"] for req in state["pending"]}
     active = state["active"]
+    expired = None
     deadlines = []
     for lease in active:
         gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
-        if gap in pending or expiry <= now:
-            continue
-        due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
-        deadlines.append((due, expiry, gap))
-    due = [item for item in deadlines if item[0] <= now]
-    if due:
-        _, _, gap = min(due, key=lambda item: (item[1], item[0], item[2]))
-        return argparse.Namespace(command="beat", gap=gap)
-    if (not state["intake_armed"] or state["pending"]
-            or len(active) >= CAPACITY or len(active) != len(deadlines)):
-        return None
+        if expiry <= now:
+            expired = expired or gap
+        elif gap not in pending:
+            due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
+            deadlines.append((due, expiry, gap))
+    next_beat = min(((expiry, due, gap) for due, expiry, gap in deadlines if due <= now), default=None)
+    beat = (argparse.Namespace(command="beat", gap=next_beat[2])
+            if now >= floor and next_beat else None)
+    if pending:
+        return _SchedulePlan(beat, "pending_request")
+    if expired:
+        return _SchedulePlan(beat, "expired_lease", gap=expired)
+    if not state["intake_armed"]:
+        return _SchedulePlan(beat, "disarmed")
+    if len(active) >= CAPACITY:
+        return _SchedulePlan(beat, "at_capacity")
+    if now < floor:
+        return _SchedulePlan(blocker="retry_floor", reconsider_at=floor)
+    if beat:
+        return _SchedulePlan(beat, "renewal_due", gap=beat.gap)
+    deadline = min(((min(due, expiry), gap) for due, expiry, gap in deadlines), default=None)
     reserve = INTAKE_BACKOFF_RESERVE + SPACING * len(active)
-    if any(now + reserve >= min(due, expiry) for due, expiry, _ in deadlines):
-        return None
-    return argparse.Namespace(command="next", hard=False)
+    if deadline and now + reserve >= deadline[0]:
+        return _SchedulePlan(blocker="renewal_reserve", reconsider_at=deadline[0], gap=deadline[1])
+    return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
 def _schedule(work, clock, transport, sleep):
@@ -486,17 +506,24 @@ def _schedule(work, clock, transport, sleep):
         with writer(work, blocking=True) as db, db:
             db.execute("UPDATE intake SET armed=0")
         print("scheduler ready (intake disarmed)", flush=True)
-        reported = set()
+        reported = {}
         while True:
             now = clock()
             state = status(work, now)
             require(state["authority"] == "authorized", state["authority"])
+            alerts = {}
             for lease in state["active"]:
-                gap = lease["gap"]
-                if lease["expiry"] <= max(now, state["not_before"]) and gap not in reported:
-                    print(f"renewal at risk {gap}; inspect expiry and retry floor", file=sys.stderr, flush=True)
-                    reported.add(gap)
-            if _schedule_action(state, now) is None:
+                gap, expiry = lease["gap"], lease["expiry"]
+                if expiry <= now:
+                    alerts[gap] = "lease expired"
+                elif expiry <= state["not_before"]:
+                    alerts[gap] = "renewal at risk"
+                else:
+                    continue
+                if reported.get(gap) != alerts[gap]:
+                    print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
+            reported = alerts
+            if _schedule_plan(state, now).action is None:
                 # State can change on arm/disarm, renewal, recovery or release.
                 # Recheck locally without holding the writer while asleep.
                 sleep(2)
@@ -504,7 +531,7 @@ def _schedule(work, clock, transport, sleep):
             with writer(work, blocking=True) as db:
                 a = authority(work)
                 now = clock()
-                args = _schedule_action(status(work, now), now)
+                args = _schedule_plan(status(work, now), now).action
                 if args is None:
                     continue
                 try:
@@ -514,15 +541,13 @@ def _schedule(work, clock, transport, sleep):
                     continue  # The pending row fences this request, not unrelated leases.
             if message in ("gone", "renewal_expired"):
                 message = f"{message} {args.gap}"
-            if message.startswith(("renewed ", "gone ")):
-                reported.discard(args.gap)
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
     parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes automatic intake and renewal.")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="read sanitized local status, even in standby")
+    sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
     sub.add_parser("schedule", help="supervise renewals and at most one new ordinary grant per arm")
     sub.add_parser("arm", help="allow one ordinary grant through the scheduler")
@@ -542,7 +567,11 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     args = parser.parse_args(argv)
     try:
         if args.command == "status":
-            print(json.dumps(status(work, clock())))
+            now = clock()
+            state = status(work, now)
+            plan = _schedule_plan(state, now)
+            state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
+            print(json.dumps(state))
             return 0
         if args.command == "schedule":
             _schedule(work, clock, transport, sleep)
