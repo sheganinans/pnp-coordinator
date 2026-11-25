@@ -179,6 +179,34 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual((self.work / "desk").stat().st_mode & 0o777, 0o700)
         self.assertEqual((self.work / "desk/state.sqlite3").stat().st_mode & 0o777, 0o600)
 
+    def test_dispatched_is_local_idempotent_and_specific_to_the_lease(self):
+        first, second = [self.acquire(n) for n in (1, 2)]
+        self.cmd("arm")
+        state = self.status()
+        self.assertCountEqual(state["undispatched"], [first, second])
+        self.assertGreater(state["wait_seconds"], 0)
+        for _ in range(2):
+            self.cmd("dispatched", first)
+            self.assertEqual(self.status(), state | {"undispatched": [second]})
+
+        def reconcile():
+            self.assertEqual(self.status()["undispatched"], [second])
+
+        self.run_schedule(jumps=[], requests=[], before_arm=reconcile)
+        self.assertEqual(self.status(), state | {"undispatched": [second]})
+
+        self.advance()
+        self.cmd("release", first, "other", response=reply({"released": first, "reason": "other"}))
+        self.cmd("dispatched", first, code=2)
+        self.assertEqual(self.status()["undispatched"], [second])
+        self.advance()
+        regrant = receipt(1) | {"lease": receipt(3)["lease"]}
+        self.cmd("next", response=reply(regrant))
+        self.assertCountEqual(self.status()["undispatched"], [first, second])
+        self.cmd("dispatched", first)
+        self.assertEqual(self.status()["undispatched"], [second])
+        self.assertEqual([action for action, _ in self.calls], ["next", "next", "release", "next"])
+
     def test_retired_and_conflicting_receipt_identity_remain_pending(self):
         self.acquire(1)
         for kind in ("reused", "duplicate_gap", "prior", "file", "module"):
@@ -231,6 +259,29 @@ class DeskCommands(unittest.TestCase):
         self.cmd("next", response=reply(status=429), code=1)
         self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
 
+    def test_schedule_fills_five_ordinary_leases_without_dispatch_acknowledgments(self):
+        start = self.now
+        grants = [f"L-meta-{n}" for n in range(1, 6)]
+        slots = [start + n * desk.SPACING for n in range(6)]
+        params = {"handle": desk.HANDLE}
+        log = self.run_schedule(
+            # The final checkpoint is at the cleared floor for a sixth request.
+            jumps=slots[1:],
+            requests=[
+                (slots[n - 1], "next", params | ({"another": "1"} if n > 1 else {}), reply(receipt(n)))
+                for n in range(1, 6)
+            ],
+        )
+        self.assertEqual([line for line in log.splitlines() if line.startswith("grant ")],
+                         [f"grant {gap}" for gap in grants])
+        state = self.status()
+        self.assertTrue(state["intake_armed"])
+        self.assertEqual(state["wait_seconds"], 0)
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual(state["pending"], [])
+        self.assertEqual([r["gap"] for r in state["active"]], grants)
+        self.assertCountEqual(state["undispatched"], grants)
+
     def test_schedule_protects_two_renewals_then_registers_one_grant(self):
         first, second = self.two_live_leases()
         start = self.now
@@ -245,7 +296,7 @@ class DeskCommands(unittest.TestCase):
         log = self.run_schedule(
             before_arm=concurrent_next,
             jumps=[start + 40, start + 80, first + 260, first + 280, first + 599,
-                   first + 600, second + 600, second + 605, first + 800],
+                   first + 600, second + 600, second + 605],
             requests=[
                 (start, "next", params, reply({"gap": None}, retry="40")),
                 (start + 40, "next", params, reply(status=429, retry="40")),
@@ -261,7 +312,7 @@ class DeskCommands(unittest.TestCase):
         self.assertIn("renewed L-meta-2 until ", log)
         self.assertEqual(log.splitlines().count("grant L-meta-3"), 1)
         state = self.status()
-        self.assertFalse(state["intake_armed"])
+        self.assertTrue(state["intake_armed"])
         self.assertEqual(state["pending"], [])
         self.assertEqual([(r["gap"], r["beat"]) for r in state["active"]],
                          [("L-meta-1", first + 600), ("L-meta-2", second + 600), ("L-meta-3", None)])
@@ -356,7 +407,7 @@ class DeskCommands(unittest.TestCase):
         self.assertIn("gone L-meta-1", log)
         self.assertIn("grant L-meta-6", log)
         state = self.status()
-        self.assertFalse(state["intake_armed"])
+        self.assertTrue(state["intake_armed"])
         self.assertEqual([r["gap"] for r in state["active"]], [f"L-meta-{n}" for n in range(2, 7)])
 
     def test_schedule_rechecks_authority_after_sleep(self):
@@ -373,7 +424,11 @@ class DeskCommands(unittest.TestCase):
         data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
         self.assertEqual(self.cmd("next", response=reply(data), code=1), "grant L-meta-1")
         self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
-        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-1"])
+        state = self.status()
+        self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
+        self.assertEqual(state["undispatched"], ["L-meta-1"])
+        self.cmd("dispatched", "L-meta-1", code=2)
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
     def test_final_beat_release_and_reissue(self):
         g = self.acquire(1)
@@ -408,6 +463,8 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in self.status()["active"]], [third])
 
     def test_concurrent_status_and_restart_after_original_reply(self):
+        self.cmd("arm")
+
         def received():
             item, = self.status()["pending"]
             self.assertEqual(item["action"], "next")
@@ -419,7 +476,10 @@ class DeskCommands(unittest.TestCase):
         item, = self.status()["pending"]
         self.cmd("next", code=2)
         self.cmd("recover", item["id"])
-        self.assertEqual(self.status()["wait_seconds"], 250)
+        state = self.status()
+        self.assertTrue(state["intake_armed"])
+        self.assertEqual(state["wait_seconds"], 250)
+        self.assertEqual(state["undispatched"], ["L-meta-3"])
         self.assertEqual(json.loads(Path(self.cmd("receipt", "L-meta-3")).read_bytes()), receipt(3))
         self.cmd("recover", item["id"], code=2)
         self.assertEqual(len(self.calls), 1)

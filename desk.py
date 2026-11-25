@@ -116,6 +116,8 @@ CREATE TABLE IF NOT EXISTS lease (
     id TEXT PRIMARY KEY, gap TEXT NOT NULL, receipt BLOB NOT NULL,
     expiry REAL NOT NULL, beat REAL, closed TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS held ON lease(gap) WHERE closed IS NULL;
+CREATE TABLE IF NOT EXISTS dispatched (
+    lease TEXT PRIMARY KEY REFERENCES lease(id), at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
@@ -160,7 +162,8 @@ def status(work, now):
         mode, floor = "authorized", a["not_before"]
     except DeskError as exc:
         mode, floor = str(exc), 0
-    out = {"authority": mode, "not_before": floor, "active": [], "pending": [], "intake_armed": False}
+    out = {"authority": mode, "not_before": floor, "active": [], "undispatched": [],
+           "pending": [], "intake_armed": False}
     path = work / "desk" / "state.sqlite3"
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -171,6 +174,12 @@ def status(work, now):
                 out["not_before"] = max(floor, db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
                 out["active"] = [dict(r) for r in db.execute(
                     "SELECT gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap")]
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatched'").fetchone():
+                    out["undispatched"] = [r[0] for r in db.execute(
+                        "SELECT l.gap FROM lease l LEFT JOIN dispatched d ON d.lease=l.id "
+                        "WHERE l.closed IS NULL AND d.lease IS NULL ORDER BY l.gap")]
+                else:
+                    out["undispatched"] = [r["gap"] for r in out["active"]]
                 out["pending"] = [dict(r) for r in db.execute(
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
@@ -318,8 +327,6 @@ def finish(db, req, reply, received, a, now, evidence=None):
             floor = max(floor, req["floor"])
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
-        if outcome.startswith("grant "):
-            db.execute("UPDATE intake SET armed=0")
     return code, outcome
 
 
@@ -455,6 +462,14 @@ def export_receipt(db, work, gap):
     return str(path)
 
 
+def _ack_dispatch(db, gap, now):
+    row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL AND expiry>?",
+                     (gap, now)).fetchone()
+    require(row is not None, "gap is not held and unexpired")
+    with db:
+        db.execute("INSERT OR IGNORE INTO dispatched(lease,at) VALUES(?,?)", (row["id"], now))
+
+
 @dataclass(frozen=True)
 class _SchedulePlan:
     action: argparse.Namespace | None = None
@@ -549,11 +564,12 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
-    sub.add_parser("schedule", help="supervise renewals and at most one new ordinary grant per arm")
-    sub.add_parser("arm", help="allow one ordinary grant through the scheduler")
+    sub.add_parser("schedule", help="supervise renewals and continuously fill armed ordinary intake")
+    sub.add_parser("arm", help="enable ordinary intake up to the lease cap")
     sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
+                               ("dispatched", "locally acknowledge dispatch for a held unexpired gap"),
                                ("release", "release one held gap")]:
         p = sub.add_parser(command, help=help_text)
         p.add_argument("gap")
@@ -591,11 +607,14 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             code, message = 0, "intake armed" if args.command == "arm" else "intake disarmed"
         else:
             a = None if args.command == "receipt" else authority(work)
-            with writer(work) as db:
+            with writer(work, blocking=args.command == "dispatched") as db:
                 if args.command == "receipt":
                     print(export_receipt(db, work, args.gap))
                     return 0
-                if args.command == "recover":
+                if args.command == "dispatched":
+                    _ack_dispatch(db, args.gap, clock())
+                    code, message = 0, f"dispatched {args.gap}"
+                elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:
                     code, message = dispatch(db, args, a, clock, transport)

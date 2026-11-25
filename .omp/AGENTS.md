@@ -6,9 +6,9 @@ This is the private operator repository for `sheganinans` on [open-goat/pequalnp
 
 Use the [resume checklist](../README.md#resume-after-compaction) and [scheduler launch recipe](../README.md#launching-the-scheduler). In standby, `python3 handoff.py inspect` shows redacted handoff state. Local activation does not override an owner pause.
 
-- **Resume:** Reconcile `desk.py status`, actual omp jobs, and each grant's `$RUN/work.md`. Adopt the healthy authorized scheduler; do not start a duplicate or assume `intake_armed` proves it is alive.
-- **Grant:** Confirm the live lease, dispatch its proof lead, then rearm immediately if authorized. Do not wait for a candidate or verdict. The lead decides whether to delegate further.
-- **Priority:** Disarm intake before the final manual beat, PR or release. Automatic renewals continue, and the retry floor still applies. Rearm after reconciling the action.
+- **Resume:** Reconcile `desk.py status`, actual omp jobs, and each grant's `$RUN/work.md`. Adopt the healthy authorized scheduler; neither `intake_armed` nor a dispatch marker proves a process is alive. Before arming a restarted scheduler, reconcile unknown grants and active jobs, including legacy unmarked grants.
+- **Grant:** `arm` allows continuous, serialized ordinary fill to five confirmed active leases, including undispatched ones. A grant notice is a wakeup: sweep `status` for `undispatched` gaps and confirm each lease. Write its private run record, confirm actual lead dispatch, then acknowledge locally with `python3 desk.py dispatched "$GAP"`. Do not disarm for ordinary preparation or dispatch, or wait for a candidate or verdict. The lead decides whether to delegate further.
+- **Priority:** Honor owner pauses. Disarm before the final manual beat, PR or release; automatic renewals continue and the retry floor still applies. Rearm only after reconciling the action and if authorized.
 - **Alerts:** Stop the affected proof subtree on confirmed loss or recorded expiry. Reconcile uncertain requests before resuming affected work; never replay them to discover the outcome. Keep unrelated leases moving.
 
 ## Native omp teams
