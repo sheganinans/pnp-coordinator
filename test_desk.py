@@ -388,19 +388,20 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["queued_releases"], [])
         self.assertNotIn(gap, [row["gap"] for row in state["active"]])
 
-    def test_schedule_reverts_for_the_process_on_nonstandard_waits(self):
+    def test_schedule_resumes_fast_cadence_after_honoring_nonstandard_wait(self):
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
         params = {"handle": desk.HANDLE}
-        for kind, response, full_wait, result in (
-            ("short HTTP Retry-After", reply(body, retry="30"), 300, "empty"),
-            ("blank HTTP Retry-After", reply(body, retry=""), 300, "empty"),
-            ("long HTTP Retry-After", reply(body, retry="450"), 450, "empty"),
-            ("throttle without Retry-After", reply(status=429), desk.BACKOFF, "rate_limited"),
-            ("different HTTP success", reply(body, status=201), 300, "empty"),
-            ("different JSON wait", reply(body | {"retry_after_s": 240}), 240, "empty"),
-            ("longer JSON wait", reply(body | {"retry_after_s": 600}), 600, "empty"),
-            ("string instead of numeric JSON wait", reply(body | {"retry_after_s": "300"}), desk.BACKOFF, "empty"),
+        for kind, response, full_wait in (
+            ("short HTTP Retry-After", reply(body, retry="30"), 300),
+            ("blank HTTP Retry-After", reply(body, retry=""), 300),
+            ("long HTTP Retry-After", reply(body, retry="450"), 450),
+            ("different HTTP success", reply(body, status=201), 300),
+            ("different JSON wait", reply(body | {"retry_after_s": 240}), 240),
+            ("unclassified 600-second wait", reply(body | {"retry_after_s": 600}), 600),
+            ("checker backlog with HTTP Retry-After",
+             reply(body | {"retry_after_s": 600, "checker": {"queued": 424}}, retry="700"), 700),
+            ("string instead of numeric JSON wait", reply(body | {"retry_after_s": "300"}), desk.BACKOFF),
         ):
             with self.subTest(kind=kind):
                 self.advance()
@@ -408,17 +409,51 @@ class DeskCommands(unittest.TestCase):
                 exceptional = start + 15
                 resumed = exceptional + full_wait
                 log = self.run_schedule(
-                    jumps=[exceptional - 1, exceptional, resumed - 1, resumed],
+                    jumps=[exceptional - 1, exceptional, resumed - 1, resumed, resumed + 14, resumed + 15],
                     requests=[
                         (start, "next", params, empty),
                         (exceptional, "next", params, response),
                         (resumed, "next", params, empty),
+                        (resumed + 15, "next", params, empty),
                     ],
                 )
-                self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
-                self.assertEqual(log.count("\nintake cadence reverted"), 1)
-                self.assertEqual(log.splitlines().count(result), 2 if result == "empty" else 1)
-                self.assertEqual(self.status()["wait_seconds"], 300)
+                self.assertEqual(log.splitlines().count("empty (15-second retry)"), 3)
+                self.assertEqual(log.splitlines().count("empty"), 1)
+                self.assertEqual(self.status()["wait_seconds"], 15)
+
+    def test_paired_schedule_rechecks_checker_backlog_then_recovers_ordinary_cadence(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        hard = params | {"hard": "1"}
+        backlog = reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 424}})
+        standard = reply({"gap": None, "retry_after_s": 300})
+        log = self.run_schedule(
+            ordinary_only=False, jumps=[start + n for n in (59, 60, 119, 120, 134, 135)],
+            requests=[
+                (start, "next", params, backlog),
+                (start + 60, "next", hard, backlog),
+                (start + 120, "next", params, standard),
+                (start + 135, "next", hard, standard),
+            ],
+        )
+        self.assertEqual(log.splitlines().count("empty (checker backlog; 60-second retry)"), 2)
+        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
+        self.assertEqual(self.status()["wait_seconds"], 300)
+
+    def test_schedule_reverts_after_http_throttle_until_restart(self):
+        start = self.now
+        resumed = start + desk.BACKOFF
+        params = {"handle": desk.HANDLE}
+        log = self.run_schedule(
+            jumps=[resumed - 1, resumed],
+            requests=[
+                (start, "next", params, reply(status=429)),
+                (resumed, "next", params, reply({"gap": None, "retry_after_s": 300})),
+            ],
+        )
+        self.assertIn("intake cadence reverted: HTTP throttle", log.splitlines())
+        self.assertNotIn("empty (15-second retry)", log.splitlines())
+        self.assertEqual(self.status()["wait_seconds"], 300)
 
     def test_schedule_reverts_after_uncertainty_until_restart(self):
         start = self.now

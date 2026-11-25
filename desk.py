@@ -54,6 +54,9 @@ BEAT_INTERVAL = 600
 STANDARD_EMPTY_WAIT = 300
 FAST_EMPTY_WAIT = 15
 FAST_EMPTY = f"empty ({FAST_EMPTY_WAIT}-second retry)"
+BACKLOG_EMPTY_WAIT = 600
+BACKLOG_RETRY = 60
+BACKLOG_EMPTY = f"empty (checker backlog; {BACKLOG_RETRY}-second retry)"
 # Observed empty intake backoff plus one request allowance.
 INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
@@ -353,14 +356,23 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def _standard_empty_reply(reply):
+def _empty_retry(reply, *, hard):
     if reply.status != 200 or reply.retry_after is not None:
-        return False
+        return None
     body = response_object(reply.body)
-    return body is not None and body.get("retry_after_s") == STANDARD_EMPTY_WAIT
+    if not body:
+        return None
+    wait = body.get("retry_after_s")
+    if wait == STANDARD_EMPTY_WAIT and not hard:
+        return FAST_EMPTY_WAIT, FAST_EMPTY
+    checker = body.get("checker")
+    if (wait == BACKLOG_EMPTY_WAIT and isinstance(checker, dict)
+            and number(checker.get("queued")) and checker["queued"] > 0):
+        return BACKLOG_RETRY, BACKLOG_EMPTY
+    return None
 
 
-def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False):
+def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False, hard=False):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
         floor = response_floor(reply, received, BACKOFF if outcome in ("empty", "rate_limited", "already_held") else SPACING)
@@ -368,12 +380,15 @@ def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False)
         recovering = evidence is not None or req["status"] is not None
         if recovering:
             floor = max(floor, req["floor"])
-        shortened = fast_empty and not recovering and outcome == "empty" and _standard_empty_reply(reply)
-        if shortened:
-            floor = received + FAST_EMPTY_WAIT
+        retry = _empty_retry(reply, hard=hard) if fast_empty and not recovering and outcome == "empty" else None
+        if retry is not None:
+            delay, message = retry
+            floor = received + delay
+        else:
+            message = outcome
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
-    return code, FAST_EMPTY if shortened else outcome
+    return code, message
 
 
 def dispatch(db, args, a, clock, transport, *, fast_empty=False):
@@ -429,10 +444,8 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
         db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
                    (received, reply.status, reply.body, response_floor(reply, received, BACKOFF), rid))
     try:
-        code, message = finish(db, req, reply, received, a, clock(), fast_empty=fast_empty)
-        expected_hard_empty = (message == "empty" and action == "next" and args.hard
-                               and _standard_empty_reply(reply))
-        return code, message, expected_hard_empty
+        return finish(db, req, reply, received, a, clock(), fast_empty=fast_empty,
+                      hard=action == "next" and args.hard)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -625,9 +638,9 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args.command == "next":
                     args.hard = hard_next
                 try:
-                    code, message, expected_hard_empty = dispatch(
+                    code, message = dispatch(
                         db, args, a, clock, transport,
-                        fast_empty=fast_empty and args.command == "next" and not args.hard)
+                        fast_empty=fast_empty and args.command == "next")
                 except _UncertainRequest as exc:
                     hard_next = False
                     print(exc, file=sys.stderr, flush=True)
@@ -638,10 +651,9 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args.command == "next":
                     filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled
-            if fast_empty and ((args.command == "next" and message == "empty" and not expected_hard_empty)
-                               or message == "rate_limited"):
+            if fast_empty and message == "rate_limited":
                 fast_empty = False
-                print("intake cadence reverted: nonstandard wait or throttle", file=sys.stderr, flush=True)
+                print("intake cadence reverted: HTTP throttle", file=sys.stderr, flush=True)
             if args.command == "release":
                 message = f"release {message} {args.gap}"
             elif message in ("gone", "renewal_expired"):
@@ -692,7 +704,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             a = authority(work)
             with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
                 with writer(work) as db:
-                    code, message, _ = dispatch(db, args, a, clock, transport)
+                    code, message = dispatch(db, args, a, clock, transport)
         elif args.command in ("arm", "disarm"):
             authority(work)
             with writer(work, blocking=True) as db, db:
@@ -716,7 +728,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:
-                    code, message, _ = dispatch(db, args, a, clock, transport)
+                    code, message = dispatch(db, args, a, clock, transport)
         print(message)
         return code
     except DeskError as exc:
