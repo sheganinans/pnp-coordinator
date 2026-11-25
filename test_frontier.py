@@ -11,6 +11,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import frontier
+import frontier_analyze
+import frontier_prs
 import frontier_sources as sources
 
 
@@ -294,6 +296,54 @@ class FrontierReplay(unittest.TestCase):
         self.assertNotIn(RAW, emitted)
         self.assertNotIn('**ACCEPTED**', emitted)
         self.assertNotIn('issuecomment-1001', emitted)
+
+
+class FrontierLunaTransitions(unittest.TestCase):
+    def test_duplicate_prs_share_a_target_and_cannot_turn_a_closure_into_acceptance(self):
+        rows = [
+            {'kind': 'advisory', 'seq': 11, 'number': 81, 'path': ALPHA, 'state': 'closed', 'head': HEAD_A},
+            {'kind': 'advisory', 'seq': 24, 'number': 93, 'path': ALPHA, 'state': 'merged', 'head': HEAD_B},
+            {'kind': 'advisory', 'seq': 29, 'number': 97, 'path': BETA, 'state': 'open'},
+        ]
+        grouped = frontier_prs.group_rows(rows)
+        self.assertEqual({k: [row['number'] for row in v] for k, v in grouped.items()},
+                         {'L_meta_101': [81, 93], 'L_meta_102': [97]})
+        payload = {
+            'batch_id': 'b1', 'attempt_id': 'b1', 'target': 'L_meta_101', 'reports': [
+                {'observation_id': '11', 'transition': 'merged', 'summary': 'A duplicate closed.'},
+                {'observation_id': '24', 'transition': 'merged', 'summary': 'GitHub reported a merge.'},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, 'changed or duplicated'):
+            frontier_prs.validate_reports(payload, 'L_meta_101', 'b1', grouped['L_meta_101'])
+        payload['reports'][0]['transition'] = 'closed'
+        reports = frontier_prs.validate_reports(payload, 'L_meta_101', 'b1', grouped['L_meta_101'])
+        self.assertEqual([(r['number'], r['kind'], r['head'], r['transition']) for r in reports],
+                         [(81, 'advisory', HEAD_A, 'closed'), (93, 'advisory', HEAD_B, 'merged')])
+
+
+class FrontierParentUpdate(unittest.TestCase):
+    def test_unattributed_or_mismatched_significant_update_does_not_reach_main(self):
+        update = {'headline': 'Stronger bound accepted', 'impact': 'Do not repeat the weaker case.'}
+        result = {'batch_id': 'b11', 'attempt_id': 'a11', 'parent_update': update, 'evidence': []}
+        routine = {key: value for key, value in result.items() if key != 'parent_update'}
+        with redirect_stdout(io.StringIO()) as output:
+            frontier_analyze.emit(frontier_analyze.parent_report(routine, 'b11', 'a11'))
+        self.assertEqual(output.getvalue(), '')
+        with self.assertRaisesRegex(ValueError, 'no cited evidence'):
+            frontier_analyze.parent_report(result, 'b11', 'a11')
+        result['evidence'] = [{'observation_id': '31', 'channel': 'advisory'}]
+        with self.assertRaisesRegex(ValueError, 'wrong batch or attempt'):
+            frontier_analyze.parent_report(result, 'b11', 'later-attempt')
+        report = frontier_analyze.parent_report(result, 'b11', 'a11')
+        assert report is not None
+        self.assertEqual(report['evidence'], [{'id': '31', 'channel': 'advisory'}])
+        self.assertEqual(report['review'], 'pending')
+        with redirect_stdout(io.StringIO()) as output:
+            frontier_analyze.emit(report)
+        line = output.getvalue()
+        self.assertTrue(line.startswith('frontier significant '))
+        self.assertEqual(json.loads(line.removeprefix('frontier significant '))['attempt'], 'a11')
 
 
 if __name__ == '__main__':
