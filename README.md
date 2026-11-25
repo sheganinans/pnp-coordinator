@@ -14,6 +14,7 @@
 |---|---|
 | `python3 desk.py --help` | `status` reports live lease records, undispatched grants, queued releases and pending requests. `dispatched GAP` acknowledges a lead; `receipt` exports a private grant; `recover` reconciles a request. The single `schedule` process owns renewal, queued releases and intake. `queue-release GAP REASON` records an operator decision without contacting the desk. `beat` and `release` are one-shot operations; `next [--hard]` requires the scheduler to be stopped. |
 | `bash proof.sh help` | `fetch` refreshes accepted `upstream/main` and prints its SHA without moving the verifier checkout. `verifier SHA` rotates and warms the trusted verifier between checks. `attach` connects the pinned runtime; `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is a queued diagnostic, not a verdict. |
+| `python3 prepare_grant.py GAP` | Prepares one live, undispatched lease and emits its ready run, or reports an already-settled path. No network desk calls, lease actions, or worker launch. Run one job per grant. |
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
 | `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
 | `python3 check.py --help` | Verifies a candidate on its own trusted pin with a compatible pinned verifier; records both SHAs and the checked blob in `ready.json`. |
@@ -95,26 +96,20 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
 
    For a hard/open grant, record the posted level at dispatch and plan a bounded investigation. The desk asks for at least 20 minutes of work before returning an unresolved hard step. Keep renewing while it is live; the hold time does not override lease loss or an owner stop. Being offered after an ordinary request does not make the hard grant a backup: it occupies its own slot and gets its own lead.
 
-2. **Isolate the proof.** Use a fresh task directory for each grant/regrant; don't reuse a dirty branch. Keep private run evidence outside the proof worktree. With `P=$PWD/.workdir/proofs` and `RUN` an absolute unique directory under `.workdir/runs/`:
+2. **Prepare and dispatch one grant at a time, independently.** For every unprepared `undispatched` gap, start a separate omp bash job with `async: true`:
 
    ```sh
-   umask 077
-   mkdir -p "$RUN"
-   RECEIPT=$(python3 desk.py receipt "$GAP")
-   REV=$(bash proof.sh fetch)
-   python3 race.py --receipt "$RECEIPT" --ref "$REV" > "$RUN/race-dispatch.json"
-   jq -e '.present == false' "$RUN/race-dispatch.json" >/dev/null || exit 1
-   git -C "$P" worktree add --detach "$RUN/tree" "$REV"
-   PNP_TREE="$RUN/tree" bash proof.sh attach
-   mkdir -p "$RUN/scratch"
-   python3 brief.py --checkout "$P" --ref "$REV" --receipt "$RECEIPT" > "$RUN/brief.md"
+   python3 prepare_grant.py "$GAP"
    ```
 
-   A canonical path present on accepted upstream requires desk reconciliation before dispatch. An open PR, even with a positive comment, is not cause to auto-release. Search is bounded by title, time and count; absent results do not prove there's no competition. `head-prefix-only` is not a verified full-head verdict. Pass only relevant public diagnostics and their limits to the lead. If GitHub search is unavailable but the accepted pin and lease are confirmed, proceed and record the evidence gap.
+   A sweep with several grants can fetch once (`REV=$(bash proof.sh fetch)`) and pass `--ref "$REV"` separately to each job. Start each `ready` lead as its own result arrives; do not wait for other preflight jobs or retry them as a group. The JSON identifies the exact gap, run path and accepted SHA. `settled` (exit 3) means the canonical path is already on accepted upstream: reconcile before dispatch. A preparation error affects only that gap. Reconcile incomplete runs before retrying.
 
-   For reoffers, review [prior evidence](.omp/AGENTS.md#evidence-on-reoffer-and-release); `--evidence FILE` can include a selected obstruction. A worker gets the brief, scratch, `PNP_TREE` and `bash /path/to/pnp/proof.sh build ...`, never `$RECEIPT`. Prefer [replaying a proof family](#replaying-a-proof-family) to starting over. For hard cases see the [native omp delegation contract](.omp/AGENTS.md#native-omp-teams).
+   An open PR, even with a positive comment, is not cause to auto-release. Search is bounded by title, time and count; absent results do not prove there's no competition. `head-prefix-only` is not a verified full-head verdict. Pass only relevant public diagnostics and their limits to the lead. If GitHub search is unavailable but the accepted pin and lease are confirmed, proceed and record the evidence gap.
 
-   Write the private `$RUN/work.md` before dispatch. Once the matching proof lead is confirmed in actual omp jobs and its ID is recorded, run `python3 desk.py dispatched "$GAP"`. This is a local, idempotent acknowledgement for the currently held, unexpired lease; it does not call the desk or start a worker. If recovering after dispatch but before acknowledgement, adopt the matching lead and record dispatch rather than launching it again.
+   For reoffers, review [prior evidence](.omp/AGENTS.md#evidence-on-reoffer-and-release); pass `--evidence FILE` to include a selected obstruction. Give the worker the brief, its scratch path, `PNP_TREE="$RUN/tree"` and `bash /path/to/pnp/proof.sh build ...`, never the receipt. Use `desk.py receipt "$GAP"` separately when the operator needs the private receipt for verification or publication. Prefer [replaying a proof family](#replaying-a-proof-family); for hard cases use the [native omp delegation contract](.omp/AGENTS.md#native-omp-teams).
+
+   A prepared run is not a running lead. Recheck that the grant remains live and that no matching lead already exists, then dispatch. Record the lead ID in `$RUN/work.md` and call `python3 desk.py dispatched "$GAP"` once the actual job is confirmed. If recovering after preparation or after dispatch but before acknowledgement, adopt the existing run or lead rather than starting a duplicate.
+
 3. **Verify.** Integrate only the worker's returned candidate at the assigned path. Review code before compiling it; Lean elaboration can execute code. For untrusted source use an isolated environment. Run the pinned upstream text/import guards, dependency-closure check, and kernel checker as one gate:
 
    ```sh
