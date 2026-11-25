@@ -55,6 +55,8 @@ For an authorized replacement or new live session, start one named omp `bash` se
 }
 ```
 
+The readiness line ends in `ordinary then hard` for production or `ordinary only` for the fallback. Check this line when adopting a process; `status` does not report the running mode or its next request kind. To switch modes, disarm, reconcile any in-flight request, stop the old service, start the selected mode and rearm after the normal reconciliation. Restarting does not clear a persisted desk wait.
+
 Readiness means the process is running, not that a lease has renewed. Inspect the actual service with `proc://desk-schedule`; the desk ledger records confirmed grants and renewals. `renewal at risk GAP` means the shared floor reaches or exceeds the recorded expiry. Check the floor and pending actions; the warning alone does not confirm loss. `lease expired GAP` means the recorded deadline has passed without a confirmed renewal: stop that proof subtree, preserve evidence and reconcile the lease. An expiry notice does not clear the ledger or authorize a new request. If the scheduler exits, follow the [resume checklist](#resume-after-compaction) before replacing it and arming intake.
 
 Successful renewals remain in the service log and ledger; they do not send notifications. If omp reports that it disabled notifications after too many matches, sweep `status` for undispatched grants and unresolved requests, then restore alerts with a supervised restart after disarming and reconciling in-flight requests.
@@ -84,6 +86,9 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
    Reconcile uncertainty diagnostics against `status` and actual jobs before acting on an affected grant. An ambiguous `next` blocks intake pending recovery, not unrelated renewals. An ambiguous `beat` blocks renewal of that lease and intake, not renewal of other leases. Do not treat a timeout as a refusal or continue proof work on a lease whose renewal is uncertain; use `python3 desk.py recover --help` and verify the outcome before resuming.
 
    Do not run parallel pollers. `python3 desk.py next` and `next --hard` are explicit one-shot requests outside the scheduler. Neither can run while the scheduler owns the intake lock, even if disarmed. For search assignments preserve the posted shard and bounds. Follow [current desk rules](https://pequalnp.com/join.txt).
+
+   For a hard/open grant, record the posted level at dispatch and plan a bounded investigation. The desk asks for at least 20 minutes of work before returning an unresolved hard step. Keep renewing while it is live; the hold time does not override lease loss or an owner stop. Being offered after an ordinary request does not make the hard grant a backup: it occupies its own slot and gets its own lead.
+
 2. **Isolate the proof.** Use a fresh task directory for each grant/regrant; don't reuse a dirty branch. Keep private run evidence outside the proof worktree. With `P=$PWD/.workdir/proofs` and `RUN` an absolute unique directory under `.workdir/runs/`:
 
    ```sh
