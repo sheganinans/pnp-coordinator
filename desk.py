@@ -121,6 +121,8 @@ CREATE TABLE IF NOT EXISTS lease (
 CREATE UNIQUE INDEX IF NOT EXISTS held ON lease(gap) WHERE closed IS NULL;
 CREATE TABLE IF NOT EXISTS dispatched (
     lease TEXT PRIMARY KEY REFERENCES lease(id), at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS release_queue (
+    lease TEXT PRIMARY KEY REFERENCES lease(id), reason TEXT NOT NULL, program TEXT, queued REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
@@ -185,6 +187,10 @@ def status(work, now):
                     out["undispatched"] = [r["gap"] for r in out["active"]]
                 out["pending"] = [dict(r) for r in db.execute(
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
+                out["queued_releases"] = [dict(r) for r in db.execute(
+                    "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
+                    "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
     out["wait_seconds"] = math.ceil(max(0, out["not_before"] - now))
@@ -249,6 +255,31 @@ def grant(data):
     return gap["id"], token, expiry
 
 
+def _release_program(reason, program):
+    if reason == "exhausted":
+        require(isinstance(program, str) and re.fullmatch(r"[0-9a-fA-F]{64}", program),
+                "exhausted requires --program with a SHA-256 digest")
+        return program.lower()
+    require(program is None, "--program is only for exhausted")
+    return None
+
+
+def _queue_release(db, gap, reason, program, now):
+    program = _release_program(reason, program)
+    row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone()
+    require(row is not None, "gap is not held")
+    token = row["id"]
+    require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND lease=?", (token,)).fetchone(),
+            "target has an unresolved request")
+    existing = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (token,)).fetchone()
+    if existing is not None:
+        require(tuple(existing) == (reason, program), "different release decision already queued for this lease")
+        return
+    with db:
+        db.execute("INSERT INTO release_queue(lease,reason,program,queued) VALUES(?,?,?,?)",
+                   (token, reason, program, now))
+
+
 def held(db):
     return db.execute("SELECT id,gap FROM lease WHERE closed IS NULL").fetchall()
 
@@ -257,6 +288,7 @@ def close_lease(db, req, why):
     changes = db.execute("UPDATE lease SET closed=? WHERE id=? AND gap=? AND closed IS NULL",
                          (why, req["lease"], req["gap"])).rowcount
     require(changes == 1, "target no longer held; cannot apply reply")
+    db.execute("DELETE FROM release_queue WHERE lease=?", (req["lease"],))
 
 
 def response_object(raw):
@@ -367,18 +399,22 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
         if action == "release":
             reason = args.reason
             params["reason"] = reason
-            if reason == "exhausted":
-                require(isinstance(args.program, str) and re.fullmatch(r"[0-9a-fA-F]{64}", args.program),
-                        "exhausted requires --program with a SHA-256 digest")
-                params["program"] = args.program.lower()
-            else:
-                require(args.program is None, "--program is only for exhausted")
+            program = _release_program(reason, args.program)
+            if program is not None:
+                params["program"] = program
+            queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
+            require(queued is None or tuple(queued) == (reason, program),
+                    "different release decision already queued for this lease")
     floor = max(a["not_before"], db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
     require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now + BACKOFF))
+        # Transfer intent to the pending request atomically; recovery, not the
+        # queue, owns it from here, even if the process dies before sending.
+        if action == "release":
+            db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
     req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
     try:
         reply = transport(action, params)
@@ -459,6 +495,7 @@ def recover(db, args, a, now):
             require(not (req["action"] == "next" and row is not None and known_token != token),
                     "cannot retire an independently recorded grant from an uncertain next")
             db.execute("UPDATE lease SET closed='inactive' WHERE id=? AND closed IS NULL", (token,))
+            db.execute("DELETE FROM release_queue WHERE lease=?", (token,))
             db.execute("INSERT OR IGNORE INTO retired(id) VALUES(?)", (token,))
         db.execute("UPDATE request SET outcome=?,evidence=? WHERE id=?", (disposition, evidence, req["id"]))
     return 0, "reconciled: " + disposition
@@ -501,18 +538,25 @@ def _schedule_plan(state, now):
     floor = state["not_before"]
     pending = {req["gap"] for req in state["pending"]}
     active = state["active"]
+    releases = state.get("queued_releases", ())
+    finishing = {row["gap"] for row in releases}
     expired = None
     deadlines = []
     for lease in active:
         gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
         if expiry <= now:
             expired = expired or gap
-        elif gap not in pending:
+        elif gap not in pending and (not state["intake_armed"] or gap not in finishing):
             due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
             deadlines.append((due, expiry, gap))
     next_beat = min(((expiry, due, gap) for due, expiry, gap in deadlines if due <= now), default=None)
     beat = (argparse.Namespace(command="beat", gap=next_beat[2])
             if now >= floor and next_beat else None)
+    if state["intake_armed"] and now >= floor and not beat:
+        for row in releases:
+            if row["gap"] not in pending:
+                gap = row["gap"]
+                return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=gap)
     if pending:
         return _SchedulePlan(beat, "pending_request")
     if expired:
@@ -594,16 +638,19 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args.command == "next":
                     filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled
-            if fast_empty and message in ("empty", "rate_limited") and not expected_hard_empty:
+            if fast_empty and ((args.command == "next" and message == "empty" and not expected_hard_empty)
+                               or message == "rate_limited"):
                 fast_empty = False
                 print("intake cadence reverted: nonstandard wait or throttle", file=sys.stderr, flush=True)
-            if message in ("gone", "renewal_expired"):
+            if args.command == "release":
+                message = f"release {message} {args.gap}"
+            elif message in ("gone", "renewal_expired"):
                 message = f"{message} {args.gap}"
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
-    parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes automatic intake and renewal.")
+    parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes intake, renewal and queued releases.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
@@ -611,14 +658,15 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
     sub.add_parser("arm", help="enable scheduled intake up to the lease cap")
-    sub.add_parser("disarm", help="pause new intake without pausing renewals")
+    sub.add_parser("disarm", help="pause intake and queued releases without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
                                ("dispatched", "locally acknowledge dispatch for a held unexpired gap"),
-                               ("release", "release one held gap")]:
+                               ("release", "release one held gap now"),
+                               ("queue-release", "record a local release decision for the armed scheduler")]:
         p = sub.add_parser(command, help=help_text)
         p.add_argument("gap")
-        if command == "release":
+        if command in ("release", "queue-release"):
             p.add_argument("reason", choices=REASONS)
             p.add_argument("--program", help="SHA-256 for exhausted")
     p = sub.add_parser("recover", help="reconcile a pending request locally", description=__doc__,
@@ -632,6 +680,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             state = status(work, now)
             plan = _schedule_plan(state, now)
             state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
+            state["queued_releases"] = [
+                {"gap": row["gap"], "reason": row["reason"]} for row in state.get("queued_releases", ())
+            ]
             print(json.dumps(state))
             return 0
         if args.command == "schedule":
@@ -652,13 +703,16 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             code, message = 0, "intake armed" if args.command == "arm" else "intake disarmed"
         else:
             a = None if args.command == "receipt" else authority(work)
-            with writer(work, blocking=args.command == "dispatched") as db:
+            with writer(work, blocking=args.command in ("dispatched", "queue-release")) as db:
                 if args.command == "receipt":
                     print(export_receipt(db, work, args.gap))
                     return 0
                 if args.command == "dispatched":
                     _ack_dispatch(db, args.gap, clock())
                     code, message = 0, f"dispatched {args.gap}"
+                elif args.command == "queue-release":
+                    _queue_release(db, args.gap, args.reason, args.program, clock())
+                    code, message = 0, f"queued release {args.gap}"
                 elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:

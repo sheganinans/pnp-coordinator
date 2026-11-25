@@ -323,6 +323,71 @@ class DeskCommands(unittest.TestCase):
                       (start + 10, "next", ordinary, reply(receipt(6)))],
         )
 
+    def test_queued_release_renews_other_due_lease_then_releases_before_intake(self):
+        first_beat, second_beat = self.two_live_leases()
+        first, second = "L-meta-1", "L-meta-2"
+        start = second_beat + desk.BEAT_INTERVAL
+        self.now = first_beat + desk.BEAT_INTERVAL - 1
+        # Queue while disarmed; this is a local decision, not a request.
+        self.cmd("queue-release", first, "exhausted", "--program", "A" * 64)
+        self.cmd("queue-release", first, "exhausted", "--program", "a" * 64)
+        self.cmd("queue-release", first, "other", code=2)
+        self.assertEqual(self.status()["queued_releases"], [{"gap": first, "reason": "exhausted"}])
+        self.assertEqual(self.status()["active"][0]["beat"], first_beat)
+        log = self.run_schedule(
+            # Both leases become due once the operator arms the scheduler.
+            before_arm=lambda: setattr(self, "now", start),
+            jumps=[start + n for n in (4, 5, 9, 10)],
+            requests=[
+                (start, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (start + 5, "release", {"lease": str(UUID(int=1)), "reason": "exhausted", "program": "a" * 64},
+                 reply({"released": first, "reason": "exhausted"})),
+                (start + 10, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(3))),
+            ],
+        )
+        self.assertIn(f"release released {first}", log)
+        self.assertEqual(self.status()["queued_releases"], [])
+        self.assertEqual([row["gap"] for row in self.status()["active"]], [second, "L-meta-3"])
+
+    def test_uncertain_queued_release_moves_to_pending_and_is_not_replayed(self):
+        gap = self.acquire(1)
+        self.advance()
+        start = self.now
+        self.cmd("queue-release", gap, "missing_lemma")
+        log = self.run_schedule(
+            jumps=[start + desk.BACKOFF + 1],
+            requests=[(start, "release", {"lease": str(UUID(int=1)), "reason": "missing_lemma"},
+                       TimeoutError())],
+        )
+        self.assertIn("uncertain", log)
+        state = self.status()
+        self.assertEqual(state["queued_releases"], [])
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        pending, = state["pending"]
+        self.assertEqual((pending["action"], pending["gap"]), ("release", gap))
+        self.cmd("queue-release", gap, "missing_lemma", code=2)
+
+    def test_queued_release_at_capacity_refills_without_operator_rearm(self):
+        for n in range(1, 6):
+            self.acquire(n)
+        start = self.now + 5
+        gap = "L-meta-5"
+        self.cmd("queue-release", gap, "missing_lemma")
+        self.assertEqual(self.status()["wait_seconds"], 5)
+        self.run_schedule(
+            ordinary_only=False, jumps=[start - 1, start, start + 5, start + 10],
+            requests=[
+                (start, "release", {"lease": str(UUID(int=5)), "reason": "missing_lemma"},
+                 reply({"released": gap, "reason": "missing_lemma"})),
+                (start + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+            ],
+        )
+        state = self.status()
+        self.assertTrue(state["intake_armed"])
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual(state["queued_releases"], [])
+        self.assertNotIn(gap, [row["gap"] for row in state["active"]])
+
     def test_schedule_reverts_for_the_process_on_nonstandard_waits(self):
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
