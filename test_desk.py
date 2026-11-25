@@ -91,7 +91,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return beats
 
-    def run_schedule(self, *, jumps, requests, before_arm=None):
+    def run_schedule(self, *, jumps, requests, before_arm=None, with_hard=False):
         jumps, requests = iter(jumps), iter(requests)
         starting = True
 
@@ -127,8 +127,8 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
-            desk.main(["schedule"], work=self.work, clock=lambda: self.now,
-                      transport=transport, sleep=sleep)
+            desk.main(["schedule", *(["--with-hard"] if with_hard else [])],
+                      work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
         self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
         log = out.getvalue() + err.getvalue()
         self.assertIn("scheduler ready", log)
@@ -283,6 +283,45 @@ class DeskCommands(unittest.TestCase):
         )
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["wait_seconds"], 5)
+
+    def test_paired_schedule_hard_empty_keeps_shared_floor_without_disabling_ordinary_fast_wait(self):
+        base = self.now
+        empty = reply({"gap": None, "retry_after_s": 300})
+        params = {"handle": desk.HANDLE}
+        log = self.run_schedule(
+            with_hard=True, jumps=[base + n for n in (4, 5, 304, 305, 309, 310)],
+            requests=[
+                (base, "next", params, empty),
+                (base + 5, "next", params | {"hard": "1"}, empty),
+                (base + 305, "next", params, empty),
+                (base + 310, "next", params | {"hard": "1"}, reply(receipt(1))),
+            ],
+        )
+        self.assertEqual(log.splitlines().count("empty (5-second retry)"), 2)
+        self.assertNotIn("intake cadence reverted", log)
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
+
+    def test_paired_schedule_skips_hard_if_ordinary_fills_fifth_slot(self):
+        for n in range(1, 5):
+            self.acquire(n)
+        self.advance()
+        start = self.now
+
+        def checkpoints():
+            yield start + 5
+            self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+            self.cmd("disarm")
+            self.cmd("release", "L-meta-5", "missing_lemma",
+                     response=reply({"released": "L-meta-5", "reason": "missing_lemma"}))
+            self.cmd("arm")
+            yield start + 10
+
+        ordinary = {"handle": desk.HANDLE, "another": "1"}
+        self.run_schedule(
+            with_hard=True, jumps=checkpoints(),
+            requests=[(start, "next", ordinary, reply(receipt(5))),
+                      (start + 10, "next", ordinary, reply(receipt(6)))],
+        )
 
     def test_schedule_reverts_for_the_process_on_nonstandard_waits(self):
         body = {"gap": None, "retry_after_s": 300}

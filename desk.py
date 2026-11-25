@@ -321,6 +321,13 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
+def _standard_empty_reply(reply):
+    if reply.status != 200 or reply.retry_after is not None:
+        return False
+    body = response_object(reply.body)
+    return body is not None and body.get("retry_after_s") == STANDARD_EMPTY_WAIT
+
+
 def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
@@ -329,13 +336,9 @@ def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False)
         recovering = evidence is not None or req["status"] is not None
         if recovering:
             floor = max(floor, req["floor"])
-        shortened = False
-        if (fast_empty and not recovering and outcome == "empty"
-                and reply.status == 200 and reply.retry_after is None):
-            body = response_object(reply.body)
-            if body is not None and body.get("retry_after_s") == STANDARD_EMPTY_WAIT:
-                floor = received + FAST_EMPTY_WAIT
-                shortened = True
+        shortened = fast_empty and not recovering and outcome == "empty" and _standard_empty_reply(reply)
+        if shortened:
+            floor = received + FAST_EMPTY_WAIT
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
     return code, FAST_EMPTY if shortened else outcome
@@ -390,7 +393,10 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
         db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
                    (received, reply.status, reply.body, response_floor(reply, received, BACKOFF), rid))
     try:
-        return finish(db, req, reply, received, a, clock(), fast_empty=fast_empty)
+        code, message = finish(db, req, reply, received, a, clock(), fast_empty=fast_empty)
+        expected_hard_empty = (message == "empty" and action == "next" and args.hard
+                               and _standard_empty_reply(reply))
+        return code, message, expected_hard_empty
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -532,13 +538,15 @@ def _schedule_plan(state, now):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
-def _schedule(work, clock, transport, sleep):
+def _schedule(work, clock, transport, sleep, *, with_hard):
     authority(work)
     with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
         with writer(work, blocking=True) as db, db:
             db.execute("UPDATE intake SET armed=0")
-        print("scheduler ready (intake disarmed)", flush=True)
+        mode = "ordinary then hard" if with_hard else "ordinary only"
+        print(f"scheduler ready (intake disarmed; {mode})", flush=True)
         fast_empty = True
+        hard_next = False
         reported = {}
         while True:
             now = clock()
@@ -566,19 +574,27 @@ def _schedule(work, clock, transport, sleep):
             with writer(work, blocking=True) as db:
                 a = authority(work)
                 now = clock()
-                args = _schedule_plan(status(work, now), now).action
+                state = status(work, now)
+                args = _schedule_plan(state, now).action
                 if args is None:
                     continue
+                if args.command == "next":
+                    args.hard = hard_next
                 try:
-                    code, message = dispatch(db, args, a, clock, transport,
-                                             fast_empty=fast_empty and args.command == "next")
+                    code, message, expected_hard_empty = dispatch(
+                        db, args, a, clock, transport,
+                        fast_empty=fast_empty and args.command == "next" and not args.hard)
                 except _UncertainRequest as exc:
+                    hard_next = False
                     print(exc, file=sys.stderr, flush=True)
                     if fast_empty:
                         fast_empty = False
                         print("intake cadence reverted: uncertain request", file=sys.stderr, flush=True)
                     continue  # The pending row fences this request, not unrelated leases.
-            if fast_empty and message in ("empty", "rate_limited"):
+                if args.command == "next":
+                    filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
+                    hard_next = with_hard and not args.hard and not filled
+            if fast_empty and message in ("empty", "rate_limited") and not expected_hard_empty:
                 fast_empty = False
                 print("intake cadence reverted: nonstandard wait or throttle", file=sys.stderr, flush=True)
             if message in ("gone", "renewal_expired"):
@@ -591,8 +607,10 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
-    sub.add_parser("schedule", help="supervise renewals and continuously fill armed ordinary intake")
-    sub.add_parser("arm", help="enable ordinary intake up to the lease cap")
+    schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
+    schedule.add_argument("--with-hard", action="store_true",
+                          help="follow each ordinary request with one hard request after the shared floor")
+    sub.add_parser("arm", help="enable scheduled intake up to the lease cap")
     sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
@@ -617,13 +635,13 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             print(json.dumps(state))
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep)
+            _schedule(work, clock, transport, sleep, with_hard=args.with_hard)
             return 0
         if args.command == "next":
             a = authority(work)
             with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
                 with writer(work) as db:
-                    code, message = dispatch(db, args, a, clock, transport)
+                    code, message, _ = dispatch(db, args, a, clock, transport)
         elif args.command in ("arm", "disarm"):
             authority(work)
             with writer(work, blocking=True) as db, db:
@@ -644,7 +662,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:
-                    code, message = dispatch(db, args, a, clock, transport)
+                    code, message, _ = dispatch(db, args, a, clock, transport)
         print(message)
         return code
     except DeskError as exc:

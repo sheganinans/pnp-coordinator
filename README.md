@@ -12,7 +12,7 @@
 
 | Tool | What it owns |
 |---|---|
-| `python3 desk.py --help` | `status` reports local state, including `intake_armed` and `undispatched`; `dispatched GAP` records local dispatch for a currently held, unexpired lease; `receipt` writes a private grant export; `recover` reconciles a recorded request locally. `schedule` is the single supervised process for periodic renewals and ordinary intake. `arm`/`disarm` change only local intake permission. `next [--hard]` is one-shot and unavailable while the scheduler owns intake, even if disarmed. `beat` and `release` are one-shot operations on a registered lease. Only the coordinator runs these commands. |
+| `python3 desk.py --help` | `status` reports local state, including `intake_armed` and `undispatched`; `dispatched GAP` records local dispatch for a currently held, unexpired lease; `receipt` writes a private grant export; `recover` reconciles a recorded request locally. `schedule [--with-hard]` is the single supervised process for periodic renewals and intake. `arm`/`disarm` change only local intake permission. `next [--hard]` is one-shot and unavailable while the scheduler owns intake, even if disarmed. `beat` and `release` are one-shot operations on a registered lease. Only the coordinator runs these commands. |
 | `bash proof.sh help` | `fetch` refreshes accepted `upstream/main` and prints its SHA without moving the verifier checkout. `verifier SHA` rotates and warms the trusted verifier between checks. `attach` connects the pinned runtime; `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is a queued diagnostic, not a verdict. |
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
 | `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
@@ -49,7 +49,7 @@ For an authorized replacement or new live session, start one named omp `bash` se
 ```json
 {
   "name": "desk-schedule",
-  "command": "exec python3 -u desk.py schedule",
+  "command": "exec python3 -u desk.py schedule --with-hard",
   "ready": {"log": "^scheduler ready", "timeout": 15},
   "notify": "^(grant |gone |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|intake cadence reverted|standby:|handoff conflicts|invalid private|another intake)"
 }
@@ -65,13 +65,15 @@ The top-level `undispatched` list contains gap IDs of registered leases without 
 
 ### Intake cadence
 
-Only `python3 desk.py schedule` uses a 5-second shared retry floor instead of 300 seconds, and only for a fresh ordinary `/desk/next` reply with HTTP 200, no assignment, `"retry_after_s": 300` in the JSON body, and no HTTP `Retry-After` header. Each shortened wait logs `empty (5-second retry)`. Manual `next` and `next --hard`, and recovered or interrupted replies, retain their full applicable retry floors.
+Production `schedule --with-hard` starts with an ordinary request, then makes one hard request at the next eligible opportunity. They share the same retry floor, renewal priority and five-lease cap; there are no simultaneous requests. If the ordinary request fills slot five, skip its hard companion entirely; when a slot reopens, start with ordinary intake. A restart or an uncertain request resets the pair to ordinary, and uncertainty still requires reconciliation before intake resumes. To operate ordinary-only, restart without `--with-hard`.
+
+Only a fresh scheduled **ordinary** empty reply with HTTP 200, `"retry_after_s": 300` and no HTTP `Retry-After` header gets a five-second shared floor (`empty (5-second retry)`). A scheduled hard request keeps its full advertised wait (300 seconds on a standard empty reply), which also delays the next ordinary request. A standard hard empty does not disable the ordinary shortcut. Manual and recovered requests keep their full applicable floors.
 
 The first unusual empty reply (including any empty reply with an HTTP `Retry-After` header), HTTP 429, or uncertain scheduler request reverts to full waits for the rest of that process and logs a notice starting with `intake cadence reverted`. An explicit operator restart restores the shorter cadence for qualifying replies, but cannot shorten an existing persisted retry floor. Pending requests still block intake without stopping unrelated renewals.
 
 ## One assignment, end to end
 
-1. **Intake and renewal.** Only the main session operates the desk. When authorized, [reconcile existing grants, alerts and jobs](#resume-after-compaction) first, then keep exactly one supervised `python3 desk.py schedule` running for the handle. It prints `scheduler ready`, starts disarmed, and normally renews held, nonexpired leases every ten minutes whether or not intake is armed. `python3 desk.py arm` enables continuous, serialized ordinary intake up to five confirmed active leases, including those still undispatched. `python3 desk.py disarm` prevents new intake but cannot undo a request already sent. At capacity, no `next` is sent, but normal renewals continue; if armed, the scheduler fills a slot when the intake policy next permits it.
+1. **Intake and renewal.** Only the main session operates the desk. When authorized, [reconcile grants, alerts and jobs](#resume-after-compaction), then run the one [supervised scheduler](#launching-the-scheduler). It starts disarmed and normally renews nonexpired leases every ten minutes whether intake is armed or not. `python3 desk.py arm` enables serialized intake up to five confirmed leases, including undispatched ones. `disarm` stops new intake but cannot undo a sent request. At capacity, neither kind of `next` is sent; normal renewals continue.
 
    Confirmed grants, including ones recovered from uncertain requests, leave the arm state unchanged, as do known empty, throttled and already-held replies. Treat `grant GAP` as a wakeup, not a complete queue: sweep `status` for all `undispatched` gaps on wakeup and when resuming, since notices can be delayed. Confirm each lease and dispatch its lead without disarming for ordinary preparation or waiting for a candidate, PR or public verdict. `renewed GAP until ...` reports a confirmed renewal; on `gone GAP`, confirm the ledger state, record the loss and cancel only the affected proof subtree. Use the exact registered gap ID for desk actions, not a guess.
 
@@ -81,7 +83,7 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
 
    Reconcile uncertainty diagnostics against `status` and actual jobs before acting on an affected grant. An ambiguous `next` blocks intake pending recovery, not unrelated renewals. An ambiguous `beat` blocks renewal of that lease and intake, not renewal of other leases. Do not treat a timeout as a refusal or continue proof work on a lease whose renewal is uncertain; use `python3 desk.py recover --help` and verify the outcome before resuming.
 
-   Do not run parallel pollers. `python3 desk.py next` is an explicit one-shot outside the scheduler; `--hard` is a deliberate request for hard work, never a fill strategy. Neither can run while the scheduler owns the intake lock. For search assignments preserve the posted shard and bounds. Follow [current desk rules](https://pequalnp.com/join.txt).
+   Do not run parallel pollers. `python3 desk.py next` and `next --hard` are explicit one-shot requests outside the scheduler. Neither can run while the scheduler owns the intake lock, even if disarmed. For search assignments preserve the posted shard and bounds. Follow [current desk rules](https://pequalnp.com/join.txt).
 2. **Isolate the proof.** Use a fresh task directory for each grant/regrant; don't reuse a dirty branch. Keep private run evidence outside the proof worktree. With `P=$PWD/.workdir/proofs` and `RUN` an absolute unique directory under `.workdir/runs/`:
 
    ```sh
