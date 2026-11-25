@@ -53,6 +53,7 @@ CAPACITY = 5
 BEAT_INTERVAL = 600
 STANDARD_EMPTY_WAIT = 300
 TRIAL_EMPTY = "empty (five-poller trial)"
+TRIAL_MAX_WAITS = 30
 # Observed empty intake backoff plus one request allowance.
 INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
@@ -531,15 +532,16 @@ def _schedule_plan(state, now):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
-def _schedule(work, clock, transport, sleep, *, trial_five_poller=False):
+def _schedule(work, clock, transport, sleep, *, trial_waits=0):
     authority(work)
     with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
         with writer(work, blocking=True) as db, db:
             db.execute("UPDATE intake SET armed=0")
         print("scheduler ready (intake disarmed)", flush=True)
-        trial_left = 3 if trial_five_poller else 0
+        trial_left = trial_waits
+        trial_final_request = False
         if trial_left:
-            print("five-poller trial armed for three standard empty replies", flush=True)
+            print(f"five-poller trial armed for {trial_left} standard empty replies", flush=True)
         reported = {}
         while True:
             now = clock()
@@ -576,10 +578,15 @@ def _schedule(work, clock, transport, sleep, *, trial_five_poller=False):
                     if trial_left:
                         trial_left = 0
                         print("five-poller trial stopped on uncertain request", file=sys.stderr, flush=True)
+                    trial_final_request = False
                     continue  # The pending row fences this request, not unrelated leases.
+            if trial_final_request and args.command == "next":
+                print(f"five-poller trial complete: final request {message}", flush=True)
+                trial_final_request = False
             if message == TRIAL_EMPTY:
                 trial_left -= 1
                 message += f"; {trial_left} shortened waits left after this one"
+                trial_final_request = trial_left == 0
             elif trial_left and message in ("empty", "rate_limited"):
                 trial_left = 0
                 print("five-poller trial stopped on a different wait or throttle", file=sys.stderr, flush=True)
@@ -594,8 +601,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
     p = sub.add_parser("schedule", help="supervise renewals and continuously fill armed ordinary intake")
-    p.add_argument("--trial-five-poller", action="store_true",
-                   help="compare three standard empty-reply waits at five times the usual cadence")
+    p.add_argument("--trial-five-poller", nargs="?", const=3, default=0, type=int,
+                   metavar="WAITS", help=f"shorten 1–{TRIAL_MAX_WAITS} standard empty waits (default: 3 when enabled)")
     sub.add_parser("arm", help="enable ordinary intake up to the lease cap")
     sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
@@ -612,6 +619,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     p.add_argument("request", help="request ID from status (not a lease UUID)")
     p.add_argument("--evidence", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "schedule" and not 0 <= args.trial_five_poller <= TRIAL_MAX_WAITS:
+        parser.error(f"--trial-five-poller must be between 0 and {TRIAL_MAX_WAITS} (0 disables it)")
     try:
         if args.command == "status":
             now = clock()
@@ -621,7 +630,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             print(json.dumps(state))
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep, trial_five_poller=args.trial_five_poller)
+            _schedule(work, clock, transport, sleep, trial_waits=args.trial_five_poller)
             return 0
         if args.command == "next":
             a = authority(work)

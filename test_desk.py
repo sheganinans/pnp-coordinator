@@ -291,6 +291,25 @@ class DeskCommands(unittest.TestCase):
         )
         self.assertEqual(self.status()["wait_seconds"], 300)
 
+    def test_schedule_long_trial_stops_after_selected_limit(self):
+        start = self.now
+        empty = reply({"gap": None, "retry_after_s": 300})
+        slots = [start + 60 * i for i in range(31)]
+        log = self.run_schedule(
+            "--trial-five-poller", "30",
+            jumps=slots[1:],
+            requests=[(slot, "next", {"handle": desk.HANDLE}, empty) for slot in slots],
+        )
+        self.assertEqual(log.count("shortened waits left after this one"), 30)
+        self.assertIn("five-poller trial complete: final request empty", log)
+        self.assertEqual(self.status()["wait_seconds"], 300)
+
+    def test_schedule_rejects_unbounded_trial_before_touching_ledger(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            self.cmd("schedule", "--trial-five-poller", "31")
+        self.assertEqual(exc.exception.code, 2)
+        self.assertFalse((self.work / "desk").exists())
+
     def test_schedule_five_poller_trial_stops_on_nonstandard_waits(self):
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
