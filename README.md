@@ -41,6 +41,21 @@ The second `inspect` must say `archive: verified`. `.workdir/retirement/` contai
 - Before live work, fetch `upstream/main` **inside the proof checkout**, pin the commit, and compare the toolchain and manifest. Refresh a clean trusted checkout and its verifier only between checks; if pins or checker interfaces change, reconcile them before using it. Do not use a worker-modified checker or change the shared Mathlib tree to fix a candidate.
 - `bash proof.sh verifier` builds the upstream verifier. On NixOS it uses the retained `patchelf` and patches a private copy only. The upstream build queue is shared by this coordinator's worktrees. Configure slot/job limits in `.workdir/build-queue/` according to available memory; five leases need not mean five simultaneous Lean builds.
 
+## Launching the scheduler
+
+For an authorized replacement or new live session, start one named omp `bash` service from the coordinator root. Use these launch fields:
+
+```json
+{
+  "name": "desk-schedule",
+  "command": "exec python3 -u desk.py schedule",
+  "ready": {"log": "^scheduler ready", "timeout": 15},
+  "notify": "^(grant |renewed |gone |renewal_expired |renewal at risk |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
+}
+```
+
+Readiness means the process is running, not that a lease has renewed. Inspect the actual service with `proc://desk-schedule`; the desk ledger records confirmed grants and renewals. On `renewal at risk`, check the lease expiry, shared floor and pending actions; don't assume the notice itself confirms loss. If the scheduler exits, reconcile live leases and in-flight requests before replacing it. Arm explicitly after reconciling and dispatching any existing grants.
+
 ## One assignment, end to end
 
 1. **Intake and renewal.** Only the main session operates the desk. When authorized, [reconcile existing grants, alerts and jobs](#resume-after-compaction) first, then keep exactly one supervised `python3 desk.py schedule` running for the handle. It prints `scheduler ready`, starts disarmed, and renews held, nonexpired leases every ten minutes whether or not intake is armed. `python3 desk.py arm` permits ordinary intake below five distinct active leases; `python3 desk.py disarm` prevents new intake but cannot undo a request already sent. At capacity, no `next` is sent, but renewals continue; if armed, the scheduler fills a slot when one opens.

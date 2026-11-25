@@ -2,7 +2,14 @@
 
 This is the private operator repository for `sheganinans` on [open-goat/pequalnp-proofs](https://github.com/open-goat/pequalnp-proofs). It is not the public fork. Start at [the operating contract](../README.md); the assigned proof tree's `CONTRIBUTING.md` and [current desk rules](https://pequalnp.com/join.txt) govern submissions. No Linear team or project is bound. Do not install plugins, create a tracker, activate, start the scheduler, or arm intake on session startup.
 
-After compaction or restart, use the [resume checklist and tool index](../README.md#resume-after-compaction). Reconcile the desk ledger, scheduler alerts, actual omp jobs and private run records before starting replacements or resuming affected work. The single supervised scheduler starts disarmed and renews held leases even while disarmed. Only the main session arms intake, after adopting and dispatching any new grant. Disarm before the final manual beat, PR or release; rearm after the action and reconciliation only if authorized. Use exact registered gap IDs. In standby, `python3 handoff.py inspect` shows the outgoing owner's redacted state. Local activation does not override an owner pause.
+## Resume and desk decisions
+
+Use the [resume checklist](../README.md#resume-after-compaction) and [scheduler launch recipe](../README.md#launching-the-scheduler). In standby, `python3 handoff.py inspect` shows redacted handoff state. Local activation does not override an owner pause.
+
+- **Resume:** Reconcile `desk.py status`, actual omp jobs, and each grant's `$RUN/work.md`. Adopt the healthy authorized scheduler; do not start a duplicate or assume `intake_armed` proves it is alive.
+- **Grant:** Confirm the live lease, dispatch its proof lead, then rearm immediately if authorized. Do not wait for a candidate or verdict. The lead decides whether to delegate further.
+- **Priority:** Disarm intake before the final manual beat, PR or release. Automatic renewals continue, and the retry floor still applies. Rearm after reconciling the action.
+- **Alerts:** Stop the affected proof subtree on confirmed loss or recorded expiry. Reconcile uncertain requests before resuming affected work; never replay them to discover the outcome. Keep unrelated leases moving.
 
 ## Native omp teams
 
