@@ -91,7 +91,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return beats
 
-    def run_schedule(self, *, jumps, requests, before_arm=None, with_hard=False):
+    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True):
         jumps, requests = iter(jumps), iter(requests)
         starting = True
 
@@ -127,7 +127,7 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
-            desk.main(["schedule", *(["--with-hard"] if with_hard else [])],
+            desk.main(["schedule", *(["--ordinary-only"] if ordinary_only else [])],
                       work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
         self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
         log = out.getvalue() + err.getvalue()
@@ -289,7 +289,7 @@ class DeskCommands(unittest.TestCase):
         empty = reply({"gap": None, "retry_after_s": 300})
         params = {"handle": desk.HANDLE}
         log = self.run_schedule(
-            with_hard=True, jumps=[base + n for n in (4, 5, 304, 305, 309, 310)],
+            ordinary_only=False, jumps=[base + n for n in (4, 5, 304, 305, 309, 310)],
             requests=[
                 (base, "next", params, empty),
                 (base + 5, "next", params | {"hard": "1"}, empty),
@@ -318,7 +318,7 @@ class DeskCommands(unittest.TestCase):
 
         ordinary = {"handle": desk.HANDLE, "another": "1"}
         self.run_schedule(
-            with_hard=True, jumps=checkpoints(),
+            ordinary_only=False, jumps=checkpoints(),
             requests=[(start, "next", ordinary, reply(receipt(5))),
                       (start + 10, "next", ordinary, reply(receipt(6)))],
         )

@@ -608,8 +608,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
-    schedule.add_argument("--with-hard", action="store_true",
-                          help="follow each ordinary request with one hard request after the shared floor")
+    schedule.add_argument("--ordinary-only", action="store_true",
+                          help="skip the usual hard request after each eligible ordinary request")
     sub.add_parser("arm", help="enable scheduled intake up to the lease cap")
     sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
@@ -635,7 +635,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             print(json.dumps(state))
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep, with_hard=args.with_hard)
+            _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only)
             return 0
         if args.command == "next":
             a = authority(work)

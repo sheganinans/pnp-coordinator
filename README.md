@@ -12,7 +12,7 @@
 
 | Tool | What it owns |
 |---|---|
-| `python3 desk.py --help` | `status` reports local state, including `intake_armed` and `undispatched`; `dispatched GAP` records local dispatch for a currently held, unexpired lease; `receipt` writes a private grant export; `recover` reconciles a recorded request locally. `schedule [--with-hard]` is the single supervised process for periodic renewals and intake. `arm`/`disarm` change only local intake permission. `next [--hard]` is one-shot and unavailable while the scheduler owns intake, even if disarmed. `beat` and `release` are one-shot operations on a registered lease. Only the coordinator runs these commands. |
+| `python3 desk.py --help` | `status` reports local state, including `intake_armed` and `undispatched`; `dispatched GAP` records local dispatch for a currently held, unexpired lease; `receipt` writes a private grant export; `recover` reconciles a recorded request locally. `schedule [--ordinary-only]` is the single supervised process for periodic renewals and intake. `arm`/`disarm` change only local intake permission. `next [--hard]` is one-shot and unavailable while the scheduler owns intake, even if disarmed. `beat` and `release` are one-shot operations on a registered lease. Only the coordinator runs these commands. |
 | `bash proof.sh help` | `fetch` refreshes accepted `upstream/main` and prints its SHA without moving the verifier checkout. `verifier SHA` rotates and warms the trusted verifier between checks. `attach` connects the pinned runtime; `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is a queued diagnostic, not a verdict. |
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
 | `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
@@ -49,7 +49,7 @@ For an authorized replacement or new live session, start one named omp `bash` se
 ```json
 {
   "name": "desk-schedule",
-  "command": "exec python3 -u desk.py schedule --with-hard",
+  "command": "exec python3 -u desk.py schedule",
   "ready": {"log": "^scheduler ready", "timeout": 15},
   "notify": "^(grant |gone |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|intake cadence reverted|standby:|handoff conflicts|invalid private|another intake)"
 }
@@ -67,7 +67,7 @@ The top-level `undispatched` list contains gap IDs of registered leases without 
 
 ### Intake cadence
 
-Production `schedule --with-hard` starts with an ordinary request, then makes one hard request at the next eligible opportunity. They share the same retry floor, renewal priority and five-lease cap; there are no simultaneous requests. If the ordinary request fills slot five, skip its hard companion entirely; when a slot reopens, start with ordinary intake. A restart or an uncertain request resets the pair to ordinary, and uncertainty still requires reconciliation before intake resumes. To operate ordinary-only, restart without `--with-hard`.
+`schedule` starts with an ordinary request, then makes one hard request at the next eligible opportunity. They share the same retry floor, renewal priority and five-lease cap; there are no simultaneous requests. If the ordinary request fills slot five, skip its hard companion entirely; when a slot reopens, start with ordinary intake. A restart or an uncertain request resets the pair to ordinary, and uncertainty still requires reconciliation before intake resumes. To opt out, restart with `schedule --ordinary-only`.
 
 Only a fresh scheduled **ordinary** empty reply with HTTP 200, `"retry_after_s": 300` and no HTTP `Retry-After` header gets a five-second shared floor (`empty (5-second retry)`). A scheduled hard request keeps its full advertised wait (300 seconds on a standard empty reply), which also delays the next ordinary request. A standard hard empty does not disable the ordinary shortcut. Manual and recovered requests keep their full applicable floors.
 
