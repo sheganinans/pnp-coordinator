@@ -13,9 +13,10 @@
 | Tool | What it owns |
 |---|---|
 | `python3 desk.py --help` | `status` reports local state, including `intake_armed` and `undispatched`; `dispatched GAP` records local dispatch for a currently held, unexpired lease; `receipt` writes a private grant export; `recover` reconciles a recorded request locally. `schedule` is the single supervised process for periodic renewals and ordinary intake. `arm`/`disarm` change only local intake permission. `next [--hard]` is one-shot and unavailable while the scheduler owns intake, even if disarmed. `beat` and `release` are one-shot operations on a registered lease. Only the coordinator runs these commands. |
-| `bash proof.sh help` | Maintains the trusted checkout/verifier and attaches the pinned runtime to an isolated worktree. `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is the worker's queued build, not a submission verdict. |
+| `bash proof.sh help` | `fetch` refreshes accepted `upstream/main` and prints its SHA without moving the verifier checkout. `verifier SHA` rotates and warms the trusted verifier between checks. `attach` connects the pinned runtime; `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is a queued diagnostic, not a verdict. |
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
-| `python3 check.py --help` | Verifies the candidate against the receipt; supplies `ready.json` for the actual checked bytes. |
+| `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
+| `python3 check.py --help` | Verifies a candidate on its own trusted pin with a compatible pinned verifier; records both SHAs and the checked blob in `ready.json`. |
 | `python3 verdict.py PR "$RUN/ready.json"` | Read-only comparison of the upstream PR with the submitted readiness record. Does not open, retry, or release anything. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
 
@@ -38,8 +39,8 @@ The second `inspect` must say `archive: verified`. `.workdir/retirement/` contai
 ## Proof environment
 
 - `.workdir/proofs` is the trusted upstream snapshot. `bash proof.sh prepare` seeds a missing checkout from public upstream or a specified local source and ref. The one-time migration commands are `python3 runtime.py plan DONOR` and `python3 runtime.py import DONOR`. Once installed, the donor is not consulted. Preserve both `.workdir/runtime` and its `runtime-install.*` target, including the registered Nix GC roots. Re-register Nix roots if restoring to a different path/machine.
-- Before live work, fetch `upstream/main` **inside the proof checkout**, pin the commit, and compare the toolchain and manifest. Refresh a clean trusted checkout and its verifier only between checks; if pins or checker interfaces change, reconcile them before using it. Do not use a worker-modified checker or change the shared Mathlib tree to fix a candidate.
-- `bash proof.sh verifier` builds the upstream verifier. On NixOS it uses the retained `patchelf` and patches a private copy only. The upstream build queue is shared by this coordinator's worktrees. Configure slot/job limits in `.workdir/build-queue/` according to available memory; five leases need not mean five simultaneous Lean builds.
+- Fetch before dispatch and again before publication with `bash proof.sh fetch`. Branch new work from the returned SHA, not the verifier's `HEAD`. Keep each active worktree on its recorded pin until an explicit recheck. Accepted proof additions improve examples and reveal settled steps without invalidating a check. Changes to the checker, Lean sources outside `Outside`, the build tools or runtime pins require reconciliation; never use a worker-modified checker or change shared Mathlib to fix a candidate.
+- `bash proof.sh verifier SHA` rotates a clean trusted checkout to an exact accepted SHA and warms `checklemma` and `PEqualNP.Defs`. Do this between checks and wrapper builds, not for each proof-only commit. On NixOS it patches a private executable copy. If runtime pins differ, rotation stops before moving the checkout; if warming fails after moving it, resolve the fault before accepting another check. Five leases need not mean five Lean builds. Standalone solvers bypass the build queue; bound time and memory explicitly. A killed or timed-out probe gives no exclusion.
 
 ## Launching the scheduler
 
@@ -81,18 +82,24 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
    Reconcile uncertainty diagnostics against `status` and actual jobs before acting on an affected grant. An ambiguous `next` blocks intake pending recovery, not unrelated renewals. An ambiguous `beat` blocks renewal of that lease and intake, not renewal of other leases. Do not treat a timeout as a refusal or continue proof work on a lease whose renewal is uncertain; use `python3 desk.py recover --help` and verify the outcome before resuming.
 
    Do not run parallel pollers. `python3 desk.py next` is an explicit one-shot outside the scheduler; `--hard` is a deliberate request for hard work, never a fill strategy. Neither can run while the scheduler owns the intake lock. For search assignments preserve the posted shard and bounds. Follow [current desk rules](https://pequalnp.com/join.txt).
-2. **Isolate the proof.** Use a fresh task directory for each grant/regrant; don't reuse a dirty branch. Keep private run evidence outside the proof worktree. With `P=$PWD/.workdir/proofs`, `RUN` an absolute unique directory under `.workdir/runs/`, and `REV` the trusted upstream SHA:
+2. **Isolate the proof.** Use a fresh task directory for each grant/regrant; don't reuse a dirty branch. Keep private run evidence outside the proof worktree. With `P=$PWD/.workdir/proofs` and `RUN` an absolute unique directory under `.workdir/runs/`:
 
    ```sh
    umask 077
    mkdir -p "$RUN"
+   RECEIPT=$(python3 desk.py receipt "$GAP")
+   REV=$(bash proof.sh fetch)
+   python3 race.py --receipt "$RECEIPT" --ref "$REV" > "$RUN/race-dispatch.json"
+   jq -e '.present == false' "$RUN/race-dispatch.json" >/dev/null || exit 1
    git -C "$P" worktree add --detach "$RUN/tree" "$REV"
    PNP_TREE="$RUN/tree" bash proof.sh attach
-   RECEIPT=$(python3 desk.py receipt "$GAP")
+   mkdir -p "$RUN/scratch"
    python3 brief.py --checkout "$P" --ref "$REV" --receipt "$RECEIPT" > "$RUN/brief.md"
    ```
 
-   For reoffers, apply the [prior-evidence review](.omp/AGENTS.md#evidence-on-reoffer-and-release) before dispatch; `--evidence FILE` can include a selected obstruction in the brief. A worker gets the brief, its own scratch, `PNP_TREE` and `bash /path/to/pnp/proof.sh build ...`; it does **not** get `$RECEIPT`. Distinguish identifying a useful proof family from copying a proof or importing a module the desk did not permit. For hard cases use the [native omp delegation contract](.omp/AGENTS.md#native-omp-teams).
+   A canonical path present on accepted upstream requires desk reconciliation before dispatch. An open PR, even with a positive comment, is not cause to auto-release. Search is bounded by title, time and count; absent results do not prove there's no competition. `head-prefix-only` is not a verified full-head verdict. Pass only relevant public diagnostics and their limits to the lead. If GitHub search is unavailable but the accepted pin and lease are confirmed, proceed and record the evidence gap.
+
+   For reoffers, review [prior evidence](.omp/AGENTS.md#evidence-on-reoffer-and-release); `--evidence FILE` can include a selected obstruction. A worker gets the brief, scratch, `PNP_TREE` and `bash /path/to/pnp/proof.sh build ...`, never `$RECEIPT`. Prefer [replaying a proof family](#replaying-a-proof-family) to starting over. For hard cases see the [native omp delegation contract](.omp/AGENTS.md#native-omp-teams).
 
    Write the private `$RUN/work.md` before dispatch. Once the matching proof lead is confirmed in actual omp jobs and its ID is recorded, run `python3 desk.py dispatched "$GAP"`. This is a local, idempotent acknowledgement for the currently held, unexpired lease; it does not call the desk or start a worker. If recovering after dispatch but before acknowledgement, adopt the matching lead and record dispatch rather than launching it again.
 3. **Verify.** Integrate only the worker's returned candidate at the assigned path. Review code before compiling it; Lean elaboration can execute code. For untrusted source use an isolated environment. Run the pinned upstream text/import guards, dependency-closure check, and kernel checker as one gate:
@@ -102,12 +109,33 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
      > "$RUN/ready.json" 2> "$RUN/check.log"
    ```
 
-   Only exit 0 produces a readiness record; capture the descriptor/log anew after any edit. A checker infrastructure fault is not a mathematical rejection. Prefer a full proof to a new reduction. If the live step is the last open child of a recorded reduction, prioritize closing it. For a permitted cut, check with `--cut K`; a local pass establishes neither eligibility nor credit.
+   Only exit 0 emits a readiness record. The gate uses the run's unchanged accepted pin for its one-file diff and dependencies; it rejects an incompatible verifier. Refresh the record/log after any edit or re-pin. A checker infrastructure fault is not a mathematical rejection. Prefer a full proof to a new reduction. If the live step is the last open child of a recorded reduction, prioritize closing it. For a permitted cut, use `--cut K` with `check.py` and `race.py`; a local pass establishes neither eligibility nor credit.
 
    Preserve the [archived cut inventory](.workdir/retirement/checkouts/pequalnp5/files/.workdir/coordinator/queue.tsv) and referenced commits. If retry is authorized, dispatch **at most one queued cut** before returning to ordinary assignment handling; this does not pause scheduler intake. First verify a current lease for that step, `reductions: true` on its desk row, the open global reduction switch, contributor capacity, and parent eligibility and capacity. A sketch requesting a cut cannot override these conditions. Never withdraw a reduction without explicit owner approval.
-4. **Submit only when live participation is authorized.** In the *proof* tree create one branch, one commit adding just the assigned path. Verify its Git blob equals `ready.json:git_blob`; use the public noreply commit identity. Check current desk eligibility. Push only that branch to the owner's fork. **Disarm intake before the final manual beat, PR and release.** Reconcile any in-flight intake or alert affecting the operation. **Renew the exact registered lease successfully immediately before opening the one-file upstream PR** with `python3 desk.py beat "$GAP"`; an automatic renewal is not this submission gate. If the beat fails or returns 410, do not open the PR. Record the URL; if PR creation is ambiguous, look up the upstream PR by head before retrying. Release submitted work only after confirmed submission, with the appropriate reason. Disarm before a standalone release too. Do not use upstream `pnp.sh next/submit` alongside this ledger. On release or confirmed loss, end only the affected proof subtree, not unrelated branches. After reconciling the action, rearm if the operator's mandate allows and sweep for any grants received before disarm took effect.
+4. **Submit only when live participation is authorized.** Before pushing, preflight the checked bytes:
+
+   ```sh
+   REV=$(bash proof.sh fetch)
+   python3 race.py --receipt "$RECEIPT" --ref "$REV" --ready "$RUN/ready.json" > "$RUN/race-submit.json"
+   jq -e '.present == false' "$RUN/race-submit.json" >/dev/null || exit 1
+   ```
+
+   If the exact path is already on accepted main, reconcile instead of opening a redundant PR. If checker/build inputs or existing outside dependencies changed, review the changes, re-pin cleanly and recheck. Do not rebase or recompile solely for unrelated accepted proof additions. PR metadata is advisory, not an eligibility decision.
+
+   In the *proof* tree create one branch, one commit adding just the assigned path from the checked base. Verify its Git blob equals `ready.json:git_blob`, use the public noreply identity and push only that branch to the owner's fork via SSH. If the push materially delays submission, repeat preflight before the final beat. **Disarm intake before the final manual beat, PR and release.** Reconcile affected intake or alerts. **Renew the exact registered lease successfully immediately before opening the one-file upstream PR** with `python3 desk.py beat "$GAP"`. An automatic renewal is not this gate; if the beat fails or returns 410, do not open the PR.
+
+   Record the URL; if creation is ambiguous, look up the upstream PR by head before retrying. Release with `submitted` after confirming the PR added the checked bytes, **not after the checker or merge verdict**. Disarm before a standalone release too. Do not use upstream `pnp.sh next/submit` alongside this ledger. On release or confirmed loss, end only the affected subtree. Rearm after reconciliation if authorized, then sweep for grants received before disarm took effect.
 5. **Account for the outcome.** `python3 verdict.py PR "$RUN/ready.json"` reads GitHub and compares author, base, changed path and Git blob to local evidence; for a merge it checks the blob at the merge commit. An open or closed-unmerged PR is **not** counted as a proof. Inspect authoritative comments to distinguish lost race, withdrawn step, checker rejection and infrastructure fault. Record the comment URL rather than guessing why. A merged reduction is not a closed proof; site credit is a separate observation.
 
 Keep a private `$RUN/work.md` outside the proof worktree. Key it by gap ID and grant time so reoffers can be found without opening receipts. Record the trusted SHA, assigned tree, task family, model/version/effort if known, actual omp proof lead ID, and the current phase and next action. Link the matching brief, prior evidence used or ruled out, checker log/readiness record, and any branch, PR or unresolved operation. Update it at dispatch, candidate handoff, submission, and loss or release; renewals and request IDs remain authoritative in the desk ledger, not in copied notes. Never put private lease UUIDs or credentials in the run note or worker brief.
 
 Record grant, checker-ready, submission and verdict times to measure **grant → ready**, **ready → PR**, and **PR → merge** separately. Preserve exact failed claims or bounded negative results for reoffers. To compare models, use matched offline tasks under the same harness, not the leaderboard's merge timestamps.
+
+## Replaying a proof family
+
+Use the posted statement, not its title or leaderboard credit, to define the family. Pick an accepted proof by its hypotheses and method; record the exact SHA and path. An open PR can flag a race or an obstruction, not supply trusted source.
+
+- For a finite certificate, regenerate inputs from the exact statement, verify the instance-specific premises and replay the certificate. Do not reuse a certificate merely because another declaration has the same shape.
+- For a transfer argument, check the explicit mapping or restriction, every changed hypothesis and any quantitative bound it must preserve. An isomorphism of a residual instance is not evidence for the cost of reaching it.
+
+Reuse the invariant or certificate construction, not the conclusion. Preserve replay commands, per-instance assumptions, bounds and failure evidence for the next lease. Keep generators out of the one-file PR and attribute reused arguments. Value submissions are a separate upstream mode and not supported by this ordinary-proof loop.

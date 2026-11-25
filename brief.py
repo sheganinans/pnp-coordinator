@@ -22,6 +22,27 @@ STOP = set("""theorem lemma by fun forall exists let have show from in if then e
     PEqualNP Mathlib OfNat ofNat Decidable decide""".split())
 COMMON = set("val card size length mem univ map filter true false eval getD".split())
 IDENT = re.compile(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*")
+NUMERAL = re.compile(r"(?<![\w.'#])\d+(?![\w.'])")
+
+
+def family_signature(text):
+    # This is deliberately a lexical hint, not a Lean parser. Do not
+    # wildcard quoted data, comments, dotted literals, or identifier suffixes.
+    if any(marker in text for marker in ('"', "`", "/-", "--", "«")):
+        return None
+    text = " ".join(text.split())
+    # Ignore one balanced outer grouping around a standalone negation's body.
+    if text.startswith(("¬ (", "¬(")) and text.endswith(")"):
+        body = text[text.index("(") + 1:-1]
+        depth = 0
+        for ch in body:
+            depth += (ch == "(") - (ch == ")")
+            if depth < 0:
+                break
+        if depth == 0:
+            text = "¬ " + body.strip()
+    shape, count = NUMERAL.subn("#", text)
+    return shape if count else None
 
 
 class BriefError(ValueError):
@@ -85,6 +106,7 @@ class Example:
     terms: set[str]
     numbers: set[str]
     same_text: bool
+    family: str | None
 
 
 def terms(text):
@@ -105,7 +127,8 @@ def inspect_blob(path, data, posted):
         return None
     signature = tail[:end.start()].strip().removeprefix(b":").decode("utf-8", errors="replace")
     return Example(path, 1 + data.count(b"\n", 0, decl.start()), terms(signature),
-                   set(re.findall(r"\b\d+\b", signature)), " ".join(signature.split()) == posted)
+                   set(re.findall(r"\b\d+\b", signature)), " ".join(signature.split()) == posted,
+                   family_signature(signature))
 
 
 def snapshot(checkout, ref, gap):
@@ -164,6 +187,7 @@ def snapshot(checkout, ref, gap):
 def leads(examples, statement):
     wanted = terms(statement)
     numbers = set(re.findall(r"\b\d+\b", statement))
+    family = family_signature(statement)
     freq = Counter(term for item in examples for term in item.terms)
     weights = {term: 1 + math.log((1 + len(examples)) / (1 + n)) for term, n in freq.items()}
     unseen = 1 + math.log(1 + len(examples))
@@ -174,13 +198,19 @@ def leads(examples, statement):
     rows = []
     for item in examples:
         shared = wanted & item.terms
-        if not item.same_text and not (shared - COMMON or len(shared) >= 2):
+        same_family = family is not None and item.family == family
+        if not (item.same_text or same_family or shared - COMMON or len(shared) >= 2):
             continue
         overlap = weight(shared) / max(1, weight(wanted | item.terms))
         numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
         reasons = sorted(shared, key=lambda t: (-weights[t], t))[:5]
-        why = "same whitespace-normalized statement text" if item.same_text else "shared names: " + ", ".join(reasons)
-        rows.append((not item.same_text, -overlap, -numeric, item.path, item.line, clip(why, 160)))
+        if item.same_text:
+            tier, why = 0, "same whitespace-normalized statement text"
+        elif same_family:
+            tier, why = 1, "same declaration shape with different numeric parameters"
+        else:
+            tier, why = 2, "shared names: " + ", ".join(reasons)
+        rows.append((tier, -overlap, -numeric, item.path, item.line, clip(why, 160)))
     return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
 
 
@@ -216,9 +246,9 @@ def brief(args):
         sections.extend(["## Operator-selected prior evidence (not independently verified)",
                          "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
     sections.extend(["## Nearby proofs to inspect",
-                     "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking uses final declaration text, rare shared names and numeric overlap—not proof equivalence.",
+                     "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
-                     "Read a lead with `git show COMMIT:PATH` in the proof repository (omit the line number). Identify the reusable argument, changed hypotheses, constants and witness obligations. Do not copy a file or assume its imports are permitted.",
+                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Find the first differing hypothesis and replay the certificate, witness or transfer argument before formalizing. Record the source commit/path, changed parameters, passed checks and uncovered cases. A similar statement does not authorize copying proof bytes or importing its module.",
                      "## Return condition",
                      "Work in assigned scratch only. Keep the posted statement unchanged and follow the pinned `CONTRIBUTING.md`. From the proof tree’s `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the coordinator-supplied environment and absolute candidate path. A successful build is not submission acceptance.",
                      "Return the candidate file, command and actual result, or the precise failed claim, evidence limits and next discriminating check. Do not take desk or submission actions."])
