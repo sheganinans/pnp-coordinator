@@ -308,6 +308,50 @@ class FrontierReplay(unittest.TestCase):
         self.assertEqual(json.loads(self.command('resume'))['sources']['hub']['status'], 'unavailable')
         self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], one['ref'])
 
+    def test_settled_advisory_push_requires_an_exact_assigned_blob_match(self):
+        text = b'theorem example : True := by trivial\n'
+        _, blobs = self.commit({ALPHA: text, BETA: text})
+        self.set_pr(77, ALPHA, HEAD_A, blobs[ALPHA], merged=True)
+        self.listed = [77]
+        inbox = self.scan()
+        advisory, = self.rows(inbox, 'advisory')
+        accepted = {row['path']: row for row in self.rows(inbox, 'accepted')}
+        scope = [advisory]
+        batch = frontier_analyze.batch_name(scope)
+        saved = self.root / 'attempts' / batch / 'native'
+        saved.mkdir(parents=True)
+        result = saved / 'FrontierAnalyst.json'
+        result.with_suffix('.jsonl').write_text(json.dumps({
+            'type': 'session_init', 'agent': 'frontier-analyst', 'resolvedModel': frontier_analyze.MODEL,
+            'spawns': 'frontier-specialist', 'mountedTools': [],
+            'tools': ['task', 'yield', 'frontier_lookup', 'frontier_grant'],
+        }) + '\n')
+
+        def settle(*citations):
+            result.write_text(json.dumps({
+                'batch_id': batch, 'attempt_id': batch,
+                'parent_update': {'headline': 'Exact blob corroborated', 'impact': 'Review before reuse.'},
+                'evidence': [{'observation_id': str(row['seq']), 'channel': row['kind']} for row in citations],
+            }))
+            return frontier_analyze._settle_result(self.root, batch, batch, scope)
+
+        with self.assertRaisesRegex(ValueError, 'requires at least one assigned'):
+            settle(accepted[ALPHA])
+        with self.assertRaisesRegex(ValueError, 'does not corroborate'):
+            settle(advisory, accepted[BETA])  # Same blob, different path.
+        with self.assertRaisesRegex(ValueError, 'wrong channel'):
+            settle({**advisory, 'kind': 'accepted'}, accepted[ALPHA])
+        self.assertFalse((saved.parent / 'complete.json').exists())
+        report = settle(advisory, accepted[ALPHA])
+        assert report is not None
+        self.assertEqual([claim['channel'] for claim in report['evidence']], ['advisory', 'accepted'])
+        self.assertTrue(json.loads((saved.parent / 'complete.json').read_text())['push'])
+
+        self.commit({ALPHA: b'-- changed at new pin\n', BETA: text})
+        self.scan()
+        with self.assertRaisesRegex(ValueError, 'does not corroborate'):
+            frontier_analyze._check_scope(self.root, report['evidence'], scope)
+
     def test_card_handoff_checks_exact_statement_and_current_revision(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'
         pin, blobs = self.commit({ALPHA: alpha, CUT: b'-- accepted reduction\n'})

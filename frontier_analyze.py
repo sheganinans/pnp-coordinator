@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
 
@@ -12,6 +13,7 @@ from brief import UUID
 from frontier import DEFAULT, encode, evidence_row, get, journal
 from frontier_prs import summarize as summarize_prs
 from frontier_resume import LANES, small_json
+from frontier_sources import SHA, is_proof_path
 
 REPO = Path(__file__).resolve().parent
 MODEL = 'openai-codex/gpt-6.2-sol'
@@ -76,6 +78,58 @@ def verify_route(path):
         raise ValueError('analyst runtime identity is unverified')
 
 
+def _check_scope(state, claims, rows):
+    assigned = {str(row['seq']): row for row in rows}
+    matched, extra = [], []
+    for claim in claims:
+        row = assigned.get(claim['id'])
+        if row is not None and row['kind'] == claim['channel']:
+            matched.append(row)
+        elif (row is None and claim['channel'] == 'accepted'
+              and re.fullmatch(r'[1-9][0-9]{0,17}', claim['id'])):
+            extra.append(int(claim['id']))
+        else:
+            raise ValueError('update cites evidence outside the assigned batch or wrong channel')
+    if not matched:
+        raise ValueError('update requires at least one assigned observation')
+    if not extra:
+        return
+    pairs = {(row['path'], row['blob']) for row in matched
+             if row['kind'] == 'advisory' and row.get('state') in ('open', 'merged', 'closed')
+             and is_proof_path(row['path']) and isinstance(row.get('blob'), str) and SHA.fullmatch(row['blob'])}
+    if not pairs:
+        raise ValueError('secondary accepted evidence requires a cited assigned PR')
+    # A secondary accepted citation can corroborate the exact file bytes of
+    # a cited assigned PR, never replace the batch topic or prove PR credit.
+    with journal(state) as db:
+        for seq in extra:
+            row = db.execute(
+                "SELECT path,data FROM item WHERE seq=? AND kind='accepted' AND current=1", (seq,)
+            ).fetchone()
+            data = json.loads(row['data']) if row else {}
+            tip = data.get('tip')
+            if (not row or (row['path'], data.get('blob')) not in pairs
+                    or not isinstance(tip, str) or not SHA.fullmatch(tip)):
+                raise ValueError('secondary accepted evidence does not corroborate the exact assigned PR blob')
+
+
+def _settle_result(state, batch, attempt, scope):
+    root = state / 'attempts' / attempt
+    paths = list(root.glob(f'*/{AGENT}.json'))
+    if len(paths) != 1:
+        raise ValueError('missing or ambiguous structured analyst result; reconcile the retained session')
+    path = paths[0]
+    verify_route(path.with_suffix('.jsonl'))
+    report = parent_report(json.loads(bounded(path, 65536)), batch, attempt)
+    if report is not None:
+        if scope is not None:
+            _check_scope(state, report['evidence'], scope)
+        report['result'] = str(path.relative_to(REPO))
+        save(root / 'parent-update.json', report)
+    save(root / 'complete.json', {'result': str(path.relative_to(REPO)), 'push': report is not None})
+    return report
+
+
 def analyze(batch, attempt, capsule, *, scope=None):
     if not ID.fullmatch(batch) or not ID.fullmatch(attempt):
         raise ValueError('expected a bounded batch ID and attempt ID')
@@ -99,20 +153,7 @@ def analyze(batch, attempt, capsule, *, scope=None):
            '-p', '--wait-async', '--max-time', '10m', prompt]
     with (root / 'events.jsonl').open('wb') as out, (root / 'stderr.log').open('wb') as err:
         subprocess.run(cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True, timeout=630)
-    paths = list(root.glob(f'*/{AGENT}.json'))
-    if len(paths) != 1:
-        raise ValueError('missing or ambiguous structured analyst result; reconcile the retained session')
-    path = paths[0]
-    verify_route(path.with_suffix('.jsonl'))
-    report = parent_report(json.loads(bounded(path, 65536)), batch, attempt)
-    if report is not None:
-        if scope is not None and any(scope.get(cited['id']) != cited['channel']
-                                     for cited in report['evidence']):
-            raise ValueError('update cites evidence outside the assigned batch or wrong channel')
-        report['result'] = str(path.relative_to(REPO))
-        save(root / 'parent-update.json', report)
-    save(root / 'complete.json', {'result': str(path.relative_to(REPO)), 'push': report is not None})
-    return report
+    return _settle_result(DEFAULT, batch, attempt, scope)
 
 
 def save(path, value):
@@ -150,7 +191,6 @@ def run_batch(rows):
         return (json.loads(bounded(attempt / 'parent-update.json', 8192)) if completed['push'] else None)
     if attempt.exists():
         raise ValueError('unreconciled native analysis attempt')
-    scope = {str(row['seq']): row['kind'] for row in rows}
     if kind == 'advisory':
         account = DEFAULT / 'attempts' / f'{batch}-luna'
         receipt = account / 'reports.json'
@@ -172,9 +212,11 @@ def run_batch(rows):
         'checks, not proof verdicts or solved obligations. A research-note file or a hub record is published '
         'context, not an accepted theorem. Do not treat lexical shapes as theorems or unreviewed PRs as accepted. '
         'If mathematical evidence is absent, retain that uncertainty. Stop after these exact observation IDs. '
+        'Cite at least one assigned observation in any push. An extra accepted observation is allowed only '
+        'to corroborate a cited assigned PR with the exact same path and blob. '
         + source + encode(observations)
     )
-    return analyze(batch, batch, capsule, scope=scope)
+    return analyze(batch, batch, capsule, scope=rows)
 
 
 def emit(report):
@@ -231,7 +273,7 @@ def watch():
                 save(activity, {**pending, 'phase': 'in-flight'})
                 try:
                     report = run_batch(rows)
-                except (OSError, ValueError, subprocess.SubprocessError):
+                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
                     # Preserve the interrupted attempt without blocking the other source.
                     blocked.add(kind)
                     save(activity, {**pending, 'phase': 'needs-reconciliation'})
@@ -261,7 +303,7 @@ def main():
             with (DEFAULT / 'analyst.lock').open('ab') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 emit(analyze(args.batch, args.attempt, bounded(args.capsule, 8192)))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         # CalledProcessError/TimeoutExpired include the full capsule in their argv.
         detail = str(exc) if not isinstance(exc, subprocess.SubprocessError) else type(exc).__name__
         parser.exit(1, f'frontier analysis: {detail}; reconcile the private attempt before retrying\n')
