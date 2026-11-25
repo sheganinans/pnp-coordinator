@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "lean4": {
+      "command": "/home/ace/src/pnp/proof.sh",
+      "args": ["serve"],
+      "fileTypes": [".lean"],
+      "languageId": "lean4",
+      "rootMarkers": ["lean/lakefile.toml"],
+      "warmupTimeoutMs": 30000
+    }
+  }
+}

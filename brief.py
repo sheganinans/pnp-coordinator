@@ -1,0 +1,249 @@
+"""Render one worker brief from a private desk receipt and a local upstream snapshot."""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+OUTSIDE = "lean/PEqualNP/Outside/"
+STEM = r"L_[a-z0-9_]{1,160}"
+UUID = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+# Don't let ubiquitous imports, binder names, or elementary types select an exemplar.
+STOP = set("""theorem lemma by fun forall exists let have show from in if then else
+    match with true false True False Prop Type Nat Int Bool Fin List Set Finset
+    PEqualNP Mathlib OfNat ofNat Decidable decide""".split())
+COMMON = set("val card size length mem univ map filter true false eval getD".split())
+IDENT = re.compile(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*")
+
+
+class BriefError(ValueError):
+    pass
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def clip(text, limit):
+    return text if len(text) <= limit else text[:limit] + "\n[… truncated]"
+
+
+def fence(text, language=""):
+    # A selected note cannot close the fence and introduce worker instructions.
+    ticks = "`" * max(3, 1 + max(map(len, re.findall(r"`+", text)), default=0))
+    return ticks + language + "\n" + text + ("" if text.endswith("\n") else "\n") + ticks
+
+
+def receipt_fields(path):
+    receipt = json.loads(path.read_bytes())
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("lease"), dict):
+        raise BriefError("expected a private {gap, lease} receipt")
+    secret = receipt["lease"].get("id")
+    gap = receipt.get("gap")
+    if not isinstance(secret, str) or not secret.strip() or not isinstance(gap, dict):
+        raise BriefError("missing lease ID or gap in receipt")
+    if not isinstance(gap.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", gap["id"]):
+        raise BriefError("invalid gap ID")
+    module = gap.get("module")
+    if not isinstance(module, str) or not re.fullmatch(r"PEqualNP\.Outside\." + STEM, module):
+        raise BriefError("missing or invalid posted theorem module")
+    if gap.get("file") != "lean/" + module.replace(".", "/") + ".lean":
+        raise BriefError("posted module and canonical filename do not agree")
+    if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
+        raise BriefError("gap ID does not match its theorem")
+    kind = gap.get("kind", "check")
+    if kind not in ("check", "refute"):
+        raise BriefError("unrecognized checker mode")
+    shard, count = receipt.get("shard"), receipt.get("shards")
+    if shard is not None or count is not None or gap.get("shard_spec"):
+        if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):
+            raise BriefError("incomplete search assignment; reconcile before dispatch")
+        gap = {**gap, "search_assignment": {"shard": shard, "shards": count, "specification": gap["shard_spec"]}}
+    if not isinstance(gap.get("statement"), str) or not gap["statement"].strip():
+        raise BriefError("missing posted Lean statement")
+    imports = gap.get("imports")
+    if not isinstance(imports, list) or len(imports) > 64 or not all(
+        isinstance(item, str) and len(item) <= 192
+        and re.fullmatch(r"[A-Za-z_][\w']*(?:\.[A-Za-z_][\w']*)*", item) for item in imports
+    ):
+        raise BriefError("missing or invalid posted import list")
+    return gap, secret
+
+
+@dataclass
+class Example:
+    path: str
+    line: int
+    terms: set[str]
+    numbers: set[str]
+    same_text: bool
+
+
+def terms(text):
+    binders = {word for group in re.findall(r"[(⦃{∀∃]\s*([\w' ]+)\s*:", text) for word in group.split()}
+    names = {m.rsplit(".", 1)[-1] for m in IDENT.findall(text)}
+    return {name for name in names - STOP - binders if len(name) >= 3 and not re.fullmatch(r"[A-Za-z]_?\d+", name)}
+
+
+def inspect_blob(path, data, posted):
+    # Compare the final named declaration, not large generated witnesses/helper bodies.
+    name = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".").encode()
+    decl = re.search(rb"(?m)^theorem[ \t]+" + re.escape(name) + rb"(?=[\s:({])", data)
+    if not decl:
+        return None
+    tail = data[decl.end():]
+    end = re.search(rb":=\s*by\b", tail) or re.search(rb":=", tail)
+    if not end:
+        return None
+    signature = tail[:end.start()].strip().removeprefix(b":").decode("utf-8", errors="replace")
+    return Example(path, 1 + data.count(b"\n", 0, decl.start()), terms(signature),
+                   set(re.findall(r"\b\d+\b", signature)), " ".join(signature.split()) == posted)
+
+
+def snapshot(checkout, ref, gap):
+    # Read only Git objects; disable promisor fetching and replacement refs even in partial clones.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+    git = ["git", "-C", str(checkout)]
+
+    def run(args, error):
+        proc = subprocess.run(git + args, env=env, capture_output=True)
+        if proc.returncode:
+            raise BriefError(error)
+        return proc.stdout
+
+    if not ref or ":" in ref or "^{" in ref:
+        raise BriefError("supply a local ref or commit, not a revision search")
+    commit = run(["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
+                 "cannot resolve --ref to a local commit in --checkout").decode("ascii").strip()
+    tree = run(["ls-tree", "-rz", "--full-tree", commit, "--", OUTSIDE],
+               "cannot read pinned proof tree locally")
+    posted = " ".join(gap["statement"].split())
+    already_present = False
+    examples = []
+    with subprocess.Popen(git + ["cat-file", "--batch"], env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            for entry in tree.split(b"\0"):
+                if not entry:
+                    continue
+                meta, filename = entry.split(b"\t", 1)
+                path = os.fsdecode(filename)
+                if path == gap["file"]:
+                    already_present = True
+                    continue
+                mode, kind, oid = meta.split()
+                if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
+                    continue
+                proc.stdin.write(oid + b"\n")
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+                if len(header) != 3 or header[:2] != [oid, b"blob"]:
+                    raise BriefError("pinned proof blob unavailable locally; no network fallback")
+                data = proc.stdout.read(int(header[2]))
+                if proc.stdout.read(1) != b"\n":
+                    raise BriefError("incomplete pinned proof blob")
+                item = inspect_blob(path, data, posted)
+                if item:
+                    examples.append(item)
+        finally:
+            proc.stdin.close()
+        if proc.wait() != 0:
+            raise BriefError("cannot read pinned proof corpus")
+    return commit, already_present, examples
+
+
+def leads(examples, statement):
+    wanted = terms(statement)
+    numbers = set(re.findall(r"\b\d+\b", statement))
+    freq = Counter(term for item in examples for term in item.terms)
+    weights = {term: 1 + math.log((1 + len(examples)) / (1 + n)) for term, n in freq.items()}
+    unseen = 1 + math.log(1 + len(examples))
+
+    def weight(names):
+        return math.fsum(weights.get(t, unseen) for t in sorted(names))
+
+    rows = []
+    for item in examples:
+        shared = wanted & item.terms
+        if not item.same_text and not (shared - COMMON or len(shared) >= 2):
+            continue
+        overlap = weight(shared) / max(1, weight(wanted | item.terms))
+        numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
+        reasons = sorted(shared, key=lambda t: (-weights[t], t))[:5]
+        why = "same whitespace-normalized statement text" if item.same_text else "shared names: " + ", ".join(reasons)
+        rows.append((not item.same_text, -overlap, -numeric, item.path, item.line, clip(why, 160)))
+    return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
+
+
+def brief(args):
+    gap, secret = receipt_fields(args.receipt)
+    statement = gap["statement"]
+    commit, present, examples = snapshot(args.checkout, args.ref, gap)
+    sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
+                f"Proof repository snapshot: `{commit}`",
+                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
+                "## Posted statement (verbatim)", fence(statement, "lean"),
+                "Statement SHA-256 (UTF-8): `" + digest(statement.encode()) + "`."]
+    if gap.get("kind") == "refute":
+        sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
+    if "search_assignment" in gap:
+        sections.append("Search only the assigned range below. A negative result is not a proof; return the program and its SHA-256.\n" +
+                        fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
+    if present:
+        sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
+    sections.append("## Desk notes (advisory, not additional hypotheses)")
+    for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
+        value = gap.get(key)
+        if value not in (None, "", [], {}):
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+            sections.append(label + ":\n" + fence(clip(text, 900)))
+    if not any(gap.get(key) for key in ("context", "dead", "sketch")):
+        sections.append("None posted.")
+    if args.evidence:
+        with args.evidence.open("rb") as src:
+            data = src.read(65537)
+        if len(data) > 65536:
+            raise BriefError("evidence exceeds 64 KiB; select a shorter credential-free note")
+        sections.extend(["## Operator-selected prior evidence (not independently verified)",
+                         "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
+    sections.extend(["## Nearby proofs to inspect",
+                     "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking uses final declaration text, rare shared names and numeric overlap—not proof equivalence.",
+                     "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
+                     "Read a lead with `git show COMMIT:PATH` in the proof repository (omit the line number). Identify the reusable argument, changed hypotheses, constants and witness obligations. Do not copy a file or assume its imports are permitted.",
+                     "## Return condition",
+                     "Work in assigned scratch only. Keep the posted statement unchanged and follow the pinned `CONTRIBUTING.md`. From the proof tree’s `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the coordinator-supplied environment and absolute candidate path. A successful build is not submission acceptance.",
+                     "Return the candidate file, command and actual result, or the precise failed claim, evidence limits and next discriminating check. Do not take desk or submission actions."])
+    result = "\n\n".join(sections) + "\n"
+    if secret in result or UUID.search(result):
+        raise BriefError("selected material contains a private identifier; no brief emitted")
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", result):
+        raise BriefError("selected material contains control characters; no brief emitted")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkout", type=Path, required=True, help="local proof repository (not coordinator state)")
+    parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
+    parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
+    parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
+    try:
+        result = brief(parser.parse_args()).encode("utf-8")
+    except BriefError as exc:
+        parser.exit(2, f"brief: {exc}\n")
+    except (ValueError, OSError, RecursionError):
+        parser.exit(2, "brief: cannot read input; check local Git, receipt JSON and UTF-8 evidence\n")
+    sys.stdout.buffer.write(result)
+
+
+if __name__ == "__main__":
+    main()
