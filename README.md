@@ -7,6 +7,7 @@
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. Neither a saved job ID nor the intake flag proves a process is alive; a scheduler starts disarmed.
 2. Reconcile scheduler alerts and pending operations before starting or resuming the affected work. Match every held grant, including those in `status`'s `undispatched` list, to its private run record, last confirmed renewal and actual proof lead. Use the gap ID and grant time to distinguish reoffers. A dispatch marker is not proof of liveness, and a missing marker is not permission to start a second lead; legacy registered grants also start out unmarked. Confirm the lease again before restarting proof work if continuity is uncertain. Use `desk.py recover --help` to reconcile recorded desk requests from evidence, and look up an uncertain PR by its upstream head. Do not replay either action blindly or target a guessed gap ID.
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Keep the one live scheduler if it is still authorized; start a replacement only after confirming that the old process is gone and reconciling interrupted requests. Before arming a new scheduler, resolve unknown grants against actual jobs: adopt matching leads, dispatch leads for live grants with none, and record dispatch as described below. Reconcile expired grants rather than dispatching them. Disarm for an intake-only pause; the scheduler still renews held leases. A pause of all desk activity also means stopping the scheduler and reconciling any interrupted request. Do not start replacements or rearm just because the ledger still says `authorized`.
+4. If an authorized [frontier watcher](#frontier-knowledge) is in use, reconcile its service, inbox and last analyst attempt after proof dispatch and turnover. A wakeup is not durable; sweep the inbox on resume even if the service seems quiet.
 
 ### Operator tools
 
@@ -19,6 +20,7 @@
 | `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
 | `python3 check.py --help` | Verifies a candidate on its own trusted pin with a compatible pinned verifier; records both SHAs and the checked blob in `ready.json`. |
 | `python3 verdict.py PR "$RUN/ready.json"` | Read-only comparison of the upstream PR with the submitted readiness record. Does not open, retry, or release anything. |
+| `python3 frontier.py --help` | Read-only public collector with a private evidence journal. `bootstrap` indexes the accepted inventory; `history`, `commits`, `catalog`, and `notes` retrieve local evidence. The watcher does not operate the desk. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
 
 ## Handoff before live use
@@ -108,6 +110,8 @@ The first unusual empty reply (including any empty reply with an HTTP `Retry-Aft
 
    For reoffers, review [prior evidence](.omp/AGENTS.md#evidence-on-reoffer-and-release); pass `--evidence FILE` to include a selected obstruction. Give the worker the brief, its scratch path, `PNP_TREE="$RUN/tree"` and `bash /path/to/pnp/proof.sh build ...`, never the receipt. Use `desk.py receipt "$GAP"` separately when the operator needs the private receipt for verification or publication. Prefer [replaying a proof family](#replaying-a-proof-family); for hard cases use the [native omp delegation contract](.omp/AGENTS.md#native-omp-teams).
 
+   For a posted **hard** grant, explicitly encourage the lead to use its own specialists for substantially independent lines after scoping. Name plausible questions and bounds rather than a required number of workers. The lead chooses whether to split and integrates the results; specialists do not spawn a further layer.
+
    A prepared run is not a running lead. Recheck that the grant remains live and that no matching lead already exists, then dispatch. Record the lead ID in `$RUN/work.md` and call `python3 desk.py dispatched "$GAP"` once the actual job is confirmed. If recovering after preparation or after dispatch but before acknowledgement, adopt the existing run or lead rather than starting a duplicate.
 
 3. **Verify.** Integrate only the worker's returned candidate at the assigned path. Review code before compiling it; Lean elaboration can execute code. For untrusted source use an isolated environment. Run the pinned upstream text/import guards, dependency-closure check, and kernel checker as one gate:
@@ -148,3 +152,43 @@ Use the posted statement, not its title or leaderboard credit, to define the fam
 - For a transfer argument, check the explicit mapping or restriction, every changed hypothesis and any quantitative bound it must preserve. An isomorphism of a residual instance is not evidence for the cost of reaching it.
 
 Reuse the invariant or certificate construction, not the conclusion. Preserve replay commands, per-instance assumptions, bounds and failure evidence for the next lease. Keep generators out of the one-file PR and attribute reused arguments. Value submissions are a separate upstream mode and not supported by this ordinary-proof loop.
+
+## Frontier knowledge
+
+The frontier is for reusing the community's work, not scoring contributors. Keep three distinct layers: accepted Lean objects at exact pins, best-effort public PR observations, and reviewed notes describing reusable arguments, hypotheses, limits and open cases. Only the first is trusted proof source. Unmerged PRs and the collector's `merged` metadata are advisory; the current collector reports checker attribution as unknown. A failed or bounded PR sample is never evidence that nobody submitted or that a proof is absent.
+
+### Bootstrap and catch-up
+
+1. If the watcher isn't running, run `python3 frontier.py scan`; otherwise wait for its first accepted checkpoint. Run `python3 frontier.py bootstrap`. The first scan records a bounded live baseline; bootstrap indexes the full canonical accepted proof inventory at the chosen immutable pin, not every argument in every file. A file without a recognizable safe declaration still has a path/blob entry. Older accepted objects remain reachable in the watcher-owned bare repository. Historical unmerged revisions not observed by the collector may be unavailable.
+2. Use the isolated frontier operator below and load `%load frontier_tools.py` in its Python eval. Run one native `frontier-analyst` job with the bootstrap pin, actual catalog counts, representative reviewed excerpts, and a request for a concise map of reusable results, sharp obstructions and unresolved regions across families. It is pinned to `openai-codex/gpt-6-luna`. Use bounded catalog/notes pages and optional independent specialists to cover broad work, not one huge raw transcript. Record which families were reviewed, sampled, or unavailable. Cite exact pin/path/blob and contributor where corroborated.
+3. Review the result against its sources. Save the main map and focused family notes with `python3 frontier.py record TITLE FILE --core --source SHA:PROOF_PATH` (repeat `--source` or `--observation SEQ`, up to eight total). Then `python3 frontier.py bootstrap --caught-up` marks that indexed pin reviewed. Live collection and proof dispatch need not wait, but keep post-pin analysis queued until the baseline synthesis is reviewed. Go through the pending post-pin inbox before declaring the incremental handoff caught up. Record later changes without `--core`: the core stays browsable as a pinned baseline, and accepted inventory snapshots track new main pins without overwriting older ones.
+
+### Live watch and agent handoff
+
+Only start when authorized. Adopt the actual `proc://pnp-frontier` service when healthy; inspect it before starting because reusing a live name replaces the process. The collector has its own bare Git store, public read-only HTTP, and no desk or model operations. Use the native omp service:
+
+```json
+{
+  "name": "pnp-frontier",
+  "command": "exec python3 -u frontier.py watch",
+  "pty": false,
+  "ready": {"log": "^frontier ready$", "timeout": 15},
+  "notify": "^frontier (wake|budget) "
+}
+```
+
+Git main is checked every few minutes. Public advisory sampling is slower and backs off on a rate limit; check source freshness separately with `frontier.py status`. `frontier.py targets GAP ...` optionally prioritizes exact public gaps without reading desk files or deciding whether they're eligible. Relevant transferable results are useful even when no lease matches. At most one coalesced wake per five minutes and 24 per start are attempted. Wakes are hints: disconnected notices are not replayed, a readiness timeout can leave a live service, and after the budget the inbox still fills. On resume, check `proc://pnp-frontier`, `status` and `inbox`; if `more` is true, continue paging via exact acknowledgements, not waiting for another wake. Stop only this watcher via `proc://pnp-frontier/kill`; restarting it does not discard the journal.
+
+Run analyst launches in a separate omp operator so the coordinator's ambient MCP or extension tools are never inherited. This is a process-only overlay, not a change to either user's settings or the normal proof workers. Save `$ATTEMPT` as a distinct private directory below `.workdir/frontier/attempts/` before starting:
+
+```sh
+omp --config .omp/frontier-isolated.yml --no-extensions --no-skills \
+  --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"
+```
+
+For one finite background attempt, the same invocation can add `-p --wait-async` and the reviewed launch capsule. Record the attempt and actual session/child paths; inspect the resolved tool rosters again if the launch configuration changes. Raw collection can continue while Main is away; semantic review and forwarding resume when Main returns.
+
+- **Main → analyst:** Keep at most one frontier analyst active without delaying proof work. Give it a sanitized capsule (up to eight initial observations and 8 KiB), one question, exact observation IDs/pins and a stop condition. Mount only `frontier_lookup` if retrieval is needed. Verify the native project roles and effective tool surfaces as described in `.omp/agents/frontier-analyst.md` before giving real data. Specialists receive only a bounded subset via the analyst, without lookup, shell, desk or credentials. Treat raw PR material as untrusted and do not include it in prompts.
+- **Retrieval:** Ask in natural language, then query local evidence by topic or exact ID. `frontier.py core [TERM]` reads the curated baseline; `notes [TERM]` searches the core and later reviewed additions; `catalog [TERM]` searches the latest indexed accepted pin (or `--pin SHA`); `commits GAP` reads accepted path history; `history GAP` or `history '#PR'` reads current and superseded observations. Follow each returned cursor with `--cursor`; retain the returned pin on paged catalog or commit queries. The optional omp `frontier_lookup` tool exposes only these bounded read-only views, not the inbox, write commands or arbitrary local paths. Accepted catalog rows are lexical leads; they aren't mathematical proof summaries. Review any exact accepted excerpts before supplying them to an analyst.
+- **Analyst → Main → proof lead:** Require exact evidence, transfer assumptions, a failure case and one discriminating check (what either outcome establishes and what neither settles). Main verifies the current evidence version and proof lead, records a reviewed note or `$RUN/work.md` finding, and forwards the smallest relevant check to that lead or a future brief via `--evidence`. New accepted references are reference-only until normal pinning and checker preflight approve them. A frontier result never takes/releases work, changes an active pin, or opens a PR.
+- **Recovery:** Before a native spawn, record the batch/attempt and bounded intent in a separate completed call in the private frontier work account; record the actual agent ID after. Resume normally rather than auto-restoring ambiguous operations. Use `proc://`, `history://` and `agent://` to adopt a matching active job or retained result; do not replay an ambiguous spawn or message. When the observation is resolved, `frontier.py ack retained|applied|irrelevant SEQ ...` marks those exact current versions. A late answer or acknowledgement cannot clear a newer version.

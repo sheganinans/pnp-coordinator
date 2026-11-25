@@ -1,0 +1,5 @@
+# Use only with the isolated frontier operator command in README.md.
+# This disables capability discovery, not the `openai-codex` model provider.
+disabledProviders: [native, claude, codex, gemini, github, opencode, cursor, windsurf, vscode, omp-plugins, claude-plugins, agent-plugins]
+mcp:
+  enableProjectConfig: false

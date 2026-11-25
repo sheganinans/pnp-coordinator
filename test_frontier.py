@@ -1,0 +1,300 @@
+"""Replay the public frontier offline through the production Git and journal readers."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import frontier
+import frontier_sources as sources
+
+
+OUTSIDE = 'lean/PEqualNP/Outside/'
+ALPHA = OUTSIDE + 'L_meta_101.lean'
+BETA = OUTSIDE + 'L_meta_102.lean'
+VALUE_CUT = OUTSIDE + 'V_meta_9507__k4.lean'
+HEAD_A, HEAD_B = 'a' * 40, 'b' * 40
+BLOB_A, BLOB_B = '1' * 40, '2' * 40
+RAW = 'untrusted-frontier-prose'
+
+
+class FrontierReplay(unittest.TestCase):
+    def setUp(self):
+        scratch = frontier.WORK / 'verify'
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(prefix='frontier-test.', dir=scratch)
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name).resolve()
+        self.store = self.root / 'main.git'
+        self.git('init', '--bare', '--quiet', '--object-format=sha1', '--template=')
+        self.tip = None
+        self.now = 1_800_000_000
+        self.main_unavailable = False
+        self.pr_unavailable = False
+        self.listed = []
+        self.prs = {}
+        self.files = {}
+        self.comments = {}
+        self.start_patch(sources, '_fetch_main', self.fetch_main)
+        self.start_patch(sources, '_pr_get', self.pr_get)
+        self.start_patch(frontier.time, 'time', lambda: self.now)
+
+    def start_patch(self, target, name, value):
+        mocked = patch.object(target, name, value)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    def git(self, *args, data=b''):
+        env = dict(PATH=os.environ.get('PATH', os.defpath), HOME='/dev/null', LC_ALL='C',
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_ALLOW_PROTOCOL='',
+                   GIT_AUTHOR_NAME='Frontier Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                   GIT_COMMITTER_NAME='Frontier Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+        return subprocess.run(['git', '--git-dir', str(self.store), *args], input=data,
+                              capture_output=True, check=True, env=env, timeout=10).stdout.decode().strip()
+
+    def commit(self, proofs):
+        blobs = {path: self.git('hash-object', '-w', '--stdin', data=content)
+                 for path, content in proofs.items()}
+        leaves = ''.join(f'100644 blob {blob}\t{path.removeprefix(OUTSIDE)}\n' for path, blob in blobs.items())
+        tree = self.git('mktree', data=leaves.encode())
+        if leaves:
+            for directory in ('Outside', 'PEqualNP', 'lean'):
+                tree = self.git('mktree', data=f'040000 tree {tree}\t{directory}\n'.encode())
+        parents = ['-p', self.tip] if self.tip else []
+        self.tip = self.git('commit-tree', tree, *parents, '-m', 'Fixture main')
+        self.git('update-ref', 'refs/heads/main', self.tip)
+        return self.tip, blobs
+
+    def fetch_main(self, store):
+        self.assertEqual(store, self.store)
+        if self.main_unavailable:
+            raise sources.SourceError('fixture main transport unavailable')
+        return self.git('rev-parse', '--verify', 'refs/heads/main')
+
+    def set_pr(self, number, path, head, blob, *, merged=False):
+        stem = Path(path).stem
+        self.prs[number] = {
+            'number': number, 'state': 'closed' if merged else 'open', 'merged': merged,
+            'changed_files': 1, 'comments': 0, 'updated_at': '2026-01-01T00:00:00Z',
+            'title': f'{stem} {RAW}', 'body': RAW,
+            'base': {'ref': 'main', 'sha': self.tip, 'repo': {'full_name': sources.REPO}},
+            'head': {'ref': f'{stem}-{RAW}', 'sha': head},
+        }
+        self.files[number] = [{'filename': path, 'status': 'added', 'sha': blob, 'patch': RAW}]
+
+    def pr_get(self, endpoint, _):
+        if self.pr_unavailable:
+            raise sources._PRFailure()
+        url = urlsplit(endpoint)
+        if url.path == '/pulls':
+            if parse_qs(url.query).get('page', ['1']) != ['1']:
+                return []
+            fields = ('number', 'state', 'title', 'body', 'base', 'head', 'updated_at')
+            return [{field: self.prs[number][field] for field in fields} for number in self.listed]
+        parts = url.path.strip('/').split('/')
+        if parts[0] == 'pulls' and len(parts) == 2:
+            return self.prs[int(parts[1])]
+        if parts[0] == 'pulls' and parts[2:] == ['files']:
+            return self.files[int(parts[1])]
+        if parts[0] == 'issues' and parts[2:] == ['comments']:
+            return self.comments.get(int(parts[1]), [])
+        self.fail(f'unexpected public API route: {endpoint}')
+
+    def scan(self, elapsed=601):
+        self.now += elapsed
+        frontier.scan(self.root)
+        with frontier.journal(self.root) as db:
+            return frontier.inbox(db, 32)
+
+    def command(self, *args, exit_code=0):
+        out, err = io.StringIO(), io.StringIO()
+        previous_umask = os.umask(0o077)
+        try:
+            with patch('sys.argv', ['frontier.py', '--state-dir', str(self.root), *map(str, args)]), \
+                    redirect_stdout(out), redirect_stderr(err):
+                if exit_code:
+                    with self.assertRaises(SystemExit) as exc:
+                        frontier.main()
+                    self.assertEqual(exc.exception.code, exit_code, err.getvalue())
+                else:
+                    frontier.main()
+        finally:
+            os.umask(previous_umask)
+        return out.getvalue()
+
+    def rows(self, inbox, kind):
+        return [row for row in inbox['observations'] if row['kind'] == kind]
+
+    def assert_identity(self, row, **expected):
+        self.assertEqual({key: row[key] for key in expected}, expected)
+
+    def test_accepted_progress_is_independent_of_advisory_availability(self):
+        tip_a, blobs_a = self.commit({ALPHA: f'-- {RAW}\n'.encode()})
+        self.pr_unavailable = True
+        inbox = self.scan()
+        self.assertEqual(inbox['advisory']['status'], 'unavailable')
+        self.assertEqual(inbox['accepted']['status'], 'current')
+        accepted, = self.rows(inbox, 'accepted')
+        self.assert_identity(accepted, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
+        advisory_attempt = inbox['advisory']['attempt']
+
+        tip_b, blobs_b = self.commit({ALPHA: b'-- modified\n'})
+        inbox = self.scan(elapsed=180)
+        self.assertEqual(inbox['advisory']['status'], 'unavailable')
+        self.assertEqual(inbox['advisory']['attempt'], advisory_attempt)
+        accepted, = self.rows(inbox, 'accepted')
+        self.assert_identity(accepted, path=ALPHA, blob=blobs_b[ALPHA], tip=tip_b, change='modified')
+        self.assertEqual(self.rows(inbox, 'advisory'), [])
+
+        tip_c, blobs_c = self.commit({ALPHA: b'-- modified\n', VALUE_CUT: b'-- accepted by main\n'})
+        self.main_unavailable = True
+        self.pr_unavailable = False
+        self.set_pr(77, VALUE_CUT, HEAD_A, BLOB_A, merged=True)
+        self.listed = [77]
+        inbox = self.scan()
+        self.assert_identity(inbox['accepted'], status='stale', tip=tip_b)
+        self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), tip_b)
+        stale, = self.rows(inbox, 'accepted')
+        self.assertEqual(stale, accepted)
+        advisory, = self.rows(inbox, 'advisory')
+        self.assert_identity(advisory, path=VALUE_CUT, number=77, head=HEAD_A, blob=BLOB_A, state='merged')
+
+        self.main_unavailable = False
+        self.pr_unavailable = True
+        inbox = self.scan()
+        self.assert_identity(inbox['accepted'], status='current', tip=tip_c)
+        self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), tip_c)
+        self.assertEqual(inbox['advisory']['status'], 'unavailable')
+        by_path = {row['path']: row for row in self.rows(inbox, 'accepted')}
+        self.assertEqual(set(by_path), {ALPHA, VALUE_CUT})
+        self.assertEqual(by_path[ALPHA], accepted)
+        self.assert_identity(by_path[VALUE_CUT], blob=blobs_c[VALUE_CUT], tip=tip_c, change='added')
+        self.assertNotIn(RAW, json.dumps(inbox))
+        with frontier.journal(self.root) as db:
+            current, original = frontier.history(db, 'L-meta-101', None, 8)['observations']
+        self.assertEqual(current, accepted)
+        self.assert_identity(original, current=False, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
+
+    def test_bootstrap_core_and_incremental_catalog_are_separately_retrievable(self):
+        alpha = b'theorem L_meta_101 : True := by trivial\n'
+        beta = b'theorem L_meta_102 : True := by trivial\n'
+        seed, seed_blobs = self.commit({ALPHA: alpha})
+        self.pr_unavailable = True
+        self.scan()
+        indexed = json.loads(self.command('bootstrap'))
+        self.assertEqual(indexed['pin'], seed)
+        self.assertEqual(indexed['counts']['declaration'], 1)
+        self.command('bootstrap', '--caught-up', exit_code=1)
+        note = self.root / 'reviewed.txt'
+        note.write_text('A fixture showing a reusable proof method.', encoding='utf-8')
+        self.command('record', 'Original method', note, '--core', '--source', f'{seed}:{ALPHA}')
+        self.assertEqual(json.loads(self.command('bootstrap', '--caught-up'))['phase'], 'incremental')
+
+        new, new_blobs = self.commit({ALPHA: alpha, BETA: beta})
+        self.scan(elapsed=180)
+        self.command('record', 'Later elaboration', note, '--source', f'{new}:{BETA}')
+        current = json.loads(self.command('catalog', '--limit', 1))
+        self.assertEqual(current['pin'], new)
+        older = json.loads(self.command('catalog', '--pin', seed))
+        self.assertEqual([row['blob'] for row in older['rows']], [seed_blobs[ALPHA]])
+        later = json.loads(self.command('catalog', '--pin', new, '--cursor', current['next_after']))
+        self.assertEqual([row['blob'] for row in later['rows']], [new_blobs[BETA]])
+        changes = json.loads(self.command('commits', 'L-meta-102'))
+        self.assertEqual(changes['rows'], [{'commit': new, 'blob': new_blobs[BETA], 'status': 'present'}])
+        core = json.loads(self.command('core'))['notes']
+        self.assertEqual([row['title'] for row in core], ['Original method'])
+        self.assertEqual(core[0]['evidence'][0]['blob'], seed_blobs[ALPHA])
+        notes = json.loads(self.command('notes', 'fixture', '--limit', 1))
+        self.assertEqual(notes['notes'][0]['title'], 'Later elaboration')
+        prior = json.loads(self.command('notes', 'fixture', '--cursor', notes['next_before']))
+        self.assertEqual(prior['notes'][0]['title'], 'Original method')
+
+    def test_tracked_head_recurrence_path_move_and_exact_ack(self):
+        self.commit({})
+        self.command('targets', 'L-meta-101', 'L-meta-102')
+        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
+        self.listed = [77]
+        first, = self.rows(self.scan(), 'advisory')
+        self.assert_identity(first, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A, state='open')
+
+        self.listed = []  # Direct refresh, not rediscovery from the recent PR list.
+        self.set_pr(77, ALPHA, HEAD_B, BLOB_B)
+        second, = self.rows(self.scan(), 'advisory')
+        self.assert_identity(second, number=77, path=ALPHA, head=HEAD_B, blob=BLOB_B, state='open')
+        self.assertLess(first['seq'], second['seq'])
+
+        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
+        third, = self.rows(self.scan(), 'advisory')
+        self.assert_identity(third, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A, state='open')
+        self.assertLess(second['seq'], third['seq'])
+        self.command('ack', 'retained', first['seq'], exit_code=1)
+        with frontier.journal(self.root) as db:
+            self.assertEqual(self.rows(frontier.inbox(db, 32), 'advisory'), [third])
+        self.command('ack', 'retained', third['seq'])
+        self.assertEqual(self.rows(self.scan(), 'advisory'), [])
+
+        self.set_pr(77, BETA, HEAD_B, BLOB_B)
+        by_path = {row['path']: row for row in self.rows(self.scan(), 'advisory')}
+        self.assertEqual(set(by_path), {ALPHA, BETA})
+        self.assert_identity(by_path[ALPHA], number=77, head=HEAD_B, blob=None, state='invalidated')
+        self.assert_identity(by_path[BETA], number=77, head=HEAD_B, blob=BLOB_B, state='open')
+
+        # Close and reopen the journal instead of checking the writer's transaction.
+        with frontier.journal(self.root) as db:
+            page_one = frontier.history(db, '#77', None, 2)
+            self.assertIsNotNone(page_one['next_before'])
+            page_two = frontier.history(db, '#77', page_one['next_before'], 8)
+            alpha_history = frontier.history(db, ALPHA, None, 8)['observations']
+        recent = {row['seq']: row for row in page_one['observations']}
+        self.assertEqual(set(recent), {row['seq'] for row in by_path.values()})
+        self.assertTrue(all(row['current'] for row in recent.values()))
+        history = {row['seq']: row for row in page_two['observations']}
+        self.assertEqual(set(history), {first['seq'], second['seq'], third['seq']})
+        self.assertTrue(all(not row['current'] for row in history.values()))
+        self.assert_identity(history[first['seq']], head=HEAD_A, disposition=None)
+        self.assert_identity(history[second['seq']], head=HEAD_B)
+        self.assert_identity(history[third['seq']], head=HEAD_A, disposition='retained')
+        self.assertEqual({row['seq'] for row in alpha_history}, {*history, by_path[ALPHA]['seq']})
+
+        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
+        rebound = {row['path']: row for row in self.rows(self.scan(), 'advisory')}
+        self.assertEqual(set(rebound), {ALPHA, BETA})
+        self.assert_identity(rebound[ALPHA], head=HEAD_A, blob=BLOB_A, state='open')
+        self.assert_identity(rebound[BETA], head=HEAD_A, blob=None, state='invalidated')
+        self.assertLess(by_path[ALPHA]['seq'], rebound[ALPHA]['seq'])
+
+    def test_malformed_identity_and_prefix_only_prose_do_not_become_exact(self):
+        self.commit({})
+        self.command('targets', 'L-meta-101', 'L-meta-102')
+        prefix = HEAD_A[:12]
+        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
+        self.set_pr(78, BETA, prefix, BLOB_B)  # A directly returned prefix is not a full identity.
+        self.prs[77]['comments'] = 1
+        self.comments[77] = [{
+            'id': 1001, 'user': {'login': 'pequalnp-intake', 'type': 'Bot'},
+            'html_url': f'https://github.com/{sources.REPO}/pull/77#issuecomment-1001',
+            'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
+            'body': f'Checked on the base repository at commit `{prefix}`.\n\n**ACCEPTED**\n{RAW}',
+        }]
+        self.listed = [77, 78]
+        inbox = self.scan()
+        self.assertEqual(inbox['advisory']['status'], 'partial')
+        row, = self.rows(inbox, 'advisory')
+        self.assert_identity(row, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A,
+                             state='open', attribution='unknown')
+        self.assertEqual(self.rows(inbox, 'accepted'), [])
+        with frontier.journal(self.root) as db:
+            self.assertEqual(frontier.history(db, '#78', None, 8)['observations'], [])
+        emitted = self.command('inbox')
+        self.assertNotIn(RAW, emitted)
+        self.assertNotIn('**ACCEPTED**', emitted)
+        self.assertNotIn('issuecomment-1001', emitted)
+
+
+if __name__ == '__main__':
+    unittest.main()
