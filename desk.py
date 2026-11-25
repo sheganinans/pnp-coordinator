@@ -50,6 +50,9 @@ WORK = Path(__file__).resolve().parent / ".workdir"
 SPACING = 5
 BACKOFF = 180
 CAPACITY = 5
+BEAT_INTERVAL = 600
+# Observed empty intake backoff plus one request allowance.
+INTAKE_BACKOFF_RESERVE = 300 + 30
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -59,10 +62,8 @@ class DeskError(Exception):
     """Messages must contain no remote text, URLs, private UUIDs or credentials."""
 
 
-class _RetryFloor(DeskError):
-    def __init__(self, seconds):
-        self.seconds = seconds
-        super().__init__(f"retry floor: wait {seconds} seconds")
+class _UncertainRequest(DeskError):
+    """A send may have changed desk state; the pending row must survive."""
 
 
 def require(ok, message):
@@ -122,6 +123,8 @@ CREATE TABLE IF NOT EXISTS request (
     evidence TEXT, outcome TEXT);
 CREATE INDEX IF NOT EXISTS retry_floor ON request(floor);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
+CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
+INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
 """
 
 
@@ -157,7 +160,7 @@ def status(work, now):
         mode, floor = "authorized", a["not_before"]
     except DeskError as exc:
         mode, floor = str(exc), 0
-    out = {"authority": mode, "not_before": floor, "active": [], "pending": []}
+    out = {"authority": mode, "not_before": floor, "active": [], "pending": [], "intake_armed": False}
     path = work / "desk" / "state.sqlite3"
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -170,6 +173,8 @@ def status(work, now):
                     "SELECT gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap")]
                 out["pending"] = [dict(r) for r in db.execute(
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
+                out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
     out["wait_seconds"] = math.ceil(max(0, out["not_before"] - now))
     return out
 
@@ -313,11 +318,13 @@ def finish(db, req, reply, received, a, now, evidence=None):
             floor = max(floor, req["floor"])
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
+        if outcome.startswith("grant "):
+            db.execute("UPDATE intake SET armed=0")
     return code, outcome
 
 
 def dispatch(db, args, a, clock, transport):
-    action, now = ("next" if args.command == "wait" else args.command), clock()
+    action, now = args.command, clock()
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
     target = reason = gap = None
@@ -346,8 +353,7 @@ def dispatch(db, args, a, clock, transport):
             else:
                 require(args.program is None, "--program is only for exhausted")
     floor = max(a["not_before"], db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
-    if now < floor:
-        raise _RetryFloor(math.ceil(floor - now))
+    require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
@@ -358,7 +364,7 @@ def dispatch(db, args, a, clock, transport):
     except (OSError, http.client.HTTPException):
         with db:
             db.execute("UPDATE request SET floor=max(floor,?) WHERE id=?", (clock() + BACKOFF, rid))
-        raise DeskError(f"request {rid} uncertain; obtain desk evidence before recovery") from None
+        raise _UncertainRequest(f"request {rid} uncertain; obtain desk evidence before recovery") from None
     received = clock()
     # Commit the original response before interpreting it. On restart recovery can
     # re-apply exactly once. Even an unparseable body cannot erase Retry-After.
@@ -368,7 +374,7 @@ def dispatch(db, args, a, clock, transport):
     try:
         return finish(db, req, reply, received, a, clock())
     except DeskError as exc:
-        raise DeskError(f"request {rid} uncertain: {exc}; reconcile first") from None
+        raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
 
 def recover(db, args, a, now):
@@ -449,32 +455,78 @@ def export_receipt(db, work, gap):
     return str(path)
 
 
-def _intake(args, work, clock, transport, sleep):
-    waiting = args.command == "wait"
-    authority(work)  # Standby must not create desk state.
-    with _desk_lock(work, "intake-wait.lock", "another intake command owns the waiter"):
+def _schedule_action(state, now):
+    if now < state["not_before"]:
+        return None
+    pending = {req["gap"] for req in state["pending"]}
+    active = state["active"]
+    deadlines = []
+    for lease in active:
+        gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
+        if gap in pending or expiry <= now:
+            continue
+        due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
+        deadlines.append((due, expiry, gap))
+    due = [item for item in deadlines if item[0] <= now]
+    if due:
+        _, _, gap = min(due, key=lambda item: (item[1], item[0], item[2]))
+        return argparse.Namespace(command="beat", gap=gap)
+    if (not state["intake_armed"] or state["pending"]
+            or len(active) >= CAPACITY or len(active) != len(deadlines)):
+        return None
+    reserve = INTAKE_BACKOFF_RESERVE + SPACING * len(active)
+    if any(now + reserve >= min(due, expiry) for due, expiry, _ in deadlines):
+        return None
+    return argparse.Namespace(command="next", hard=False)
+
+
+def _schedule(work, clock, transport, sleep):
+    authority(work)
+    with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
+        with writer(work, blocking=True) as db, db:
+            db.execute("UPDATE intake SET armed=0")
+        print("scheduler ready (intake disarmed)", flush=True)
+        reported = set()
         while True:
-            try:
-                with writer(work, blocking=waiting) as db:
-                    result = dispatch(db, args, authority(work), clock, transport)
-            except _RetryFloor as pause:
-                if not waiting:
-                    raise
-                print(pause, file=sys.stderr, flush=True)
-                # Release the writer while sleeping. Recheck state and authority
-                # under that lock even if another operation moved the floor.
-                sleep(min(pause.seconds, 3600))
+            now = clock()
+            state = status(work, now)
+            require(state["authority"] == "authorized", state["authority"])
+            for lease in state["active"]:
+                gap = lease["gap"]
+                if lease["expiry"] <= max(now, state["not_before"]) and gap not in reported:
+                    print(f"renewal at risk {gap}; inspect expiry and retry floor", file=sys.stderr, flush=True)
+                    reported.add(gap)
+            if _schedule_action(state, now) is None:
+                # State can change on arm/disarm, renewal, recovery or release.
+                # Recheck locally without holding the writer while asleep.
+                sleep(2)
                 continue
-            if not waiting or result[1] not in ("empty", "rate_limited", "already_held"):
-                return result
+            with writer(work, blocking=True) as db:
+                a = authority(work)
+                now = clock()
+                args = _schedule_action(status(work, now), now)
+                if args is None:
+                    continue
+                try:
+                    code, message = dispatch(db, args, a, clock, transport)
+                except _UncertainRequest as exc:
+                    print(exc, file=sys.stderr, flush=True)
+                    continue  # The pending row fences this request, not unrelated leases.
+            if message in ("gone", "renewal_expired"):
+                message = f"{message} {args.gap}"
+            if message.startswith(("renewed ", "gone ")):
+                reported.discard(args.gap)
+            print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
-    parser = argparse.ArgumentParser(description="Coordinator only. Only wait schedules further intake.")
+    parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes automatic intake and renewal.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read sanitized local status, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
-    sub.add_parser("wait", help="wait for one new ordinary lease below capacity; stop on uncertainty").set_defaults(hard=False)
+    sub.add_parser("schedule", help="supervise renewals and at most one new ordinary grant per arm")
+    sub.add_parser("arm", help="allow one ordinary grant through the scheduler")
+    sub.add_parser("disarm", help="pause new intake without pausing renewals")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
                                ("release", "release one held gap")]:
@@ -492,8 +544,22 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
         if args.command == "status":
             print(json.dumps(status(work, clock())))
             return 0
-        if args.command in ("next", "wait"):
-            code, message = _intake(args, work, clock, transport, sleep)
+        if args.command == "schedule":
+            _schedule(work, clock, transport, sleep)
+            return 0
+        if args.command == "next":
+            a = authority(work)
+            with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
+                with writer(work) as db:
+                    code, message = dispatch(db, args, a, clock, transport)
+        elif args.command in ("arm", "disarm"):
+            authority(work)
+            with writer(work, blocking=True) as db, db:
+                if args.command == "arm":
+                    require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL").fetchone(),
+                            "reconcile pending requests first")
+                db.execute("UPDATE intake SET armed=?", (args.command == "arm",))
+            code, message = 0, "intake armed" if args.command == "arm" else "intake disarmed"
         else:
             a = None if args.command == "receipt" else authority(work)
             with writer(work) as db:

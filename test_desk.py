@@ -26,6 +26,10 @@ def reply(data=None, status=200, retry=None):
     return desk.Reply(status, retry, json.dumps(data).encode())
 
 
+class StopSchedule(BaseException):
+    """End an offline schedule after its scripted sleep checkpoints."""
+
+
 class DeskCommands(unittest.TestCase):
     def setUp(self):
         scratch = desk.WORK / "intake-dev"
@@ -76,6 +80,62 @@ class DeskCommands(unittest.TestCase):
         self.cmd("next", *options, response=reply(receipt(n)))
         return f"L-meta-{n}"
 
+    def two_live_leases(self):
+        beats = []
+        for n in (1, 2):
+            self.acquire(n)
+        for n in (1, 2):
+            self.advance()
+            self.cmd("beat", f"L-meta-{n}", response=reply({"lease": receipt(n)["lease"]}))
+            beats.append(self.now)
+        self.advance()
+        return beats
+
+    def run_schedule(self, *, jumps, requests, before_arm=None):
+        jumps, requests = iter(jumps), iter(requests)
+        starting = True
+
+        def sleep(seconds):
+            nonlocal starting
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 2)
+            if starting:
+                self.assertFalse(self.status()["intake_armed"])
+                if before_arm is not None:
+                    before_arm()
+                self.cmd("arm")
+                self.assertTrue(self.status()["intake_armed"])
+                starting = False
+                return
+            when = next(jumps, None)
+            if when is None:
+                raise StopSchedule
+            self.assertGreater(when, self.now)
+            self.now = when
+
+        def transport(action, params):
+            self.assertFalse(starting, "request before first sleep")
+            observed = (self.now, action, params)
+            expected = next(requests, None)
+            self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
+            self.assertEqual(observed, expected[:3])
+            response = expected[3]
+            self.calls.append((action, params.copy()))
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
+            desk.main(["schedule"], work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
+        self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
+        log = out.getvalue() + err.getvalue()
+        self.assertIn("scheduler ready", log)
+        for _, params in self.calls:
+            if "lease" in params:
+                self.assertNotIn(params["lease"], log)
+        return log
+
     def evidence(self, item, **fields):
         data = {"request": item["id"], "action": item["action"], "gap": item["gap"],
                 "lease": None, "handle": desk.HANDLE, "observed_at": self.now,
@@ -87,7 +147,7 @@ class DeskCommands(unittest.TestCase):
         auth.unlink()
         self.assertIn("standby", self.status()["authority"])
         self.cmd("next", code=2)
-        self.cmd("wait", code=2)
+        self.cmd("schedule", code=2)
         self.cmd("beat", "L-meta-1", code=2)
         self.cmd("release", "L-meta-1", "other", code=2)
         self.assertFalse((self.work / "desk").exists())
@@ -108,7 +168,6 @@ class DeskCommands(unittest.TestCase):
             action, params = self.calls[-1]
             self.assertEqual((action, params), ("next", {"handle": desk.HANDLE, "hard": "1"} |
                                                 ({"another": "1"} if n > 1 else {})))
-        self.cmd("wait", code=2)  # Full even though the last grant's floor is still ahead.
         self.advance()
         self.cmd("next", code=2)
         self.assertEqual(len(self.calls), 5)
@@ -172,71 +231,112 @@ class DeskCommands(unittest.TestCase):
         self.cmd("next", response=reply(status=429), code=1)
         self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
 
-    def test_wait_retries_confirmed_no_grants_then_prints_one_grant(self):
-        self.acquire(1)
+    def test_schedule_protects_two_renewals_then_registers_one_grant(self):
+        first, second = self.two_live_leases()
+        start = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        self.cmd("arm")  # A previous arm must not survive scheduler startup.
+
+        def concurrent_next():
+            self.assertEqual(self.status()["wait_seconds"], 0)
+            self.cmd("next", code=2)
+            self.cmd("next", "--hard", code=2)
+
+        log = self.run_schedule(
+            before_arm=concurrent_next,
+            jumps=[start + 40, start + 80, first + 260, first + 280, first + 599,
+                   first + 600, second + 600, second + 605, first + 800],
+            requests=[
+                (start, "next", params, reply({"gap": None}, retry="40")),
+                (start + 40, "next", params, reply(status=429, retry="40")),
+                (start + 80, "next", params, reply(receipt(1), retry="40")),
+                (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
+                (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (second + 605, "next", params, reply(receipt(3))),
+            ],
+        )
+        # At first + 260 the shared floor is clear, but exactly 340 seconds
+        # remain before the first beat: 300 backoff + 30 request + 2 * 5 spacing.
+        self.assertIn("renewed L-meta-1 until ", log)
+        self.assertIn("renewed L-meta-2 until ", log)
+        self.assertEqual(log.splitlines().count("grant L-meta-3"), 1)
+        state = self.status()
+        self.assertFalse(state["intake_armed"])
+        self.assertEqual(state["pending"], [])
+        self.assertEqual([(r["gap"], r["beat"]) for r in state["active"]],
+                         [("L-meta-1", first + 600), ("L-meta-2", second + 600), ("L-meta-3", None)])
+
+    def test_schedule_never_replays_ambiguous_next_but_still_renews_both_leases(self):
+        first, second = self.two_live_leases()
+        start = self.now
+        log = self.run_schedule(
+            jumps=[first + 250, first + 600, second + 600, first + 800],
+            requests=[
+                (start, "next", {"handle": desk.HANDLE, "another": "1"}, TimeoutError("private-value")),
+                (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
+                (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+            ],
+        )
+        self.assertIn("uncertain", log)
+        self.assertNotIn("private-value", log)
+        state = self.status()
+        item, = state["pending"]
+        self.assertEqual((item["action"], item["gap"], item["sent"]), ("next", None, start))
+        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600])
+
+    def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
+        first, second = self.two_live_leases()
+        self.now = first + 280
+        floor = first + 600 + desk.BACKOFF
+        self.run_schedule(
+            jumps=[first + 600, second + 600, floor, floor + 100],
+            requests=[
+                (first + 600, "beat", {"lease": str(UUID(int=1))}, TimeoutError()),
+                (floor, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+            ],
+        )
+        state = self.status()
+        item, = state["pending"]
+        self.assertEqual((item["action"], item["gap"]), ("beat", "L-meta-1"))
+        self.assertEqual([r["beat"] for r in state["active"]], [first, floor])
+
+    def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
+        expiry = self.now + 1000
+        data = receipt(1)
+        data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
+        self.cmd("next", response=reply(data))
+        for n in range(2, 6):
+            self.acquire(n)
         self.advance()
-        replies = iter([reply({"gap": None}, retry="23"), reply(status=429, retry="47"),
-                        reply(receipt(1), retry="61"), reply(receipt(2))])
-        delays = []
+        due = expiry - 600
+        log = self.run_schedule(
+            jumps=[self.now + 1, due, due + 5, due + 73, due + 100],
+            requests=[
+                (due, "beat", {"lease": str(UUID(int=1))}, reply(status=410, retry="73")),
+                (due + 73, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+            ],
+        )
+        self.assertIn("gone L-meta-1", log)
+        self.assertIn("grant L-meta-6", log)
+        state = self.status()
+        self.assertFalse(state["intake_armed"])
+        self.assertEqual([r["gap"] for r in state["active"]], [f"L-meta-{n}" for n in range(2, 7)])
 
-        def sleep(seconds):
-            self.assertLess(len(delays), 3, "unexpected fourth sleep")
-            delays.append(seconds)
-            self.now += seconds
-
-        out = self.cmd("wait", response=lambda: next(replies), sleep=sleep)
-        self.assertEqual(out, "grant L-meta-2")
-        self.assertEqual(delays, [23, 47, 61])
-        self.assertEqual(self.calls[1:], [("next", {"handle": desk.HANDLE, "another": "1"})] * 4)
-        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-1", "L-meta-2"])
-
-    def test_wait_keeps_intake_exclusive_but_release_can_extend_floor(self):
-        gap = self.acquire(1)
-        self.authorize(not_before=self.now + 31)
-        delays = []
-
-        def sleep(seconds):
-            self.assertEqual(seconds, (31, 73)[len(delays)])
-            delays.append(seconds)
-            self.now += seconds
-            if len(delays) == 1:
-                self.assertEqual(self.status()["wait_seconds"], 0)
-                # The floor has passed, so it cannot mask a missing intake lock.
-                self.cmd("wait", code=2)
-                self.cmd("next", code=2)
-                self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}, retry="73"))
-
-        self.assertEqual(self.cmd("wait", response=reply(receipt(2)), sleep=sleep), "grant L-meta-2")
-        self.assertEqual(delays, [31, 73])
-        self.assertEqual([action for action, _ in self.calls], ["next", "release", "next"])
-        self.assertEqual(self.calls[-1][1], {"handle": desk.HANDLE})
-
-    def test_wait_rechecks_authority_after_sleep(self):
-        self.authorize(not_before=self.now + 15)
-
+    def test_schedule_rechecks_authority_after_sleep(self):
         def park(seconds):
-            self.assertEqual(seconds, 15)
-            self.now += seconds
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 2)
             (self.work / "authority.json").unlink()
 
-        self.cmd("wait", sleep=park, code=2)
-        self.assertFalse((self.work / "authority.json").exists())
+        self.cmd("schedule", sleep=park, code=2)
         self.assertFalse(self.calls)
 
-    def test_wait_preserves_expired_grant_without_retrying(self):
+    def test_next_preserves_expired_grant_without_retrying(self):
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
-        self.assertEqual(self.cmd("wait", response=reply(data), code=1), "grant L-meta-1")
+        self.assertEqual(self.cmd("next", response=reply(data), code=1), "grant L-meta-1")
         self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
         self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-1"])
-
-    def test_wait_stops_on_uncertainty_and_refuses_existing_pending_request(self):
-        self.cmd("wait", response=TimeoutError(), code=2)
-        item, = self.status()["pending"]
-        self.assertEqual(item["action"], "next")
-        self.cmd("wait", code=2)
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
-        self.assertEqual(self.status()["pending"], [item])
 
     def test_final_beat_release_and_reissue(self):
         g = self.acquire(1)
