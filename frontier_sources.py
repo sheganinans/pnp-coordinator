@@ -14,6 +14,7 @@ API_URL = f'https://api.github.com/repos/{REPO}'
 OUTSIDE = 'lean/PEqualNP/Outside/'
 PROOF_STEM = r'[a-z0-9]+(?:_[a-z0-9]+)*'
 PROOF = re.compile(OUTSIDE + rf'(?:[LR]_{PROOF_STEM}|V_{PROOF_STEM}(?:__k[0-9]+)?)\.lean')
+RESEARCH_NOTE = re.compile(r'notes/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.md')
 SAFE_PATH = re.compile(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 GAP_HINT = re.compile(r'(?<![A-Za-z0-9_-])[LRV][_-][a-z0-9]+(?:[_-][a-z0-9]+)*'
                       r'(?:[_-]{2}k[0-9]+)?(?![A-Za-z0-9_-])')
@@ -27,6 +28,7 @@ INCOMING = 'refs/frontier/fetched-main'
 BOOTSTRAP_COMMITS = 28
 MAIN_CHANGE_LIMIT = 512
 MAIN_PATH_LIMIT = 256
+RESEARCH_NOTE_LIMIT = 32
 PR_PAGES = 2
 PR_PAGE_SIZE = 12
 PR_REFRESH_LIMIT = 4
@@ -44,12 +46,17 @@ def is_proof_path(path: str) -> bool:
     return len(path) <= len(OUTSIDE) + 167 and PROOF.fullmatch(path) is not None
 
 
+def is_research_note(path: str) -> bool:
+    """Watch published note identities, never their linked code or data."""
+    return RESEARCH_NOTE.fullmatch(path) is not None
+
+
 def is_frontier_path(path: str) -> bool:
     if path.startswith(OUTSIDE):
         return is_proof_path(path)
     return (len(path) <= 240 and SAFE_PATH.fullmatch(path) is not None
             and not {'.', '..'}.intersection(path.split('/'))
-            and (path in TRUSTED_FILES
+            and (is_research_note(path) or path in TRUSTED_FILES
                  or any(path == root or path.startswith(root + '/') for root in TRUSTED_DIRS)))
 
 
@@ -180,21 +187,27 @@ def main_snapshot(store: Path, previous: str | None, paths: set[str]) -> tuple[s
             _git(store, 'rev-list', '--objects', '--quiet', f'{baseline}..{tip}')
     changes = [] if baseline == tip else _main_changes(
         _git(store, 'diff-tree', '-r', '--raw', '-z', '--no-commit-id', '--no-renames',
-             '--no-abbrev', baseline, tip, '--', *TRUSTED_FILES, *TRUSTED_DIRS))
+             '--no-abbrev', baseline, tip, '--', *TRUSTED_FILES, *TRUSTED_DIRS, 'notes/'))
 
     current = {}
-    if paths:
-        raw = _git(store, 'ls-tree', '-z', '--full-tree', tip, '--', *sorted(paths))
-        for record in raw.rstrip(b'\0').split(b'\0') if raw else ():
-            identity, _, name = record.partition(b'\t')
-            path = name.decode('ascii', errors='replace')
-            if path in paths:
-                mode, kind, oid = identity.split()
-                if mode in REGULAR:
-                    blob = oid.decode('ascii')
-                    if kind != b'blob' or not _sha(blob):
-                        raise SourceError('invalid watched blob identity')
-                    current[path] = blob
+    # Seed notes that predate this watcher (or the research-note cutover), without resetting the Git cursor.
+    raw = _git(store, 'ls-tree', '-r', '-z', '--full-tree', tip, '--', *sorted(paths), 'notes/')
+    note_count = 0
+    for record in raw.rstrip(b'\0').split(b'\0') if raw else ():
+        identity, _, name = record.partition(b'\t')
+        path = name.decode('ascii', errors='replace')
+        if is_research_note(path):
+            note_count += 1
+            if note_count > RESEARCH_NOTE_LIMIT:
+                raise SourceError('published research-note inventory exceeds its bound')
+        elif path not in paths:
+            continue
+        mode, kind, oid = identity.split()
+        if mode in REGULAR:
+            blob = oid.decode('ascii')
+            if kind != b'blob' or not _sha(blob):
+                raise SourceError('invalid watched blob identity')
+            current[path] = blob
     blobs = sorted(set(current.values()).union(row['blob'] for row in changes if row['blob']))
     if blobs:
         batch = ''.join(f'{blob}\n' for blob in blobs).encode('ascii')

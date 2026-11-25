@@ -24,6 +24,8 @@ OUTSIDE = 'lean/PEqualNP/Outside/'
 ALPHA = OUTSIDE + 'L_meta_101.lean'
 BETA = OUTSIDE + 'L_meta_102.lean'
 VALUE_CUT = OUTSIDE + 'V_meta_9507__k4.lean'
+CUT = OUTSIDE + 'R_meta_102_1.lean'
+RESEARCH = 'notes/note-1-proof-method.md'
 HEAD_A, HEAD_B = 'a' * 40, 'b' * 40
 BLOB_A, BLOB_B = '1' * 40, '2' * 40
 RAW = 'untrusted-frontier-prose'
@@ -46,6 +48,9 @@ class FrontierReplay(unittest.TestCase):
         self.prs = {}
         self.files = {}
         self.comments = {}
+        self.hub_result = [], {'status': 'unavailable'}
+        self.hub_known = []
+        self.start_patch(frontier, 'hub_snapshot', self.hub_snapshot)
         self.start_patch(sources, '_fetch_main', self.fetch_main)
         self.start_patch(sources, '_pr_get', self.pr_get)
         self.start_patch(frontier.time, 'time', lambda: self.now)
@@ -63,7 +68,7 @@ class FrontierReplay(unittest.TestCase):
         return subprocess.run(['git', '--git-dir', str(self.store), *args], input=data,
                               capture_output=True, check=True, env=env, timeout=10).stdout.decode().strip()
 
-    def commit(self, proofs):
+    def commit(self, proofs, *, note=None):
         blobs = {path: self.git('hash-object', '-w', '--stdin', data=content)
                  for path, content in proofs.items()}
         leaves = ''.join(f'100644 blob {blob}\t{path.removeprefix(OUTSIDE)}\n' for path, blob in blobs.items())
@@ -72,6 +77,12 @@ class FrontierReplay(unittest.TestCase):
             for directory in ('Outside', 'PEqualNP', 'lean'):
                 tree = self.git('mktree', data=f'040000 tree {tree}\t{directory}\n'.encode())
         parents = ['-p', self.tip] if self.tip else []
+        if note is not None:
+            note_blob = self.git('hash-object', '-w', '--stdin', data=note)
+            note_tree = self.git('mktree', data=f'100644 blob {note_blob}\t{Path(RESEARCH).name}\n'.encode())
+            lean_tree = self.git('ls-tree', tree)
+            tree = self.git('mktree', data=(lean_tree + '\n' if lean_tree else '').encode()
+                            + f'040000 tree {note_tree}\tnotes\n'.encode())
         self.tip = self.git('commit-tree', tree, *parents, '-m', 'Fixture main')
         self.git('update-ref', 'refs/heads/main', self.tip)
         return self.tip, blobs
@@ -81,6 +92,10 @@ class FrontierReplay(unittest.TestCase):
         if self.main_unavailable:
             raise sources.SourceError('fixture main transport unavailable')
         return self.git('rev-parse', '--verify', 'refs/heads/main')
+
+    def hub_snapshot(self, known):
+        self.hub_known.append(known)
+        return self.hub_result
 
     def set_pr(self, number, path, head, blob, *, merged=False):
         stem = Path(path).stem
@@ -266,6 +281,64 @@ class FrontierReplay(unittest.TestCase):
         update.write_text(json.dumps({**report, 'impact': 'The alert now calls for a different check.'}))
         self.command('alert-review', attempt, saved['revision'], 'applied', exit_code=1)
         self.assertNotEqual(cold_resume()['unread_alerts'][0]['revision'], saved['revision'])
+
+    def test_publications_seed_across_cutover_and_keep_exact_revisions(self):
+        proofs = {ALPHA: b'theorem L_meta_101 : True := by trivial\n'}
+        old, _ = self.commit(proofs, note=RAW.encode())
+        # Simulate the existing cursor already past the publication.
+        with frontier.journal(self.root, write=True) as db:
+            frontier.put(db, 'accepted_tip', old)
+        one = {'resource': 'map', 'ref': 'data/map/overview.111111111111.json',
+               'summary': {'programs': []}}
+        self.hub_result = [one], {'status': 'current'}
+        self.scan()
+        a, = frontier_read.read_page(self.root, 'research', RESEARCH)['observations']
+        self.assert_identity(a, tip=old, change='present', artifact='research-note')
+        self.assertNotIn(RAW, json.dumps(a))
+        self.assertEqual(self.hub_known, [{}])
+        self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], one['ref'])
+
+        changed, _ = self.commit(proofs, note=b'revised method')
+        self.hub_result = [], {'status': 'unavailable', 'failed': ['map']}
+        self.scan()
+        publications = json.loads(self.command('research', RESEARCH))['observations']
+        self.assert_identity(publications[0], tip=changed, change='modified')
+        self.assert_identity(publications[1], seq=a['seq'], current=False)
+        self.assertEqual(self.hub_known[-1], {'map': one['ref']})
+        self.assertEqual(json.loads(self.command('resume'))['sources']['hub']['status'], 'unavailable')
+        self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], one['ref'])
+
+    def test_card_handoff_checks_exact_statement_and_current_revision(self):
+        alpha = b'theorem L_meta_101 : True := by trivial\n'
+        pin, blobs = self.commit({ALPHA: alpha, CUT: b'-- accepted reduction\n'})
+        self.scan()
+        self.command('bootstrap')
+        method = self.root / 'card.txt'
+        card = ['--gap', 'L-meta-102', '--method', 'case-separation', '--source', f'{pin}:{ALPHA}']
+        method.write_text('Old approach; preserve for history.')
+        old = json.loads(self.command('record', 'Old', method, *card))['note']
+        method.write_text('Check the constructor premise before applying the accepted lower bound.')
+        current = json.loads(self.command('record', 'New', method, *card,
+                                          '--statement-sha', brief.digest(b'True')))['note']
+        page = frontier_read.read_page(self.root, 'structure', 'L-meta-102', pin=pin)
+        self.assertEqual([row['path'] for row in page['reductions']], [CUT])
+        self.assertEqual([(row['id'], row['superseded'], row['freshness']) for row in page['cards']],
+                         [(current, False, 'matched'), (old, True, 'matched')])
+        self.assertEqual(page['cards'][0]['evidence'][0]['blob'], blobs[ALPHA])
+        self.assertEqual(json.loads(self.command('resume'))['proof_cards'], 2)
+        self.assertEqual(json.loads(self.command('notes', 'case-separation'))['notes'][0]['card_gap'], 'L-meta-102')
+
+        receipt = self.root / 'operator-only.json'
+        posted = {'id': 'L-meta-102', 'module': 'PEqualNP.Outside.L_meta_102',
+                  'file': BETA, 'statement': 'True', 'imports': []}
+        args = Namespace(receipt=receipt, checkout=self.store, ref=pin, evidence=None, frontier_note=(old, current))
+        with patch.object(frontier, 'DEFAULT', self.root):
+            receipt.write_text(json.dumps({'lease': {'id': 'fixture-token'}, 'gap': posted}))
+            handoff = brief.brief(args)
+            self.assertIn(method.read_text(), handoff)
+            self.assertNotIn('Old approach', handoff)
+            receipt.write_text(json.dumps({'lease': {'id': 'fixture-token'}, 'gap': {**posted, 'statement': 'False'}}))
+            self.assertNotIn(method.read_text(), brief.brief(args))
 
     def test_bootstrap_core_and_incremental_catalog_are_separately_retrievable(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'

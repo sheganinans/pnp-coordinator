@@ -241,7 +241,7 @@ class _FrontierNote:
     anchors: tuple[tuple[str, str, str], ...]
 
 
-def _reviewed_notes(ids, secret):
+def _reviewed_notes(ids, secret, gap, statement_sha):
     # The frontier writer imports this module. Neither that import nor the
     # journal is needed for an ordinary brief.
     from contextlib import closing
@@ -253,10 +253,19 @@ def _reviewed_notes(ids, secret):
         path = DEFAULT / "frontier.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             placeholders = ",".join("?" for _ in ids)
+            card_filter = ''
+            args = ids
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone():
+                card_filter = (
+                    ' AND NOT EXISTS (SELECT 1 FROM proof_card c WHERE c.note=n.id '
+                    'AND (c.gap<>? OR c.statement_sha<>? OR EXISTS (SELECT 1 FROM proof_card newer '
+                    'WHERE newer.gap=c.gap AND newer.method=c.method AND newer.note>c.note)))'
+                )
+                args = (*ids, gap, statement_sha)
             rows = db.execute(
-                f"SELECT id,title,text,evidence FROM note WHERE id IN ({placeholders}) "
+                f"SELECT id,title,text,evidence FROM note n WHERE id IN ({placeholders}) "
                 "AND length(CAST(title AS BLOB))<=560 AND length(CAST(text AS BLOB))<=8192 "
-                "AND length(CAST(evidence AS BLOB))<=8192", ids,
+                "AND length(CAST(evidence AS BLOB))<=8192" + card_filter, args,
             ).fetchall()
     except (OSError, sqlite3.Error):
         return selected
@@ -314,14 +323,15 @@ def brief(args):
     gap, secret = receipt_fields(args.receipt)
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
-    notes = _reviewed_notes(note_ids, secret) if note_ids else {}
+    statement_sha = digest(statement.encode())
+    notes = _reviewed_notes(note_ids, secret, gap["id"], statement_sha) if note_ids else {}
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
     commit, present, examples, note_blobs = snapshot(args.checkout, args.ref, gap, note_paths)
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
                 f"Proof repository snapshot: `{commit}`",
                 "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
                 "## Posted statement (verbatim)", fence(statement, "lean"),
-                "Statement SHA-256 (UTF-8): `" + digest(statement.encode()) + "`."]
+                "Statement SHA-256 (UTF-8): `" + statement_sha + "`."]
     if gap.get("kind") == "refute":
         sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
     if "search_assignment" in gap:
@@ -351,8 +361,9 @@ def brief(args):
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
                      "Read a lead with `git show COMMIT:PATH` (omit the line number). Find the first differing hypothesis and replay the certificate, witness or transfer argument before formalizing. Record the source commit/path, changed parameters, passed checks and uncovered cases. A similar statement does not authorize copying proof bytes or importing its module.",
                      "## Optional frontier lookup",
-                     "If mounted, `frontier_lookup` is read-only. For `catalog` and `commits`, use the exact proof "
-                     f"pin `{commit}`, not a newer default. Continue without it if unavailable or unindexed; never "
+                     "If mounted, `frontier_lookup` is read-only. For `structure`, `catalog`, and `commits`, use the exact proof "
+                     f"pin `{commit}`, not a newer default. A proof card may be historical or bound to a different statement. "
+                     "Continue without it if unavailable or unindexed; never "
                      "delay proof work for a lookup or summarizer, or request a new summary. When delegating, give "
                      "specialists only the relevant reviewed excerpt with its provenance, first premise and scope "
                      "limits by default, not the lookup tool.",

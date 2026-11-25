@@ -12,6 +12,8 @@ import time
 from uuid import uuid4
 
 import frontier_sources as sources
+from frontier_hub import snapshot as hub_snapshot
+from frontier_structure import STRUCTURE_SCHEMA, link_card, page as structure_page
 from brief import UUID
 from frontier_resume import DISPOSITIONS, resume as resume_frontier, review as review_alert
 from frontier_catalog import build as build_catalog, git_history, query as query_catalog
@@ -22,6 +24,8 @@ POLL = 180
 WAKE_GAP = 300
 WAKE_BUDGET = 24  # Leave room below omp's 30 service notices per launch.
 ADVISORY_POLL = 600
+HUB_POLL = 600
+HUB_RESOURCES = ('map', 'graveyard', 'papers')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 SHA = re.compile(r'[0-9a-f]{40}')
 SCHEMA = '''
@@ -42,7 +46,7 @@ CREATE TABLE IF NOT EXISTS core_note (
 CREATE TABLE IF NOT EXISTS alert_review (
     attempt TEXT NOT NULL, revision TEXT NOT NULL, disposition TEXT NOT NULL, reviewed INTEGER NOT NULL,
     PRIMARY KEY (attempt, revision));
-'''
+''' + STRUCTURE_SCHEMA
 
 
 def encode(obj):
@@ -106,6 +110,11 @@ def scan(root):
         paths = targets(db)
         tracked = watched_proofs(db)
         advisory = get(db, 'advisory_source', {})
+        hub = get(db, 'hub_source', {})
+        hub_due = now >= hub.get('attempt', -HUB_POLL) + HUB_POLL
+        known_hub = {row['item_key']: row['ref'] for row in db.execute(
+            "SELECT item_key,json_extract(data,'$.ref') AS ref FROM item WHERE kind='hub' AND current=1"
+        )} if hub_due else {}
         baseline = get(db, 'bootstrap')
         indexed = get(db, 'catalog_source', {})
         retry_at = max(advisory.get('retry_at') or 0, advisory.get('attempt', -ADVISORY_POLL) + ADVISORY_POLL)
@@ -120,14 +129,19 @@ def scan(root):
         with journal(root, write=True) as db:
             for change in changes:
                 path = change['path']
-                observe(db, 'accepted', path, path, {**change, 'tip': tip, 'baseline': previous is None}, now)
+                data = {**change, 'tip': tip, 'baseline': previous is None}
+                if sources.is_research_note(path):
+                    data['artifact'] = 'research-note'
+                observe(db, 'accepted', path, path, data, now)
             for path, blob in present.items():
                 old = db.execute("SELECT data FROM item WHERE kind='accepted' AND item_key=? AND current=1",
                                  (path,)).fetchone()
                 # Stable tip advances alone are not new observations.
                 if (not old or json.loads(old['data']).get('blob') != blob):
-                    observe(db, 'accepted', path, path, {'path': path, 'blob': blob, 'tip': tip,
-                            'change': 'present', 'baseline': True}, now)
+                    data = {'path': path, 'blob': blob, 'tip': tip, 'change': 'present', 'baseline': True}
+                    if sources.is_research_note(path):
+                        data['artifact'] = 'research-note'
+                    observe(db, 'accepted', path, path, data, now)
             put(db, 'accepted_tip', tip)
             put(db, 'accepted_source', {'status': 'current', 'attempt': now, 'tip': tip})
         if baseline and (indexed.get('pin') != tip or indexed.get('status') != 'current'):
@@ -150,13 +164,26 @@ def scan(root):
                 data = {k: v for k, v in row.items() if k not in ('observed_at', 'updated_at')}
                 observe(db, 'advisory', f"{row['number']}:{row['path']}", row['path'], data, now)
             put(db, 'advisory_source', {**info, 'attempt': now})
+    if hub_due:
+        rows, info = hub_snapshot(known_hub)
+        with journal(root, write=True) as db:
+            for row in rows:
+                resource = row['resource']
+                observe(db, 'hub', resource, resource, row, now)
+            put(db, 'hub_source', {**info, 'attempt': now})
+
+
+def _has_cards(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone()
 
 
 def summary(db):
     return {'accepted': get(db, 'accepted_source', {'status': 'unobserved'}),
             'advisory': get(db, 'advisory_source', {'status': 'unobserved'}),
+            'hub': get(db, 'hub_source', {'status': 'unobserved'}),
             'wake': get(db, 'wake'), 'targets': sorted(targets(db)),
             'bootstrap': get(db, 'bootstrap'),
+            'proof_cards': db.execute('SELECT count(*) FROM proof_card').fetchone()[0] if _has_cards(db) else 0,
             'catalog': get(db, 'catalog_source'),
             'pending': db.execute('SELECT count(*) FROM item WHERE current=1 AND disposition IS NULL').fetchone()[0]}
 
@@ -195,14 +222,40 @@ def history(db, key, before, limit):
             'coverage': 'locally observed versions only; absence is not evidence'}
 
 
+def publications(db, view, key, before, limit):
+    """Page retained upstream versions, not their untrusted prose."""
+    if view == 'hub':
+        if key and key not in HUB_RESOURCES:
+            raise ValueError('expected map, graveyard or papers')
+        clause = "kind='hub'" if not key else "kind='hub' AND item_key=?"
+    else:
+        if key and not sources.is_research_note(key):
+            raise ValueError('expected a canonical upstream research-note path')
+        clause = "kind='accepted' AND path GLOB 'notes/*'" if not key else "kind='accepted' AND path=?"
+    args = (key,) if key else ()
+    rows = db.execute(f'SELECT * FROM item WHERE {clause} AND seq<? ORDER BY seq DESC LIMIT ?',
+                      (*args, before or 2**63 - 1, limit + 1)).fetchall()
+    return {'observations': [evidence_row(r) for r in rows[:limit]],
+            'next_before': rows[limit - 1]['seq'] if len(rows) > limit else None,
+            'coverage': 'locally observed versions only; absence is not evidence'}
+
+
 def notes(db, query, before, limit, *, core_only=False):
     if len(query) > 160:
         raise ValueError('note search accepts a term of at most 160 characters')
     pin = (get(db, 'bootstrap') or {}).get('pin')
-    core_filter = 'AND c.pin=?' if core_only else ''
+    core_filter = 'AND c0.pin=?' if core_only else ''
     extra = (pin,) if core_only else ()
-    rows = db.execute(f'SELECT n.*,c.pin AS core_pin FROM note n LEFT JOIN core_note c ON c.note=n.id '
-                      f'WHERE n.id<? AND instr(lower(n.title || char(10) || n.text),lower(?)) {core_filter} '
+    fields, join, text = '', '', 'n.title || char(10) || n.text'
+    if not core_only and _has_cards(db):
+        fields = (', c.gap AS card_gap, c.method AS card_method, c.statement_sha AS card_statement_sha, '
+                  'CASE WHEN c.note IS NOT NULL THEN EXISTS (SELECT 1 FROM proof_card newer '
+                  'WHERE newer.gap=c.gap AND newer.method=c.method AND newer.note>c.note) END AS card_superseded')
+        join = 'LEFT JOIN proof_card c ON c.note=n.id '
+        text += " || char(10) || coalesce(c.method,'') || char(10) || coalesce(c.gap,'')"
+    rows = db.execute(f'SELECT n.*,c0.pin AS core_pin {fields} FROM note n '
+                      f'LEFT JOIN core_note c0 ON c0.note=n.id {join}'
+                      f'WHERE n.id<? AND instr(lower({text}),lower(?)) {core_filter} '
                       'ORDER BY n.id DESC LIMIT ?', (before or 2**63 - 1, query, *extra, limit + 1)).fetchall()
     return {'notes': [{**dict(r), 'evidence': json.loads(r['evidence'])} for r in rows[:limit]],
             'next_before': rows[limit - 1]['id'] if len(rows) > limit else None}
@@ -258,15 +311,23 @@ def lookup(root, view, key, cursor='', pin='', limit=8):
     if not (root / 'frontier.sqlite3').exists():
         return {'state': 'standby'}
     with journal(root) as db:
-        if view in ('history', 'core', 'notes', 'commits') and cursor and not re.fullmatch(r'[0-9]{1,12}', cursor):
+        if (view in ('history', 'core', 'notes', 'commits', 'structure', 'research', 'hub')
+                and cursor and not re.fullmatch(r'[0-9]{1,12}', cursor)):
             raise ValueError('expected a numeric cursor')
         if view == 'history':
             return history(db, key, int(cursor or 0), limit)
         if view in ('notes', 'core'):
             return notes(db, key, int(cursor or 0), limit, core_only=view == 'core')
-        chosen = pin or ((get(db, 'catalog_source') or {}).get('pin') if view == 'catalog' else get(db, 'accepted_tip'))
+        if view in ('research', 'hub'):
+            if pin:
+                raise ValueError('publication observations use exact versions, not a proof pin')
+            return publications(db, view, key, int(cursor or 0), limit)
+        indexed = view in ('catalog', 'structure')
+        chosen = pin or ((get(db, 'catalog_source') or {}).get('pin') if indexed else get(db, 'accepted_tip'))
         if not chosen:
-            return {'state': 'no accepted catalog pin' if view == 'catalog' else 'no accepted main pin'}
+            return {'state': 'no accepted catalog pin' if indexed else 'no accepted main pin'}
+        if view == 'structure':
+            return structure_page(root, db, key, chosen, int(cursor or 0), limit)
     if not SHA.fullmatch(chosen):
         raise ValueError('expected an exact accepted SHA')
     if view == 'commits':
@@ -337,9 +398,9 @@ def main():
     seed.add_argument('--pin', help='accepted SHA; defaults to the most recent verified tip')
     seed.add_argument('--caught-up', action='store_true',
                       help='mark the indexed bootstrap reviewed; requires an operator-recorded synthesis')
-    for name in ('history', 'commits', 'catalog', 'notes', 'core'):
+    for name in ('history', 'commits', 'catalog', 'notes', 'core', 'structure', 'research', 'hub'):
         query = sub.add_parser(name, help=f'page through {name} evidence without network access')
-        query.add_argument('key', nargs='?' if name in ('catalog', 'notes', 'core') else None, default='')
+        query.add_argument('key', nargs='?' if name in ('catalog', 'notes', 'core', 'research', 'hub') else None, default='')
         query.add_argument('--cursor', default='')
         query.add_argument('--pin', default='')
         query.add_argument('--limit', type=int, choices=range(1, 33), metavar='1..32', default=8)
@@ -349,6 +410,9 @@ def main():
     store.add_argument('--observation', action='append', type=int, default=[])
     store.add_argument('--source', action='append', default=[], metavar='PIN:PROOF_PATH')
     store.add_argument('--core', action='store_true', help='retain part of the reviewed bootstrap core')
+    store.add_argument('--gap', help='make this note a proof card for the exact public gap')
+    store.add_argument('--method', help='short reusable method key for a proof card')
+    store.add_argument('--statement-sha', default='', help='optional exact posted-statement SHA-256')
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -375,12 +439,17 @@ def main():
                 if not args.caught_up:
                     put(db, 'catalog_source', {**updated, 'status': 'current'})
             print(encode(updated))
-        elif args.command in ('history', 'commits', 'catalog', 'notes', 'core'):
+        elif args.command in ('history', 'commits', 'catalog', 'notes', 'core', 'structure', 'research', 'hub'):
             print(encode(lookup(root, args.command, args.key, args.cursor, args.pin, args.limit)))
         elif args.command == 'record':
+            if (bool(args.gap) != bool(args.method) or (args.statement_sha and not args.gap)
+                    or (args.gap and args.core)):
+                raise ValueError('a proof card needs --gap and --method and is not a core note')
             with journal(root, write=True) as db:
-                print(encode({'note': record(db, root, args.title, args.file, args.observation, args.source,
-                                             core=args.core)}))
+                note = record(db, root, args.title, args.file, args.observation, args.source, core=args.core)
+                if args.gap:
+                    link_card(db, note, args.gap, args.method, args.statement_sha)
+                print(encode({'note': note}))
         elif args.command == 'alert-review':
             with journal(root, write=True) as db:
                 review_alert(root, db, args.attempt, args.revision, args.disposition)

@@ -6,7 +6,8 @@ from frontier_read import read_grant as _read_grant
 
 @tool  # type: ignore[name-defined]  # omp's Python eval prelude registers this capability.
 def frontier_lookup(view: str, key: str, cursor: str = '', pin: str = '') -> dict:
-    """Read one local frontier page: core/notes (topic), catalog (term), history (gap/PR), or commits (gap/path).
+    """Read one local frontier page: core/notes (topic), catalog (term), history (gap/PR),
+    commits (gap/path), structure (gap), research (published note path), or hub (resource).
 
     Reuse the returned pin and cursor for the next accepted page. Continue if unavailable;
     an unavailable or empty page does not establish absence.

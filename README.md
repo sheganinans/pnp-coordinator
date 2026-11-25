@@ -8,6 +8,7 @@
 2. Reconcile scheduler alerts and pending operations before starting or resuming the affected work. Match every held grant, including those in `status`'s `undispatched` list, to its private run record, last confirmed renewal and actual proof lead. Use the gap ID and grant time to distinguish reoffers. A dispatch marker is not proof of liveness, and a missing marker is not permission to start a second lead; legacy registered grants also start out unmarked. Confirm the lease again before restarting proof work if continuity is uncertain. Use `desk.py recover --help` to reconcile recorded desk requests from evidence, and look up an uncertain PR by its upstream head. Do not replay either action blindly or target a guessed gap ID.
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Keep the one live scheduler if it is still authorized; start a replacement only after confirming that the old process is gone and reconciling interrupted requests. Before arming a new scheduler, resolve unknown grants against actual jobs: adopt matching leads, dispatch leads for live grants with none, and record dispatch as described below. Reconcile expired grants rather than dispatching them. Disarm for an intake-only pause; the scheduler still renews held leases. A pause of all desk activity also means stopping the scheduler and reconciling any interrupted request. Do not start replacements or rearm just because the ledger still says `authorized`.
 4. If the frontier is in use, run `python3 frontier.py resume` after proof turnover. It gives the reviewed core pin, independent source freshness, Sol's processed cursors, recorded in-flight or interrupted attempts, and a small page of unread saved pushes. Compare recorded attempts with `proc://`; they do not prove liveness. Review each saved alert against the evidence, then mark its exact attempt and revision with `frontier.py alert-review`. Check `more_alerts` and the evidence `inbox` even when the notification stream is quiet. Do not request a replacement summary after compaction.
+   For an affected proof, reload `frontier.py structure GAP --pin SHA` at the run's indexed pin. Verify the statement digest, source versions and first failed premise from disk rather than reconstructing the argument from chat.
 
 ### Operator tools
 
@@ -160,6 +161,21 @@ Reuse the invariant or certificate construction, not the conclusion. Preserve re
 ## Frontier knowledge
 
 The frontier is for reusing the community's work, not scoring contributors. Keep three distinct layers: accepted Lean objects at exact pins, best-effort public PR observations, and reviewed notes describing reusable arguments, hypotheses, limits and open cases. Only the first is trusted proof source. Unmerged PRs and the collector's `merged` metadata are advisory; the current collector reports checker attribution as unknown. A failed or bounded PR sample is never evidence that nobody submitted or that a proof is absent.
+
+### Proof structure and upstream publications
+
+`python3 frontier.py structure GAP [--pin SHA]` reads the exact goal file and canonical reduction files in an indexed accepted snapshot, plus reviewed proof cards and their anchor freshness. A reduction file on main shows a checked implication, not that its hypotheses are proved. Use `history GAP`, `history '#PR'`, or `history REDUCTION_PATH` for observed open/merged/closed variants; those are not accepted proof steps.
+
+When a proof or failed transfer yields a reusable lesson, write a short card: exact goal and mode; steps and load-bearing hypotheses; which premise succeeds or fails, and evidence for it; one next check and what it would not settle. Record it only after review:
+
+```sh
+python3 frontier.py record TITLE FILE --gap GAP --method METHOD \
+  --statement-sha DIGEST --source PIN:LEAN_PATH
+```
+
+Use 1–8 exact accepted proof anchors (`--source` repeated). Keep the same method key for related gaps; `notes METHOD` finds their cards. Recording a later card for the same gap and method supersedes the earlier one without removing it. `structure` reports `matched`, `changed`, or `missing` against the selected pin, independently of supersession. Match the posted statement digest before reusing an instance-specific finding. Selected cards attach to a prepared brief only for the same gap and statement, the latest revision of that method, and unchanged accepted source blobs. Cards store reviewed reasoning and its limits, not a checker verdict. Non-Lean or bounded evidence goes in the card as such, with the replay linked; raw PR variants stay in advisory history.
+
+The same watcher tracks published top-level `notes/*.md` by Git pin and blob (`frontier.py research [PATH]`) and polls the upstream versioned program map, graveyard and paper list (`frontier.py hub [map|graveyard|papers]`). The hub is best-effort, about every ten minutes: it stores exact exporter refs and bounded typed metadata, not a mirror of all dead-end prose or a source of proof acceptance. An unavailable resource leaves the last observed version intact, and `resume` shows its source freshness separately. No lease calls, new worker, or automatic promotion to a reviewed card.
 
 ### Bootstrap and catch-up
 

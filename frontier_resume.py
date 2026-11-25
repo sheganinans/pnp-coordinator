@@ -70,7 +70,8 @@ def resume(root, db, source, limit):
             break
     return {
         'core': source['bootstrap'], 'catalog': source['catalog'],
-        'sources': {name: source[name] for name in LANES},
+        'sources': {name: source[name] for name in (*LANES, 'hub')},
+        'proof_cards': source['proof_cards'],
         'analysis_cursors': {lane: processed.get(lane, 0) for lane in LANES},
         'analysis_activity': activity, 'pending_observations': source['pending'],
         'unread_alerts': unread[:limit], 'more_alerts': len(unread) > limit,

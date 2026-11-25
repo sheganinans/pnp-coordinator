@@ -12,7 +12,7 @@ from threading import Thread
 from time import monotonic
 
 
-_VIEWS = ('core', 'notes', 'catalog', 'history', 'commits')
+_VIEWS = ('core', 'notes', 'catalog', 'history', 'commits', 'structure', 'research', 'hub')
 _WALL_SECONDS = 1.5
 _MAX_BYTES = 16 * 1024
 _WORKER = Path(__file__).resolve()
