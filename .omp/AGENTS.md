@@ -11,6 +11,17 @@ Use the [resume checklist](../README.md#resume-after-compaction) and [scheduler 
 - **Priority:** Honor owner pauses. Disarm before the final manual beat, PR or release; automatic renewals continue and the retry floor still applies. Rearm only after reconciling the action and if authorized.
 - **Alerts:** Stop the affected proof subtree on confirmed loss or recorded expiry. Reconcile uncertain requests before resuming affected work; never replay them to discover the outcome. Keep unrelated leases moving.
 
+## Publishing proof branches
+
+Push only the verified proof branch, via SSH. If the push times out, check the exact fork ref before retrying; if it already points to the verified commit, do not push again. The tested SSH fallback uses GitHub's port 443 endpoint with the known `github.com` host key and push negotiation to avoid sending upstream objects the fork already has. From the proof worktree, with `GAP` set to the verified branch name:
+
+```sh
+GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=github.com -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3' \
+  git -c push.negotiate=true push --progress \
+  ssh://git@ssh.github.com:443/sheganinans/pequalnp-proofs.git \
+  "refs/heads/$GAP:refs/heads/$GAP"
+```
+
 ## Native omp teams
 
 - The main omp session is the only operator. It owns intake, renewal, cancellation, final verification, one-file PRs, releases and verdict tracking. The lease, not a job, branch, git author or model session, establishes eligibility.
