@@ -50,7 +50,7 @@ For an authorized replacement or new live session, start one named omp `bash` se
   "name": "desk-schedule",
   "command": "exec python3 -u desk.py schedule",
   "ready": {"log": "^scheduler ready", "timeout": 15},
-  "notify": "^(grant |renewed |gone |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
+  "notify": "^(grant |renewed |gone |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|intake cadence reverted|standby:|handoff conflicts|invalid private|another intake)"
 }
 ```
 
@@ -60,13 +60,11 @@ Readiness means the process is running, not that a lease has renewed. Inspect th
 
 The top-level `undispatched` list contains gap IDs of registered leases without a dispatch marker, including expired-but-registered leases that still need reconciliation. Markers survive restart and apply to a specific lease identity; a regrant with a new UUID is undispatched again.
 
-### Optional staggered-cadence trial
+### Intake cadence
 
-For an operator-selected comparison with the cadence of the old staggered pollers, use `python3 desk.py schedule --trial-five-poller [WAITS]`. The opt-in defaults to three shortened waits; `--trial-five-poller 30` allows up to 30. The maximum is 30 per launch; omitting the flag or passing `0` disables the trial. It still uses one scheduler, not five pollers.
+Only `python3 desk.py schedule` uses a 45-second shared retry floor instead of 300 seconds, and only for a fresh ordinary `/desk/next` reply with HTTP 200, no assignment, `"retry_after_s": 300` in the JSON body, and no HTTP `Retry-After` header. Each shortened wait logs `empty (45-second retry)`. Manual `next` and `next --hard`, and recovered or interrupted replies, retain their full applicable retry floors.
 
-The trial records a 60-second shared retry floor instead of 300 seconds only for fresh, ordinary `/desk/next` replies that are HTTP 200, report no assignment, and contain `"retry_after_s": 300` in the JSON body. A response with an HTTP `Retry-After` header is never eligible, even if its body has that exact hint. Each shortened wait logs `empty (five-poller trial)` with the remaining count.
-
-After the selected number of shortened waits, the next intake reply uses normal backoff and logs `five-poller trial complete`. HTTP 429, an uncertain request, or any nonstandard empty reply ends the trial early. The trial never shortens an already persisted retry floor, applies to recovered requests, or changes any other wait. Readiness, arm behavior, the five-lease cap, and renewal reserve budgeting are unchanged.
+The first unusual empty reply (including any empty reply with an HTTP `Retry-After` header), HTTP 429, or uncertain scheduler request reverts to full waits for the rest of that process and logs a notice starting with `intake cadence reverted`. An explicit operator restart restores the shorter cadence for qualifying replies, but cannot shorten an existing persisted retry floor. Pending requests still block intake without stopping unrelated renewals.
 
 ## One assignment, end to end
 
@@ -74,7 +72,7 @@ After the selected number of shortened waits, the next intake reply uses normal 
 
    Confirmed grants, including ones recovered from uncertain requests, leave the arm state unchanged, as do known empty, throttled and already-held replies. Treat `grant GAP` as a wakeup, not a complete queue: sweep `status` for all `undispatched` gaps on wakeup and when resuming, since notices can be delayed. Confirm each lease and dispatch its lead without disarming for ordinary preparation or waiting for a candidate, PR or public verdict. `renewed GAP until ...` reports a confirmed renewal; on `gone GAP`, confirm the ledger state, record the loss and cancel only the affected proof subtree. Use the exact registered gap ID for desk actions, not a guess.
 
-   Pending requests and expired leases still in the ledger block intake. Once the shared retry floor clears, due renewals take priority. Before requesting more work, the scheduler reserves time for the observed 300-second empty-reply backoff, a 30-second request allowance and spacing for active renewals. If this reserve is the only thing blocking intake (armed, below capacity, with no pending requests or expired leases), the scheduler can renew the lease that sets the earliest limit: the earliest next normal renewal or recorded expiry across active leases. It renews that lease early only if its next normal renewal is strictly before its recorded expiry. If expiry sets the limit, `renewal_reserve` can still block intake.
+   Pending requests and expired leases still in the ledger block intake. Once the shared retry floor clears, due renewals take priority. Before requesting more work, the scheduler reserves time for the full 300-second empty-reply wait, a 30-second request allowance and spacing for active renewals. This budget is unchanged because replies can still impose the full wait or a longer one. If this reserve is the only thing blocking intake (armed, below capacity, with no pending requests or expired leases), the scheduler can renew the lease that sets the earliest limit: the earliest next normal renewal or recorded expiry across active leases. It renews that lease early only if its next normal renewal is strictly before its recorded expiry. If expiry sets the limit, `renewal_reserve` can still block intake.
 
    The scheduler rechecks intake after an early beat and still honors the shared floor, including longer remote `Retry-After` values. The reserve cannot guarantee preservation of a lease. Explicit `beat` and `release` share the writer lock and retry floor; disarming prioritizes manual work by preventing new intake, not by preempting a request or bypassing the floor.
 

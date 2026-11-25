@@ -91,7 +91,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return beats
 
-    def run_schedule(self, *schedule_args, jumps, requests, before_arm=None):
+    def run_schedule(self, *, jumps, requests, before_arm=None):
         jumps, requests = iter(jumps), iter(requests)
         starting = True
 
@@ -127,7 +127,7 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
-            desk.main(["schedule", *schedule_args], work=self.work, clock=lambda: self.now,
+            desk.main(["schedule"], work=self.work, clock=lambda: self.now,
                       transport=transport, sleep=sleep)
         self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
         log = out.getvalue() + err.getvalue()
@@ -260,87 +260,64 @@ class DeskCommands(unittest.TestCase):
         self.cmd("next", response=reply(status=429), code=1)
         self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
 
-    def test_schedule_uses_full_empty_reply_floor_without_opt_in(self):
-        start = self.now
-        params = {"handle": desk.HANDLE}
+    def test_manual_next_keeps_standard_empty_reply_floor(self):
         empty = reply({"gap": None, "retry_after_s": 300})
-        log = self.run_schedule(
-            jumps=[start + 60, start + 299, start + 300],
-            requests=[(start, "next", params, empty), (start + 300, "next", params, empty)],
-        )
-        self.assertNotIn("five-poller trial", log)
-        self.assertEqual(self.status()["wait_seconds"], 300)
+        for options in ((), ("--hard",)):
+            with self.subTest(options=options):
+                self.advance()
+                self.assertEqual(self.cmd("next", *options, response=empty, code=1), "empty")
+                self.assertEqual(self.status()["wait_seconds"], 300)
+                self.now += 299
+                self.cmd("next", *options, code=2)
 
-    def test_schedule_five_poller_trial_shortens_only_three_empty_waits(self):
-        body = {"gap": None, "retry_after_s": 300}
-        empty = reply(body)
-        self.cmd("next", response=empty, code=1)
-        # Starting the trial must not shorten the existing ordinary wait.
-        first = self.now + 300
-        slots = [first + offset for offset in (0, 60, 120, 180, 480)]
-        params = {"handle": desk.HANDLE}
+    def test_schedule_sustains_45_second_empty_cadence(self):
+        empty = reply({"gap": None, "retry_after_s": 300})
+        slots = [self.now + 45 * i for i in range(5)]
         log = self.run_schedule(
-            "--trial-five-poller",
-            jumps=[checkpoint for slot in slots for checkpoint in (slot - 1, slot)],
-            requests=[(slot, "next", params, empty) for slot in slots],
+            jumps=[checkpoint for slot in slots[1:] for checkpoint in (slot - 1, slot)],
+            requests=[(slot, "next", {"handle": desk.HANDLE}, empty) for slot in slots],
         )
         self.assertEqual(
             [line for line in log.splitlines() if line.startswith("empty")],
-            [f"empty (five-poller trial); {left} shortened waits left after this one" for left in (2, 1, 0)]
-            + ["empty", "empty"],
+            ["empty (45-second retry)"] * len(slots),
         )
-        self.assertEqual(self.status()["wait_seconds"], 300)
+        self.assertNotIn("intake cadence reverted", log)
+        self.assertEqual(self.status()["wait_seconds"], 45)
 
-    def test_schedule_long_trial_stops_after_selected_limit(self):
-        start = self.now
-        empty = reply({"gap": None, "retry_after_s": 300})
-        slots = [start + 60 * i for i in range(31)]
-        log = self.run_schedule(
-            "--trial-five-poller", "30",
-            jumps=slots[1:],
-            requests=[(slot, "next", {"handle": desk.HANDLE}, empty) for slot in slots],
-        )
-        self.assertEqual(log.count("shortened waits left after this one"), 30)
-        self.assertIn("five-poller trial complete: final request empty", log)
-        self.assertEqual(self.status()["wait_seconds"], 300)
-
-    def test_schedule_rejects_unbounded_trial_before_touching_ledger(self):
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
-            self.cmd("schedule", "--trial-five-poller", "31")
-        self.assertEqual(exc.exception.code, 2)
-        self.assertFalse((self.work / "desk").exists())
-
-    def test_schedule_five_poller_trial_stops_on_nonstandard_waits(self):
+    def test_schedule_reverts_for_the_process_on_nonstandard_waits(self):
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
         params = {"handle": desk.HANDLE}
         for kind, response, full_wait, result in (
             ("short HTTP Retry-After", reply(body, retry="30"), 300, "empty"),
+            ("blank HTTP Retry-After", reply(body, retry=""), 300, "empty"),
             ("long HTTP Retry-After", reply(body, retry="450"), 450, "empty"),
             ("throttle without Retry-After", reply(status=429), desk.BACKOFF, "rate_limited"),
+            ("different HTTP success", reply(body, status=201), 300, "empty"),
             ("different JSON wait", reply(body | {"retry_after_s": 240}), 240, "empty"),
+            ("string instead of numeric JSON wait", reply(body | {"retry_after_s": "300"}), desk.BACKOFF, "empty"),
         ):
             with self.subTest(kind=kind):
                 self.advance()
                 start = self.now
-                exceptional = start + 60
+                exceptional = start + 45
                 resumed = exceptional + full_wait
                 log = self.run_schedule(
-                    "--trial-five-poller",
-                    jumps=[exceptional - 1, exceptional, exceptional + 60, resumed - 1, resumed],
+                    jumps=[exceptional - 1, exceptional, resumed - 1, resumed],
                     requests=[
                         (start, "next", params, empty),
                         (exceptional, "next", params, response),
                         (resumed, "next", params, empty),
                     ],
                 )
-                self.assertEqual(log.count("empty (five-poller trial)"), 1)
-                self.assertIn(result, log.splitlines())
+                self.assertEqual(log.splitlines().count("empty (45-second retry)"), 1)
+                self.assertEqual(log.count("\nintake cadence reverted"), 1)
+                self.assertEqual(log.splitlines().count(result), 2 if result == "empty" else 1)
                 self.assertEqual(self.status()["wait_seconds"], 300)
 
-    def test_schedule_five_poller_trial_stays_off_after_recovering_uncertainty(self):
+    def test_schedule_reverts_after_uncertainty_until_restart(self):
         start = self.now
-        uncertain = start + 60
+        uncertain = start + 45
         resumed = uncertain + 300
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
@@ -352,16 +329,16 @@ class DeskCommands(unittest.TestCase):
             item, = state["pending"]
             self.assertEqual((item["action"], item["sent"]), ("next", uncertain))
             self.assertEqual(state["wait_seconds"], desk.BACKOFF)
-            evidence = self.evidence(item, status=200, body=body)
-            self.cmd("recover", item["id"], "--evidence", evidence, code=1)
+            yield resumed - 1
+            self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+            evidence = self.evidence(item, status=200, body=body, observed_at=uncertain)
+            self.assertEqual(self.cmd("recover", item["id"], "--evidence", evidence, code=1), "empty")
             state = self.status()
             self.assertEqual(state["pending"], [])
-            self.assertEqual(state["wait_seconds"], 300)
-            yield resumed - 1
+            self.assertEqual(state["not_before"], resumed)
             yield resumed
 
         log = self.run_schedule(
-            "--trial-five-poller",
             jumps=checkpoints(),
             requests=[
                 (start, "next", params, empty),
@@ -370,14 +347,25 @@ class DeskCommands(unittest.TestCase):
             ],
         )
         self.assertIn("uncertain", log)
-        self.assertEqual(log.count("empty (five-poller trial)"), 1)
+        self.assertEqual(log.splitlines().count("empty (45-second retry)"), 1)
+        self.assertEqual(log.count("\nintake cadence reverted"), 1)
         self.assertEqual(self.status()["wait_seconds"], 300)
 
-    def test_schedule_five_poller_trial_recovers_a_captured_empty_at_full_floor(self):
+        # The next process starts with ordinary cadence enabled but cannot
+        # shorten the previous process's persisted full floor.
+        restart_at = self.now + 300
+        log = self.run_schedule(
+            jumps=[restart_at - 1, restart_at],
+            requests=[(restart_at, "next", params, empty)],
+        )
+        self.assertIn("empty (45-second retry)", log.splitlines())
+        self.assertNotIn("intake cadence reverted", log)
+        self.assertEqual(self.status()["wait_seconds"], 45)
+
+    def test_schedule_recovers_a_captured_empty_at_full_floor(self):
         empty = reply({"gap": None, "retry_after_s": 300})
         with patch("desk.finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_schedule(
-                "--trial-five-poller",
                 jumps=[],
                 requests=[(self.now, "next", {"handle": desk.HANDLE}, empty)],
             )
