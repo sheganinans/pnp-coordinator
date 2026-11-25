@@ -52,7 +52,7 @@ BACKOFF = 180
 CAPACITY = 5
 BEAT_INTERVAL = 600
 STANDARD_EMPTY_WAIT = 300
-FAST_EMPTY_WAIT = 5
+FAST_EMPTY_WAIT = 15
 FAST_EMPTY = f"empty ({FAST_EMPTY_WAIT}-second retry)"
 # Observed empty intake backoff plus one request allowance.
 INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
