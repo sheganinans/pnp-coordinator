@@ -270,19 +270,19 @@ class DeskCommands(unittest.TestCase):
                 self.now += 299
                 self.cmd("next", *options, code=2)
 
-    def test_schedule_sustains_45_second_empty_cadence(self):
+    def test_schedule_sustains_15_second_empty_cadence(self):
         empty = reply({"gap": None, "retry_after_s": 300})
-        slots = [self.now + 45 * i for i in range(5)]
+        slots = [self.now + 15 * i for i in range(5)]
         log = self.run_schedule(
             jumps=[checkpoint for slot in slots[1:] for checkpoint in (slot - 1, slot)],
             requests=[(slot, "next", {"handle": desk.HANDLE}, empty) for slot in slots],
         )
         self.assertEqual(
             [line for line in log.splitlines() if line.startswith("empty")],
-            ["empty (45-second retry)"] * len(slots),
+            ["empty (15-second retry)"] * len(slots),
         )
         self.assertNotIn("intake cadence reverted", log)
-        self.assertEqual(self.status()["wait_seconds"], 45)
+        self.assertEqual(self.status()["wait_seconds"], 15)
 
     def test_schedule_reverts_for_the_process_on_nonstandard_waits(self):
         body = {"gap": None, "retry_after_s": 300}
@@ -300,7 +300,7 @@ class DeskCommands(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.advance()
                 start = self.now
-                exceptional = start + 45
+                exceptional = start + 15
                 resumed = exceptional + full_wait
                 log = self.run_schedule(
                     jumps=[exceptional - 1, exceptional, resumed - 1, resumed],
@@ -310,14 +310,14 @@ class DeskCommands(unittest.TestCase):
                         (resumed, "next", params, empty),
                     ],
                 )
-                self.assertEqual(log.splitlines().count("empty (45-second retry)"), 1)
+                self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
                 self.assertEqual(log.count("\nintake cadence reverted"), 1)
                 self.assertEqual(log.splitlines().count(result), 2 if result == "empty" else 1)
                 self.assertEqual(self.status()["wait_seconds"], 300)
 
     def test_schedule_reverts_after_uncertainty_until_restart(self):
         start = self.now
-        uncertain = start + 45
+        uncertain = start + 15
         resumed = uncertain + 300
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
@@ -347,7 +347,7 @@ class DeskCommands(unittest.TestCase):
             ],
         )
         self.assertIn("uncertain", log)
-        self.assertEqual(log.splitlines().count("empty (45-second retry)"), 1)
+        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
         self.assertEqual(log.count("\nintake cadence reverted"), 1)
         self.assertEqual(self.status()["wait_seconds"], 300)
 
@@ -358,9 +358,9 @@ class DeskCommands(unittest.TestCase):
             jumps=[restart_at - 1, restart_at],
             requests=[(restart_at, "next", params, empty)],
         )
-        self.assertIn("empty (45-second retry)", log.splitlines())
+        self.assertIn("empty (15-second retry)", log.splitlines())
         self.assertNotIn("intake cadence reverted", log)
-        self.assertEqual(self.status()["wait_seconds"], 45)
+        self.assertEqual(self.status()["wait_seconds"], 15)
 
     def test_schedule_recovers_a_captured_empty_at_full_floor(self):
         empty = reply({"gap": None, "retry_after_s": 300})

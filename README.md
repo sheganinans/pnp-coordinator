@@ -62,7 +62,7 @@ The top-level `undispatched` list contains gap IDs of registered leases without 
 
 ### Intake cadence
 
-Only `python3 desk.py schedule` uses a 45-second shared retry floor instead of 300 seconds, and only for a fresh ordinary `/desk/next` reply with HTTP 200, no assignment, `"retry_after_s": 300` in the JSON body, and no HTTP `Retry-After` header. Each shortened wait logs `empty (45-second retry)`. Manual `next` and `next --hard`, and recovered or interrupted replies, retain their full applicable retry floors.
+Only `python3 desk.py schedule` uses a 15-second shared retry floor instead of 300 seconds, and only for a fresh ordinary `/desk/next` reply with HTTP 200, no assignment, `"retry_after_s": 300` in the JSON body, and no HTTP `Retry-After` header. Each shortened wait logs `empty (15-second retry)`. Manual `next` and `next --hard`, and recovered or interrupted replies, retain their full applicable retry floors.
 
 The first unusual empty reply (including any empty reply with an HTTP `Retry-After` header), HTTP 429, or uncertain scheduler request reverts to full waits for the rest of that process and logs a notice starting with `intake cadence reverted`. An explicit operator restart restores the shorter cadence for qualifying replies, but cannot shorten an existing persisted retry floor. Pending requests still block intake without stopping unrelated renewals.
 
