@@ -2,7 +2,7 @@
 
 This is the private operator repository for `sheganinans` on [open-goat/pequalnp-proofs](https://github.com/open-goat/pequalnp-proofs). It is not the public fork. Start at [the operating contract](../README.md); the assigned proof tree's `CONTRIBUTING.md` and [current desk rules](https://pequalnp.com/join.txt) govern submissions. No Linear team or project is bound. Do not install plugins, create a tracker, start intake, or activate on session startup.
 
-On resume, run `python3 desk.py status`. In standby, use `python3 handoff.py inspect` for the outgoing owner's redacted state. Once active, adopt and reconcile every grant against its receipt, last renewal, private work record, actual heartbeat and proof worker. Locate any surviving waiter; resolve outstanding desk requests and ambiguous PRs before starting replacements. A stale omp job ID is not a running process. Never issue a second request to discover what the first one did. Follow the [intake loop](../README.md#one-assignment-end-to-end) only when live work is authorized.
+After compaction or restart, use the [resume checklist and tool index](../README.md#resume-after-compaction). Reconcile the desk ledger, actual omp jobs and private run records before starting replacements. In standby, `python3 handoff.py inspect` shows the outgoing owner's redacted state. Local activation does not override an owner pause.
 
 ## Native omp teams
 
