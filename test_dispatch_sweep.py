@@ -216,7 +216,8 @@ class DispatchSweep(unittest.TestCase):
         self.assertFalse((self.work / 'runs').exists())
         self.assertEqual(self.messages, [f'dispatch expired-held {expired}',
                                          f'dispatch queued-release {queued}', 'dispatch standby'])
-        self.assertEqual(self.status(), {'authority': 'standby', 'intake_armed': False, 'held': []})
+        self.assertEqual(self.status(), {'authority': 'standby', 'intake_armed': False,
+                                         'upstream_stop': None, 'held': []})
         self.authority.write_text(json.dumps(self.auth))
         self.authority.chmod(0o600)
         with self.sweep() as sweep:
@@ -342,7 +343,8 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual({row['state'] for row in self.status()['held']}, {'unprepared'})
 
     def test_status_never_owns_prep_and_second_watcher_is_refused(self):
-        self.assertEqual(self.status(), {'authority': 'authorized', 'intake_armed': False, 'held': []})
+        self.assertEqual(self.status(), {'authority': 'authorized', 'intake_armed': False,
+                                         'upstream_stop': None, 'held': []})
         self.assertFalse((self.work / 'desk').exists())
         with prepare_grant.ownership(self.work):
             output = io.StringIO()

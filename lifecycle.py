@@ -521,7 +521,7 @@ def submitted(work, job, number, now=None):
 
 
 def settled_before_push(work, job, evidence, now=None):
-    """Queue a return only for an exact accepted path and an untouched publication."""
+    """Return an untouched publication after an exact accepted path or confirmed desk not_open."""
     if job["phase"] not in ("checking", "ready"):
         return False
     with desk._local_writer(work) as db:

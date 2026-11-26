@@ -8,6 +8,7 @@
 2. Reconcile scheduler alerts and pending operations before starting or resuming the affected work. Match every held grant, including those in `status`'s `undispatched` list, to its private run record, last confirmed renewal and actual proof lead. Use the gap ID and grant time to distinguish reoffers. A dispatch marker is not proof of liveness, and a missing marker is not permission to start a second lead; legacy registered grants also start out unmarked. Confirm the lease again before restarting proof work if continuity is uncertain. Use `desk.py recover --help` to reconcile recorded desk requests from evidence, and look up an uncertain PR by its upstream head. Do not replay either action blindly or target a guessed gap ID.
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Keep the one live scheduler if it is still authorized; start a replacement only after confirming that the old process is gone and reconciling interrupted requests. Before arming a new scheduler, resolve unknown grants against actual jobs: adopt matching leads, dispatch leads for live grants with none, and record dispatch as described below. Reconcile expired grants rather than dispatching them. Use `disarm` to pause acquisition without stopping renewals or releases; it also closes the lifecycle runner's automated-write guard and prevents new automatic preparations. A full owner pause requires stopping the scheduler, lifecycle runner and preparation sweep and reconciling interrupted desk or publication requests. Do not start replacements or rearm just because the ledger still says `authorized`.
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
+   Adopt `pnp-repair-inbox` under the current mandate. Read `python3 repair_inbox.py pending` even if no alert arrived. Revalidate and route by the [exact-head repair contract](#after-the-upstream-checker-runs), not by PR title or a status label.
    Adopt the [local dispatch sweep](#local-dispatch-sweep) separately. Run `python3 dispatch_sweep.py status` to recover ready runs and held-lease exceptions even if notifications were lost. Compare against actual omp jobs; the sweep cannot tell which leads are alive. Adopt or arm the session's one `wait-ready` job before going idle on armed intake.
 4. If the frontier is in use, run `python3 frontier.py resume` after proof turnover. It gives the reviewed core pin, independent source freshness, Sol's processed cursors, recorded in-flight or interrupted attempts, and a small page of unread saved pushes. Compare recorded attempts with `proc://`; they do not prove liveness. Review each saved alert against the evidence, then mark its exact attempt and revision with `frontier.py alert-review`. Check `more_alerts` and the evidence `inbox` even when the notification stream is quiet. Do not request a replacement summary after compaction.
    For an affected proof, reload `frontier.py structure GAP --pin SHA` at the run's indexed pin. Verify the statement digest, source versions and first failed premise from disk rather than reconstructing the argument from chat.
@@ -28,6 +29,7 @@
 | `python3 frontier.py --help` | Collects public evidence separately from the desk. `resume` recovers compact state and unread pushes; `alert-review` records Main's review. `core`, `notes`, `catalog`, `commits`, and `history` retrieve local evidence. |
 | `python3 prune_runs.py plan\|apply\|watch` | Preview or remove rebuildable detached proof worktrees after confirmed release and one hour of retention. Leaves notes, evidence, candidates and archived pins intact. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
+| `python3 repair_inbox.py --help` | Observes bounded authoritative GitHub logs for exact submitted-head rejections, retains pending handoffs, and records explicit delivery. No desk or GitHub writes. |
 
 ## Handoff before live use
 
@@ -85,7 +87,7 @@ For an authorized replacement or new live session, start one named omp `bash` se
   "name": "desk-schedule",
   "command": "exec python3 -u desk.py schedule",
   "ready": {"log": "^scheduler ready", "timeout": 15},
-  "notify": "^(grant |gone |release |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
+  "notify": "^(upstream STOP |gone |release |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
 }
 ```
 
@@ -108,6 +110,16 @@ Main keeps **one** asynchronous bash job running `python3 -u dispatch_sweep.py w
 On completion, recheck the ledger and actual jobs, launch or adopt each eligible lead, and acknowledge the exact dispatch as usual. Then rearm the wait before going idle. Do not start a second waiter if one is already running. If an unresolved dispatch ambiguity leaves a ready binding visible, reconcile it before rearming to avoid an immediate wake loop. A `paused` result is not a reason to arm intake; restart the wait only after an authorized resume. If a session exits or crashes, adopt or start the wait from the new Main session after reconciliation. This is not a second launcher and does not keep an exited Main participating.
 
 On a sweep notice, lead completion or resume, compare `python3 dispatch_sweep.py status` and `desk.py status` with actual jobs. Dispatch each ready run immediately if its exact lease is live and no lead already owns it. A finished job with a still-held lease is an exception: inspect its decision and the exact release queue/request. The scheduler already sends recorded eligible decisions immediately; don't replay an uncertain release or infer a decision from a stopped job. Recover or hand off the exact run if there is no recorded decision. `dispatched` is not proof of liveness.
+
+### Upstream stops
+
+The root `STOP` file on accepted upstream `main` pauses the project, not just one assignment. Once observed, stop new desk work, dispatch and publication; preserve frozen candidates and reconcile already attempted writes by readback. An honest release already recorded remains eligible. Main checks the trusted ref and actual jobs, relays the stop to affected leads, and rearms only after the marker has cleared and authority and outstanding operations have been reconciled. An inaccessible server or a PR comment is not a project-wide stop.
+
+`desk.py status` and `dispatch_sweep.py status` show the latched accepted SHA as `upstream_stop`. A fresh clear ref and explicit `desk.py arm` are required to resume; merely fetching a newer ref does not resume intake. The scheduler samples accepted main before its first eligible request and then at bounded intervals, without holding the desk transport lock.
+
+For one frozen candidate, a bounded read-only `/desk/step?gap=GAP` check can confirm that the exact gap is `not_open` before a build or publication. Before a fork write, confirmed settlement queues release without building or submitting. Once a write has begun, reconcile the exact fork head and PR instead. Malformed replies, unknown states and unreachable endpoints do not establish settlement. Competing open PRs are not a gate.
+
+For manual submission, a cut or a same-PR repair, run `python3 desk.py check-step "$GAP"` before the build and again before a remote write. Exit `0` means no authoritative stop was established, `3` means that exact gap is `not_open`, and `120` means project STOP. The probe sends only the gap ID and never mutates the desk. Standalone local diagnostics remain available.
 
 ## Lease turnover
 
@@ -168,6 +180,8 @@ This queues the same frozen bytes and base as a new revision, preserving the old
 `python3 lifecycle_runner.py status` reports `timings_s` for each run's current revision: `queue` from candidate acceptance or retry to checker claim, `checker` from claim to verdict or local fault, and `pass_to_pr` from readiness to recorded confirmation of the exact PR. An in-progress phase shows elapsed time so far; missing measurements are `null`, including stages not observed before deployment. These are wall-clock stage durations: checker time includes staging and can include downtime if the runner resumes the same revision. PR confirmation is not acceptance or merge.
 
 If the exact head/ref lookup returns absent after interruption, keep the reservation until Main has independent evidence that the write did not occur. Stop the lifecycle runner after reconciling its active work and run `python3 lifecycle_runner.py resolve-no-effect "$RUN" --evidence 'OBSERVED INDICATION'` for that exact run. It checks the exact remote state again and moves the reservation to `blocked` for operator disposition. It does not requeue the candidate, create a PR, or release the lease.
+
+If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` without POSTing or dropping the fence. Use the same no-effect command only after establishing exact upstream PR absence and reconciling the known fork write; the frozen commit and other evidence are retained.
 
 ## Intake cadence
 
@@ -231,6 +245,16 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
    Record the URL. If creation is ambiguous, look up the upstream PR by head and reconcile before any retry; reconcile any uncertain desk request rather than resending it. After confirming the PR added the checked bytes, immediately run `python3 desk.py queue-release "$GAP" submitted`; do not wait for the public checker or merge. Do not use upstream `pnp.sh next/submit` alongside this ledger. Confirm release, stop only the affected subtree and sweep for new grants.
 
 5. **Account for the outcome.** `python3 verdict.py PR "$RUN/ready.json"` reads GitHub and compares author, base, changed path and Git blob to local evidence; for a merge it checks the blob at the merge commit. An open or closed-unmerged PR is **not** counted as a proof. Inspect authoritative comments to distinguish lost race, withdrawn step, checker rejection and infrastructure fault. Record the comment URL rather than guessing why. A merged reduction is not a closed proof; site credit is a separate observation.
+
+### After the upstream checker runs
+
+Start one `pnp-repair-inbox` service with `exec python3 -u repair_inbox.py watch`, ready on `^repair inbox ready`, notify `^repair pending `. A notice requires the reviewed authoritative workflow to identify our exact submitted head, file blob, statement and checker rejection, plus an open PR and absent accepted path. Generic failed workflows, prefix-only comments and advisory checks are discovery hints at most. Discovery is bounded; `scan --run ID` or `scan --pr PR` can recover an exact known case and `pending` revalidates retained entries. No notice is not proof that upstream checked or accepted anything.
+
+Send a verified rejection for the submitted head back to the original proof lead without acquiring another lease. Read the exact run's `work.md` and original job ID; pass the existing PR, full rejected head, canonical file, frozen source/revision reference and authoritative run URL. If the original job is gone, hand the same evidence to a repair lead in a separate scratch directory. Do not mount the old lease completion tool for this work.
+
+After actual delivery to that lead, record it with `python3 repair_inbox.py ack PR --revision N --head SHA --lead-handoff LEAD`. Do not acknowledge an ambiguous handoff; recover the existing job or message from omp first.
+
+The lead returns a repaired one-file candidate and its pinned build result. Main verifies the current PR is still open on the same owner/fork/head, rechecks the exact posted theorem and acceptance state, then updates **that branch only** with a non-force child of the checked head. Confirm the new PR head and file blob. If the head moved, the unit settled, or the push outcome is uncertain, read back and reconcile; never create a duplicate PR or send another lease release. A closed PR, workflow fault, advisory check, or unmatched head is not an automatic repair.
 
 The proof lead is the sole writer of private `$RUN/work.md` after dispatch; preparation creates the initial file. The lead records its actual omp job ID, trusted SHA, assigned tree, current phase and next discriminating check. It links the brief, reused or failed evidence, check/readiness, PR or observed release/loss, and updates the note at material transitions. Call `finish` before nonessential notes or cleanup. Specialists write only their own scratch and report back; they do not edit the run note. Main reads the note for resumption, handles exceptions and public verdicts separately, and only takes over writing if ownership is explicitly transferred. The ledger remains authoritative for renewals, release and PR phase. Never put credentials, binding tokens, or private lease UUIDs in the note.
 
