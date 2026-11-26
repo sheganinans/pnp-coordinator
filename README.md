@@ -5,6 +5,7 @@
 ## Resume after compaction
 
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. Neither a saved job ID nor the intake flag proves a process is alive; a scheduler starts disarmed.
+   On EC2, also inspect `systemctl --user list-units 'pnp-ec2-*.service'` and `journalctl --user -u 'pnp-ec2-*.service'`. The EC2 workers run under the user service manager after the Omp daemon dropped both service cohorts. `proc://` still shows native leads, but an exited Omp service there is not evidence that its systemd replacement stopped. Adopt the running worker; never start a duplicate under Omp. The private `.workdir/ec2-live-cutover.json` records the adopted units and handoff fences.
 2. Reconcile scheduler alerts and pending operations before starting or resuming the affected work. Match every held grant, including those in `status`'s `undispatched` list, to its private run record, last confirmed renewal and actual proof lead. Use the gap ID and grant time to distinguish reoffers. A dispatch marker is not proof of liveness, and a missing marker is not permission to start a second lead; legacy registered grants also start out unmarked. Confirm the lease again before restarting proof work if continuity is uncertain. Use `desk.py recover --help` to reconcile recorded desk requests from evidence, and look up an uncertain PR by its upstream head. Do not replay either action blindly or target a guessed gap ID.
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Keep the one live scheduler if it is still authorized; start a replacement only after confirming that the old process is gone and reconciling interrupted requests. Before arming a new scheduler, resolve unknown grants against actual jobs: adopt matching leads, dispatch leads for live grants with none, and record dispatch as described below. Reconcile expired grants rather than dispatching them. Use `disarm` to pause acquisition without stopping renewals or releases; it also closes the lifecycle runner's automated-write guard and prevents new automatic preparations. A full owner pause requires stopping the scheduler, lifecycle runner and preparation sweep and reconciling interrupted desk or publication requests. Do not start replacements or rearm just because the ledger still says `authorized`.
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
@@ -98,14 +99,33 @@ Proof leads and their specialists are authorized to use the optional local tools
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 
 ```sh
-SAT_ENV="$PWD/.workdir/search-tools/pysat-1.9.dev25"
+SAT_ENV="$PWD/.workdir/search-tools/pysat-1.9.dev25-r1"
+test ! -e "$SAT_ENV"
 uv venv --python "$(command -v python3)" "$SAT_ENV"
 RAYON_NUM_THREADS=1 UV_CONCURRENT_INSTALLS=1 uv pip sync --python "$SAT_ENV/bin/python" \
-  --only-binary :all: <(printf '%s\n' 'python-sat==1.9.dev25' 'six==1.17.0')
+  --link-mode copy --only-binary :all: <(printf '%s\n' 'python-sat==1.9.dev25' 'six==1.17.0')
 ln -s ../../../runtime/elan/toolchains/leanprover--lean4---v4.36.0/bin/cadical "$SAT_ENV/bin/cadical"
 ```
 
 Use Bash for setup; `uv --offline pip sync` also works if the pinned wheels are cached. Do not sync or replace a published environment while jobs may be using it.
+
+On NixOS, install the wheel extensions with a RUNPATH to a GC-rooted C++ runtime. On EC2 use `$HOME/.local/state/pnp/runtime/libstdcxx/lib`; on other NixOS hosts use the directory of the registered compiler's `libstdc++.so.6`. Set `CXX_RUNTIME_LIB` to that directory when provisioning, not when running searches:
+
+```sh
+test -r "$CXX_RUNTIME_LIB/libstdc++.so.6" && test -r "$CXX_RUNTIME_LIB/libgcc_s.so.1"
+"$SAT_ENV/bin/python" - <<'PY' | while IFS= read -r extension; do
+from importlib.metadata import distribution
+wheel = distribution("python-sat")
+for entry in wheel.files:
+    if str(entry).endswith(".so"):
+        print(wheel.locate_file(entry))
+PY
+    old=$(patchelf --print-rpath "$extension")
+    patchelf --set-rpath "$CXX_RUNTIME_LIB${old:+:$old}" "$extension"
+done
+```
+
+Before passing `SAT_BIN` to leads, run the CLI and exercise `CardEnc.atmost` with both advertised backends with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. Preserve older versioned setups for active runs and retained replays.
 
 Example from assigned scratch, using `SAT_BIN` from the brief:
 
@@ -232,6 +252,8 @@ If the exact head/ref lookup returns absent after interruption, keep the reserva
 If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` without POSTing or dropping the fence. Use the same no-effect command only after establishing exact upstream PR absence and reconciling the known fork write; the frozen commit and other evidence are retained.
 
 ### Measuring throughput
+
+The primary outcome is our exact proof PRs accepted upstream per hour. Count verified accepted merges in the observation window, using the exact PR head, path and blob; keep confirmed submissions, grant volume, and agent occupancy as diagnostics. Compare multiple windows before attributing changes to a tool, policy, or proof method.
 
 Use `python3 throughput.py --hours 6` for complete-candidate and confirmed-PR conversion, desk round trips, and phase wall times. Compare windows with similar assignment mix and separate reoffers (grants minus distinct gaps). Report sample counts: absent timestamps are not zero, dispatch acknowledgment is not the exact lead start, and PR confirmation is not upstream acceptance. Older revisions may have candidate-to-ready time but no separate queue or checker records.
 
@@ -392,6 +414,8 @@ Each lane starts its next ready batch immediately, one batch in flight per lane.
 An ambiguous interruption pauses only its lane. For a planned restart send `SIGTERM` to the watcher Python PID only, not the process group or supervisor unit. The watcher stops taking batches, settles active calls, and exits; start its replacement once the old watcher has exited. If the watcher reaped a graceful Omp `SIGHUP`/`SIGTERM` exit with its matching shutdown diagnostic and no saved output, it records cancellation; the replacement can continue from the unchanged cursor. If the watcher died too, verify the exact native Main and children have stopped, then use `python3 frontier_analyze.py retry-shutdown ATTEMPT` with the watcher stopped. This requires the retained Omp shutdown diagnostic and refuses to discard a structured result, saved push, or completion. `retry-timeout ATTEMPT` remains for confirmed native `--max-time` cancellation. Both preserve the old attempt and continue from the same cursor; a batch that is still current receives a fresh attempt ID. Do not clear unknown attempts or replay them just because a process is absent.
 
 If a launcher was independently verified to exit without starting Omp (for example a leaked `BUN_BE_BUN` from the native Main), `retry-no-start ATTEMPT` preserves that attempt and reopens its lane. It requires empty native streams and a directory with no session or result artifacts. Empty logs alone do not establish that the launch was a no-op.
+
+For an exact attempt that terminated without the standard diagnostic, or whose completed output failed route validation, `retry-reviewed ATTEMPT --evidence '...'` requires independent evidence that the native session and children ended and produced no unaccounted effect. Record the exact retained logs and result disposition. The watcher must be stopped; this keeps the old attempt and any rejected output, refuses a committed result or push, and selects a fresh ID without advancing the cursor. A timeout or missing process alone is insufficient. EC2's current summary worker is a transient user unit; after stopping it, recreate it with the same command, runtime `PATH`, and `OMP_PROFILE=pnp-live` if systemd has unloaded it.
 
 On successful preparation, Sol can read a safe copy of the posted target by exact gap through `frontier_grant`: statement, check/refute mode, allowed imports, and prepared proof pin. It can also read up to three archived desk value observations for that gap, even without a prepared statement. These are optional historical context, never current lease, current price, or acceptance evidence. The tool excludes receipt paths, tokens, expiry, private shards, and raw desk notes. Neither proof leads, Luna nor specialists get this tool.
 

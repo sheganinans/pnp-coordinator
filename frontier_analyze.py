@@ -25,7 +25,7 @@ CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 WORK_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 NATIVE_TIMEOUT = 'Error: --max-time reached before the run ended; any running jobs were cancelled.'
 NATIVE_SHUTDOWN = re.compile(r'\[Stopped by (SIGHUP|SIGTERM)\]')
-RETRY_MARKERS = ('cancelled-timeout.json', 'cancelled-shutdown.json', 'not-started.json')
+RETRY_MARKERS = ('cancelled-timeout.json', 'cancelled-shutdown.json', 'not-started.json', 'reviewed-retry.json')
 IDLE_CHECK = 1
 
 
@@ -360,7 +360,7 @@ def _record_retry(path, batch, attempt, *, reason, signum=None):
     save(path / marker, record, durable=True)
 
 
-def _retry(root, attempt, *, reason='timeout'):
+def _retry(root, attempt, *, reason='timeout', evidence=None):
     kind = attempt.partition('-')[0]
     if not ID.fullmatch(attempt) or kind not in LANES.values():
         raise ValueError('expected a lane attempt ID')
@@ -381,7 +381,19 @@ def _retry(root, attempt, *, reason='timeout'):
     intent = json.loads(bounded(path / 'intent.json', 16384))
     if (intent['batch'], intent['attempt']) != (batch, attempt):
         raise ValueError('attempt intent does not match the paused batch')
-    _record_retry(path, batch, attempt, reason=reason)
+    if reason == 'reviewed':
+        # Independent operator evidence, not a fallback on a timeout or an empty job list.
+        if (not evidence or len(evidence) > 1500 or CONTROL.search(evidence)
+                or UUID.search(evidence)):
+            raise ValueError('expected bounded exact terminal and no-effect evidence')
+        if any((path / name).exists() for name in ('complete.json', 'parent-update.json')):
+            raise ValueError('accepted analysis or push already exists; reconcile it instead')
+        save(path / 'reviewed-retry.json', {
+            'batch': batch, 'attempt': attempt, 'evidence': evidence,
+            'reviewed_at': int(time.time()),
+        }, durable=True)
+    else:
+        _record_retry(path, batch, attempt, reason=reason)
     activity.unlink()
 
 
@@ -472,6 +484,10 @@ def main():
     no_start = commands.add_parser('retry-no-start',
                                    help='after verifying a no-op launch, reopen the exact paused attempt')
     no_start.add_argument('attempt')
+    reviewed = commands.add_parser('retry-reviewed',
+                                   help='reopen an exact paused attempt after independently confirming termination and no unaccounted effect')
+    reviewed.add_argument('attempt')
+    reviewed.add_argument('--evidence', required=True)
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -481,7 +497,8 @@ def main():
             with (DEFAULT / 'analyst.lock').open('ab') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.command.startswith('retry-'):
-                    _retry(DEFAULT, args.attempt, reason=args.command.removeprefix('retry-'))
+                    _retry(DEFAULT, args.attempt, reason=args.command.removeprefix('retry-'),
+                           evidence=getattr(args, 'evidence', None))
                     print(f'frontier analyst retry prepared {args.attempt}', flush=True)
                 else:
                     emit(analyze(args.batch, args.attempt, bounded(args.capsule, 8192)))

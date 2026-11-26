@@ -594,6 +594,34 @@ class FrontierReplay(unittest.TestCase):
         self.assertFalse(activity.exists())
         self.assertEqual(json.loads(backfill_activity.read_text()), backfill_marker)
 
+    def test_reviewed_retry_preserves_rejected_output_and_uses_a_new_attempt(self):
+        batch, attempt = 'advisory-832-839', 'advisory-832-839-r1'
+        activity = self.root / 'analysis-advisory.json'
+        marker = {'attempt': attempt, 'first': 832, 'last': 839, 'phase': 'needs-reconciliation'}
+        frontier_analyze.save(activity, marker)
+        old = self.root / 'attempts' / attempt
+        old.mkdir(parents=True)
+        frontier_analyze.save(old / 'intent.json', {'batch': batch, 'attempt': attempt})
+        result = old / 'native' / 'FrontierAnalyst.json'
+        result.parent.mkdir()
+        frontier_analyze.save(result, {'retained': 'rejected by the route validator'})
+        with self.assertRaisesRegex(ValueError, 'expected bounded'):
+            frontier_analyze._retry(self.root, attempt, reason='reviewed')
+        frontier_analyze.save(old / 'parent-update.json', {'headline': 'already delivered'})
+        evidence = 'Reviewed the exact terminated session and the rejected tool route.'
+        with self.assertRaisesRegex(ValueError, 'push already exists'):
+            frontier_analyze._retry(self.root, attempt, reason='reviewed', evidence=evidence)
+        self.assertEqual(json.loads(activity.read_text()), marker)
+        (old / 'parent-update.json').unlink()
+        (old.parent / batch).mkdir()
+        frontier_analyze.save(old.parent / batch / 'cancelled-timeout.json', {})
+        frontier_analyze._retry(self.root, attempt, reason='reviewed', evidence=evidence)
+        self.assertFalse(activity.exists())
+        self.assertEqual(json.loads(result.read_text()), {'retained': 'rejected by the route validator'})
+        self.assertEqual(json.loads((old / 'reviewed-retry.json').read_text())['evidence'], evidence)
+        with patch.object(frontier_analyze, 'DEFAULT', self.root):
+            self.assertEqual(frontier_analyze.batch_attempt(batch), 'advisory-832-839-r2')
+
     def test_confirmed_shutdown_retries_only_without_retained_output(self):
         pin, _ = self.commit({ALPHA: b'-- pending at shutdown\n'})
         backlog, = (row['seq'] for row in self.rows(self.scan(), 'accepted'))

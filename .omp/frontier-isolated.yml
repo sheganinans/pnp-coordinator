@@ -3,3 +3,6 @@
 disabledProviders: [native, claude, codex, gemini, github, opencode, cursor, windsurf, vscode, omp-plugins, claude-plugins, agent-plugins]
 mcp:
   enableProjectConfig: false
+dev:
+  # Keep the effective analyst tool set limited to its reviewed role.
+  autoqa: false

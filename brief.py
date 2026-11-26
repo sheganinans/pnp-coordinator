@@ -430,7 +430,7 @@ def brief(args):
             "Preserve what was checked and what remains open. A bounded exclusion or a search with no verdict does "
             "not prove the statement false. Stop on lease loss or confirmed settlement.",
         ])
-        solver_bin = Path(__file__).resolve().parent / ".workdir" / "search-tools" / "pysat-1.9.dev25" / "bin"
+        solver_bin = Path(__file__).resolve().parent / ".workdir" / "search-tools" / "pysat-1.9.dev25-r1" / "bin"
         sections.extend([
             "## Optional local search tools",
             "Leads and their specialists may use the shared CaDiCaL CLI or PySAT (CaDiCaL and Glucose backends) "
@@ -438,7 +438,7 @@ def brief(args):
             "The shared installation is not scratch; do not modify it. If unavailable, continue without it.",
             fence(f"SAT_BIN={shlex.quote(str(solver_bin))}\n"
                   '"$SAT_BIN/cadical" --version\n'
-                  '"$SAT_BIN/python" -c \'from pysat.solvers import Solver\'', "sh"),
+                  '"$SAT_BIN/python" -c \'from pysat.card import CardEnc; from pysat.solvers import Solver\'', "sh"),
             "Run searches in assigned scratch with time, memory and trace-size bounds. Save the command, "
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
