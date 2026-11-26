@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unicodedata
 
+import desk
 from brief import receipt_fields
 from desk import uuid_ok
 from verdict import REPO
@@ -385,6 +386,7 @@ def verify(work, job, stage):
             except BlockingIOError:
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
+            desk._guard_stop(work)
             result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt), 'isolated checker', {},
                            deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt)
         code, output, stderr = result
@@ -429,6 +431,7 @@ def preflight(work, job, ready, stage):
     label = 'upstream preflight fetch'
     result = _exec([_tool('bash'), work.parent / 'proof.sh', 'fetch'], label, env,
                    deadline=GIT_FETCH, cwd=work.parent)
+    desk._guard_stop(work)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
     out = _ok(result, label)
@@ -543,6 +546,9 @@ def push(work, job, commit):
     """Make one non-force attempt and require the exact remote ref before returning."""
     if find_push(work, job, commit):
         return
+    # The exact readback may have taken time. Once the runner has reserved the
+    # operation, a newly observed STOP leaves it for reconciliation, not replay.
+    desk._guard_stop(work)
     ref = f'refs/heads/{_branch(job)}'
     try:
         _ok(_ssh_git(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', FORK_SSH,

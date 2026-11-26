@@ -24,6 +24,7 @@ grant or a confirmation of inactivity must identify that same pair.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,6 +44,8 @@ import time
 from urllib.parse import urlencode
 from uuid import UUID
 
+import _upstream_controls as upstream
+
 
 HANDLE = "sheganinans"
 WORK = Path(__file__).resolve().parent / ".workdir"
@@ -56,6 +59,13 @@ SLOW_POLL_INTERVAL = 60
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
+STOP_REFRESH_INTERVAL = 60
+_STOP_TABLE = "CREATE TABLE IF NOT EXISTS upstream_stop (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL)"
+_STOPPED = "upstream STOP is latched; inspect status and explicitly arm after removal"
+
+
+class _UpstreamStopped(Exception):
+    """The trusted global stop admitted no new operation."""
 
 
 class DeskError(Exception):
@@ -128,7 +138,7 @@ CREATE TABLE IF NOT EXISTS request (
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
-"""
+""" + _STOP_TABLE + ";"
 
 
 def _desk_directory(work):
@@ -179,6 +189,74 @@ def _local_writer(work):
         yield db
 
 
+def _latched_stop(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='upstream_stop'").fetchone():
+        row = db.execute("SELECT sha FROM upstream_stop WHERE id=1").fetchone()
+        if row is not None:
+            return row["sha"]
+    return None
+
+
+def _latch_stop(db, sha):
+    db.execute(_STOP_TABLE)
+    db.execute("INSERT OR IGNORE INTO upstream_stop(id,sha) VALUES(1,?)", (sha,))
+    db.execute("UPDATE intake SET armed=0 WHERE armed=1")
+
+
+def _observed_stop(work):
+    accepted = upstream.accepted(work)
+    return accepted.sha if accepted is not None and accepted.stopped else None
+
+
+def _observe_stop(work, refreshed=None):
+    """Persist a confirmed notice outside the transport lock, and return its SHA."""
+    sha = refreshed.sha if refreshed is not None and refreshed.stopped else _observed_stop(work)
+    if sha is not None:
+        directory = _desk_directory(work)
+        with _journal(directory, create=not (directory / "state.sqlite3").exists()) as db:
+            if existing := _latched_stop(db):
+                return existing
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                _latch_stop(db, sha)
+                return _latched_stop(db)
+    return None
+
+
+def _guard_stop(work, refreshed=None):
+    path = work / "desk" / "state.sqlite3"
+    if path.exists():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            if _latched_stop(db):
+                raise _UpstreamStopped(_STOPPED)
+    if _observe_stop(work, refreshed):
+        raise _UpstreamStopped(_STOPPED)
+
+
+def _arm(work, refreshed):
+    # Recheck the local accepted ref while serializing against local STOP observations.
+    # Only the caller's fresh successful fetch can clear a durable latch.
+    with writer(work, blocking=True) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        authority(work)
+        current = upstream.accepted(work)
+        stopped = ((refreshed is not None and refreshed.stopped)
+                   or (current is not None and current.stopped))
+        if stopped:
+            noticed = refreshed if refreshed is not None and refreshed.stopped else current
+            assert noticed is not None
+            _latch_stop(db, noticed.sha)
+        else:
+            require(not _latched_stop(db) or (current is not None and refreshed == current), _STOPPED)
+            require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL").fetchone(),
+                    "reconcile pending requests first")
+            db.execute("DELETE FROM upstream_stop")
+            db.execute("UPDATE intake SET armed=1")
+    if stopped:
+        raise _UpstreamStopped(_STOPPED)
+
+
 def _turn_at(db, authority_floor):
     row = db.execute("SELECT coalesce(received,sent) FROM request ORDER BY rowid DESC LIMIT 1").fetchone()
     return max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
@@ -200,14 +278,14 @@ def _poll_at(db):
     return received + _poll_delay(response_object(row["body"]))
 
 
-def status(work, now):
+def status(work, now, *, _read_ref=True):
     try:
         a = authority(work)
         mode, floor = "authorized", a["not_before"]
     except DeskError as exc:
         mode, floor = str(exc), 0
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
-           "pending": [], "intake_armed": False}
+           "pending": [], "intake_armed": False, "upstream_stop": None}
     path = work / "desk" / "state.sqlite3"
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -233,6 +311,11 @@ def status(work, now):
                     "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
+            out["upstream_stop"] = _latched_stop(db)
+    if not out["upstream_stop"] and _read_ref:
+        out["upstream_stop"] = _observed_stop(work)
+    if out["upstream_stop"]:
+        out["intake_armed"] = False
     out["wait_seconds"] = math.ceil(max(0, out["not_before"] - now))
     return out
 
@@ -295,7 +378,7 @@ def _has_lead_jobs(db):
 
 def _publication_busy(db, token):
     return _has_lead_jobs(db) and db.execute(
-        "SELECT 1 FROM lead_job WHERE lease=? AND phase IN ('push_pending','pr_wait','pr_pending')", (token,)
+        "SELECT 1 FROM lead_job WHERE lease=? AND phase IN ('push_pending','pushed','pr_wait','pr_pending')", (token,)
     ).fetchone() is not None
 
 
@@ -435,6 +518,8 @@ def dispatch(db, args, a, clock, transport):
             queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
             require(queued is None or tuple(queued) == (reason, program),
                     "different release decision already queued for this lease")
+        elif _latched_stop(db):
+            raise _UpstreamStopped(_STOPPED)
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
         # Transfer intent to the pending request atomically; recovery, not the
@@ -533,6 +618,8 @@ def export_receipt(db, work, gap):
 
 
 def _ack_dispatch(db, gap, now):
+    if _latched_stop(db):
+        raise _UpstreamStopped(_STOPPED)
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL AND expiry>?",
                      (gap, now)).fetchone()
     require(row is not None, "gap is not held and unexpired")
@@ -554,6 +641,8 @@ def _schedule_plan(state, now):
     for row in state.get("queued_releases", ()):
         if row["gap"] not in pending:
             return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=row["gap"])
+    if state.get("upstream_stop"):
+        return _SchedulePlan(blocker="upstream_stop")
 
     turn = state["turn_at"]
     active = state["active"]
@@ -585,7 +674,8 @@ def _schedule_plan(state, now):
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
     authority(work)
-    with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
+    with (_desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"),
+          ThreadPoolExecutor(max_workers=1) as fetcher):
         with writer(work, blocking=True) as db, db:
             db.execute("DROP INDEX IF EXISTS retry_floor")
             db.execute("UPDATE intake SET armed=0")
@@ -593,10 +683,23 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
         print(f"scheduler ready (intake disarmed; {mode})", flush=True)
         hard_next = False
         reported = {}
+        stop_reported = None
+        refresh_at = -math.inf
+        refreshing = None
         while True:
+            if refreshing is not None and refreshing.done():
+                _observe_stop(work, refreshing.result())
+                refresh_at = time.monotonic() + STOP_REFRESH_INTERVAL
+                refreshing = None
             now = clock()
             state = status(work, now)
             require(state["authority"] == "authorized", state["authority"])
+            stopped = state["upstream_stop"]
+            if stopped and stopped != stop_reported:
+                stopped = _observe_stop(work) or stopped
+                print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
+                hard_next = False
+            stop_reported = stopped
             alerts = {}
             for lease in state["active"]:
                 gap, expiry = lease["gap"], lease["expiry"]
@@ -618,12 +721,21 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                     delay = min(delay, max(0, plan.reconsider_at - now))
                 sleep(delay)
                 continue
+            if plan.action.command != "release":
+                # When idle there may be no preparation or publication to refresh the
+                # accepted ref. Let releases take the transport while Git runs separately.
+                if refreshing is None and time.monotonic() >= refresh_at and upstream.available(work):
+                    refreshing = fetcher.submit(upstream.refresh, work)
+                if refreshing is not None:
+                    if not refreshing.done():
+                        sleep(0.25 if state["active"] else 1.0)
+                    continue
             with writer(work, blocking=True) as db:
                 a = authority(work)
                 now = clock()
-                state = status(work, now)
+                state = status(work, now, _read_ref=plan.action.command != "release")
                 args = _schedule_plan(state, now).action
-                if args is None:
+                if args is None or (plan.action.command == "release" and args.command != "release"):
                     continue
                 if args.command == "next":
                     args.hard = hard_next
@@ -633,6 +745,9 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                     hard_next = False
                     print(exc, file=sys.stderr, flush=True)
                     continue  # The pending row fences this request, not unrelated leases.
+                except _UpstreamStopped:
+                    hard_next = False
+                    continue
                 if args.command == "next":
                     filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled
@@ -648,10 +763,12 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    check_step = sub.add_parser("check-step", help="public preflight: exit 3 on terminal step, 120 on upstream STOP")
+    check_step.add_argument("gap")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
-    sub.add_parser("arm", help="enable scheduled intake up to the lease cap")
+    sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
@@ -680,24 +797,41 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             ]
             print(json.dumps(state))
             return 0
+        if args.command == "check-step":
+            require(valid_gap(args.gap), "invalid gap ID")
+            try:
+                _guard_stop(work, upstream.refresh(work))
+                terminal = upstream.terminal_step(args.gap)
+                _guard_stop(work)
+            except _UpstreamStopped as exc:
+                print(exc, file=sys.stderr)
+                return 120
+            if terminal:
+                print(f"desk step {args.gap}: not_open", file=sys.stderr)
+                return 3
+            return 0
         if args.command == "schedule":
             _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only)
             return 0
         if args.command == "next":
-            a = authority(work)
+            authority(work)
             with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
+                _observe_stop(work, upstream.refresh(work))
                 with writer(work) as db:
-                    code, message = dispatch(db, args, a, clock, transport)
-        elif args.command in ("arm", "disarm"):
+                    code, message = dispatch(db, args, authority(work), clock, transport)
+        elif args.command == "arm":
+            authority(work)
+            _arm(work, upstream.refresh(work))
+            code, message = 0, "intake armed"
+        elif args.command == "disarm":
             authority(work)
             with writer(work, blocking=True) as db, db:
-                if args.command == "arm":
-                    require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL").fetchone(),
-                            "reconcile pending requests first")
-                db.execute("UPDATE intake SET armed=?", (args.command == "arm",))
-            code, message = 0, "intake armed" if args.command == "arm" else "intake disarmed"
+                db.execute("UPDATE intake SET armed=0")
+            code, message = 0, "intake disarmed"
         elif args.command in ("dispatched", "queue-release"):
             authority(work)
+            if args.command == "dispatched":
+                _guard_stop(work)
             with _local_writer(work) as db:
                 if args.command == "dispatched":
                     _ack_dispatch(db, args.gap, clock())
@@ -707,6 +841,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     code, message = 0, f"queued release {args.gap}"
         else:
             a = None if args.command == "receipt" else authority(work)
+            if args.command == "beat":
+                _observe_stop(work, upstream.refresh(work))
             with writer(work) as db:
                 if args.command == "receipt":
                     print(export_receipt(db, work, args.gap))
@@ -714,10 +850,10 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 if args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:
-                    code, message = dispatch(db, args, a, clock, transport)
+                    code, message = dispatch(db, args, authority(work) if args.command == "beat" else a, clock, transport)
         print(message)
         return code
-    except DeskError as exc:
+    except (DeskError, _UpstreamStopped) as exc:
         print(exc, file=sys.stderr)
     except (ValueError, OSError, sqlite3.Error, RecursionError):
         print("invalid private file or state I/O failure; inspect status before acting", file=sys.stderr)

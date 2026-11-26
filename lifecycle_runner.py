@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import time
 
+import _upstream_controls as upstream
 import desk
 import lifecycle
 import lifecycle_publish as publisher
@@ -14,6 +15,9 @@ import lifecycle_publish as publisher
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
+STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
+PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
+UNCERTAIN = ('push_pending', 'pr_pending')
 LOCAL_FAILURE = (desk.DeskError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -37,14 +41,26 @@ class Runner:
         if lifecycle.settled_before_push(self.work, job, evidence, now=self.clock()):
             print(f'lifecycle settled {job["gap"]}; release queued', flush=True)
 
+    @staticmethod
+    def _parked(job):
+        return (job['phase'] == 'pr_wait' and isinstance(job['message'], str)
+                and job['message'].startswith(PARKED_PUBLICATION))
+
     def verify(self, job):
         try:
+            desk._guard_stop(self.work)
             if job['phase'] == 'queued':
                 if not self.change(job, 'checking'):
                     return
                 job = {**job, 'phase': 'checking'}
+            if upstream.terminal_step(job['gap']):
+                self.settle(job, STEP_TERMINAL)
+                return
+            desk._guard_stop(self.work)
             ready = self.publish.verify(self.work, job, self.stage(job))
             self.change(job, 'ready', ready=ready, message=None)
+        except desk._UpstreamStopped:
+            return
         except publisher.Settled as exc:
             self.settle(job, str(exc))
         except publisher.Rejected as exc:
@@ -56,7 +72,7 @@ class Runner:
 
     def _can_write_remote(self, db, job, reserve=0):
         a = desk.authority(self.work)
-        if not db.execute('SELECT armed FROM intake').fetchone()[0]:
+        if desk._latched_stop(db) or not db.execute('SELECT armed FROM intake').fetchone()[0]:
             return None
         current = db.execute(
             'SELECT l.expiry FROM lease l JOIN lead_job j ON j.lease=l.id '
@@ -74,12 +90,13 @@ class Runner:
         # Do not hold the desk lock during GitHub IO. pr_pending fences release,
         # not routine renewal or unrelated intake. The normal scheduler still owns their cadence.
         try:
+            desk._guard_stop(self.work)
             with desk.writer(self.work) as db:
                 a = self._can_write_remote(db, job)
                 if a is None or self.clock() < desk._turn_at(db, a['not_before']):
                     return False
                 now = self.clock()
-                if desk._schedule_plan(desk.status(self.work, now), now).blocker == 'release_queued':
+                if desk._schedule_plan(desk.status(self.work, now, _read_ref=False), now).blocker == 'release_queued':
                     return False
                 code, message = desk.dispatch(db, argparse.Namespace(command='beat', gap=job['gap']),
                                               a, self.clock, self.transport)
@@ -113,21 +130,31 @@ class Runner:
     def _push(self, job):
         stage = self.stage(job)
         self.publish.preflight(self.work, job, job['ready'], stage)
+        desk._guard_stop(self.work)
+        if upstream.terminal_step(job['gap']):
+            self.settle(job, STEP_TERMINAL)
+            return
+        desk._guard_stop(self.work)
         commit = self.publish.make_commit(self.work, job, job['ready'], stage)
+        desk._guard_stop(self.work)
         # Journal before a potentially ambiguous remote write. A restart only looks up the ref.
         with desk._journal(desk._desk_directory(self.work)) as db:
             if self._can_write_remote(db, job) is None or not self.change(job, 'push_pending', commit_sha=commit):
                 return
         pending = {**job, 'phase': 'push_pending', 'commit_sha': commit}
         try:
+            desk._guard_stop(self.work)
             self.publish.push(self.work, pending, commit)
+        except desk._UpstreamStopped:
+            self._mark_pending(pending, 'Stopped after push reservation; checking only the exact fork ref.')
         except LOCAL_FAILURE:
             self._mark_pending(pending, 'Push outcome uncertain; checking only the exact fork ref.')
         else:
             self.change(pending, 'pushed', message=None)
 
     def _create(self, job, state):
-        if state['turn_at'] > self.clock() or any(row['gap'] == job['gap'] for row in state['pending']):
+        if (self._parked(job) or state['turn_at'] > self.clock()
+                or any(row['gap'] == job['gap'] for row in state['pending'])):
             return
         self.publish.preflight(self.work, job, job['ready'], self.stage(job))
         commit = job['commit_sha']
@@ -137,6 +164,9 @@ class Runner:
             if self.change(job, 'pr_pending', pr=existing):
                 self._confirm({**job, 'phase': 'pr_pending'}, existing, checked=True)
             return
+        if upstream.terminal_step(job['gap']):
+            self._mark_pending(job, PARKED_PUBLICATION + STEP_TERMINAL)
+            return
         if not self.publish.find_push(self.work, job, commit):
             raise ValueError('verified ref no longer present on the fork')
         self.publish.confirm_actor()
@@ -144,18 +174,27 @@ class Runner:
             return
         pending = {**job, 'phase': 'pr_pending'}
         try:
+            desk._guard_stop(self.work)
             number = self.publish.create_pr(self.work, pending, pending['commit_sha'])
             if self.change(pending, 'pr_pending', pr=number):
                 self._confirm(pending, number)
+        except desk._UpstreamStopped:
+            self._mark_pending(pending, 'Stopped after PR reservation; checking only the exact upstream head.')
         except LOCAL_FAILURE:
             self._mark_pending(pending, 'PR operation not verified; finding its exact head without another POST.')
 
     def advance(self, job):
         state = desk.status(self.work, self.clock())
-        if state['authority'] != 'authorized' or not state['intake_armed']:
+        if state['authority'] != 'authorized':
             return
         phase = job['phase']
+        if phase not in UNCERTAIN and not state['intake_armed']:
+            if state['upstream_stop']:
+                desk._observe_stop(self.work)
+            return
         try:
+            if phase not in UNCERTAIN:
+                desk._guard_stop(self.work)
             if phase == 'ready':
                 self._push(job)
             elif phase == 'pushed':
@@ -173,13 +212,15 @@ class Runner:
                     self._confirm(job, number)
                 else:
                     self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
+        except desk._UpstreamStopped:
+            return
         except publisher.Settled as exc:
             if phase == 'ready':
                 self.settle(job, str(exc))
-            else:
-                self.change(job, 'blocked', message=str(exc))
+            elif phase == 'pr_wait':
+                self._mark_pending(job, PARKED_PUBLICATION + str(exc))
         except LOCAL_FAILURE as exc:
-            if phase in ('pr_pending', 'push_pending'):
+            if phase in UNCERTAIN:
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
             else:
                 cause = str(exc) if isinstance(exc, publisher.PublishError) else 'Publication infrastructure or local state failed.'
@@ -192,15 +233,16 @@ class Runner:
         desk.authority(self.work)
         with desk._desk_lock(self.work, 'lifecycle.lock', 'stop and reconcile the lifecycle runner first'):
             job = next((job for job in lifecycle.jobs(self.work, now=self.clock())
-                        if Path(job['run']) == run and job['phase'] in ('push_pending', 'pr_pending')), None)
-            desk.require(job is not None, 'expected one live exact run with a pending external write')
+                        if Path(job['run']) == run and (job['phase'] in UNCERTAIN or self._parked(job))), None)
+            desk.require(job is not None, 'expected one live exact run with a pending write or parked PR')
             commit = job['commit_sha']
             if job['phase'] == 'push_pending':
                 effect = self.publish.find_push(self.work, job, commit)
             else:
                 effect = job['pr'] or self.publish.find_pr(self.work, job, commit)
             desk.require(not effect, 'an exact remote result is recorded or present; reconcile it, do not discard it')
-            desk.require(self.change(job, 'blocked', message='Operator confirmed no effect: ' + evidence),
+            disposition = 'Operator confirmed no PR created: ' if self._parked(job) else 'Operator confirmed no effect: '
+            desk.require(self.change(job, 'blocked', message=disposition + evidence),
                          'exact run changed during reconciliation')
 
     def run(self):
@@ -208,13 +250,13 @@ class Runner:
             with ThreadPoolExecutor(2) as pool:
                 checking = publication = None
                 recovery = {}
+                previous_stop = None
                 decoder = ('queued', 'checking')
-                uncertain = ('push_pending', 'pr_pending')
                 print('lifecycle ready', flush=True)
                 while True:
                     now = self.clock()
                     jobs = lifecycle.jobs(self.work, now=now)
-                    active = {job['lease'] for job in jobs if job['phase'] in uncertain}
+                    active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
                     recovery = {key: until for key, until in recovery.items() if key in active}
                     if checking is not None and checking.done():
                         checking.result()
@@ -222,17 +264,24 @@ class Runner:
                     if publication is not None and publication.done():
                         publication.result()
                         publication = None
-                    if checking is None:
+                    stopped = desk.status(self.work, now)['upstream_stop'] if jobs else None
+                    if stopped and stopped != previous_stop:
+                        desk._observe_stop(self.work)
+                    previous_stop = stopped
+                    if checking is None and not stopped:
                         job = next((job for job in jobs if job['phase'] in decoder), None)
                         if job is not None:
                             checking = pool.submit(self.verify, job)
                     if publication is None:
-                        job = next((job for job in jobs if job['phase'] not in (*decoder, *uncertain)), None)
+                        job = None
+                        if not stopped:
+                            job = next((job for job in jobs if job['phase'] not in (*decoder, *UNCERTAIN)
+                                        and not self._parked(job)), None)
                         if job is None:
-                            job = next((job for job in jobs if job['phase'] in uncertain and
+                            job = next((job for job in jobs if job['phase'] in UNCERTAIN and
                                         recovery.get(job['lease'], 0) <= now), None)
                         if job is not None:
-                            if job['phase'] in uncertain:
+                            if job['phase'] in UNCERTAIN:
                                 recovery[job['lease']] = now + RECOVERY_INTERVAL
                             publication = pool.submit(self.advance, job)
                     time.sleep(1)

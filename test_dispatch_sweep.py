@@ -150,6 +150,49 @@ class DispatchSweep(unittest.TestCase):
         with patch.object(dispatch_sweep.time, 'sleep', side_effect=pause_intake):
             self.assertEqual(dispatch_sweep._wait_ready(self.work, lambda: NOW), {'state': 'paused', 'ready': []})
 
+    def test_stop_hides_ready_and_prevents_manual_or_automatic_preparation(self):
+        lease = self.grant(1)
+        other = 'L-meta-43'
+        self.grant(2, other)
+        self.arm()
+        run = self.work / 'runs' / 'before-stop'
+        (run / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+        stopped = desk.upstream.Accepted('d' * 40, True)
+        with patch.object(desk.upstream, 'accepted', return_value=stopped), self.sweep() as sweep:
+            sweep.step()
+            self.assertEqual(sweep.in_flight, {})
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.messages, [])
+            status = self.status()
+            self.assertEqual((status['upstream_stop'], status['intake_armed']), (stopped.sha, False))
+            self.assertEqual([(row['gap'], row['state']) for row in status['held']], [(GAP, 'paused'), (other, 'paused')])
+            self.assertEqual(dispatch_sweep._wait_ready(self.work, lambda: NOW), {'state': 'paused', 'ready': []})
+            with self.assertRaisesRegex(prepare_grant.Ineligible, 'upstream STOP'):
+                prepare_grant.prepare(other, None, None, work=self.work, clock=lambda: NOW)
+        self.assertEqual(self.status()['upstream_stop'], stopped.sha)
+        self.assertEqual(self.status()['held'][0]['run'], str(run))
+
+    def test_stop_while_preparing_has_no_ready_binding(self):
+        self.grant(1)
+        self.arm()
+        stopped = desk.upstream.Accepted('d' * 40, True)
+        accepted = None
+
+        def prepare_and_stop(gap, run):
+            nonlocal accepted
+            accepted = stopped
+            return self.ready_files(gap, run)
+
+        self.do_prepare = prepare_and_stop
+        with patch.object(desk.upstream, 'accepted', side_effect=lambda work: accepted), self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+            self.assertEqual(self.status()['held'][0]['state'], 'paused')
+            self.assertNotIn('run', self.status()['held'][0])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.messages, [])
+
     def test_does_not_prepare_disarmed_standby_expired_queued_or_pending(self):
         expired, queued, pending = ('L-meta-1', 'L-meta-2', 'L-meta-3')
         self.grant(1, expired, expiry=NOW)

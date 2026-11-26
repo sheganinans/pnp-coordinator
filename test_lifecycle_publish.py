@@ -46,6 +46,13 @@ def pull_request(**fields):
 
 
 class PublicationBoundaries(unittest.TestCase):
+    def work(self):
+        scratch = race.ROOT / '.workdir' / 'verify' / 'upstream-controls'
+        scratch.mkdir(parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(fixture.cleanup)
+        return Path(fixture.name)
+
     def test_receipt_projection_drops_all_nonchecker_metadata(self):
         self.assertEqual(publish._gap(candidate()), {'id': GAP, 'module': MODULE, 'file': PATH, 'kind': 'check',
                                                      'statement': STATEMENT, 'imports': []})
@@ -74,30 +81,44 @@ class PublicationBoundaries(unittest.TestCase):
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
     def test_unconfirmed_push_reads_only_exact_ref_and_never_retries(self, ssh, _assert_commit):
+        work = self.work()
         ref = f'refs/heads/{BRANCH}'
         absent = (2, b'', b'')
         ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
         with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
-            publish.push(None, candidate(), COMMIT)
+            publish.push(work, candidate(), COMMIT)
         self.assertNotIn('private transport diagnostic', str(exc.exception))
-        read = call(None, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
-        write = call(None, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
+        read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
+        write = call(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
                      f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH)
         self.assertEqual(ssh.call_args_list, [read, write, read])
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
     def test_push_timeout_can_be_reconciled_but_wrong_existing_ref_blocks(self, ssh, _assert_commit):
+        work = self.work()
         ref = f'refs/heads/{BRANCH}'
         ssh.side_effect = [(2, b'', b''), (124, b'', b''), (0, f'{COMMIT}\t{ref}\n'.encode(), b'')]
-        publish.push(None, candidate(), COMMIT)
+        publish.push(work, candidate(), COMMIT)
         self.assertEqual(ssh.call_count, 3)
         ssh.reset_mock(side_effect=True)
         ssh.return_value = (0, f'{MERGE}\t{ref}\n'.encode(), b'')
         with self.assertRaisesRegex(publish.PublishError, 'ref differs'):
-            publish.push(None, candidate(), COMMIT)
-        ssh.assert_called_once_with(None, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
+            publish.push(work, candidate(), COMMIT)
+        ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
                                     ref, deadline=publish.GH_TIMEOUT)
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git')
+    def test_stop_after_exact_ref_read_prevents_fork_write(self, ssh, _assert_commit):
+        work = self.work()
+        ssh.return_value = (2, b'', b'')
+        stopped = publish.desk.upstream.Accepted(PIN, True)
+        with (patch.object(publish.desk.upstream, 'accepted', return_value=stopped),
+              self.assertRaises(publish.desk._UpstreamStopped)):
+            publish.push(work, candidate(), COMMIT)
+        ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
+                                    f'refs/heads/{BRANCH}', deadline=publish.GH_TIMEOUT)
 
     @patch.object(publish, '_gh')
     def test_ambiguous_creation_is_one_fixed_post(self, gh):

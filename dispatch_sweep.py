@@ -23,16 +23,18 @@ def _snapshot(work):
     try:
         retired = set(desk.authority(work)['retired'])
     except desk.DeskError:
-        return False, False, []
+        return False, False, None, []
+    stopped = desk._observed_stop(work)
     path = work / 'desk' / 'state.sqlite3'
     if not path.exists():
-        return True, False, []
+        return True, False, stopped, []
     with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
-            return True, False, []  # The scheduler may be initializing its schema.
-        armed = db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone() is not None
+            return True, False, stopped, []  # The scheduler may be initializing its schema.
+        stopped = desk._latched_stop(db) or stopped
+        armed = not stopped and db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone() is not None
         if desk._has_lead_jobs(db):
             binding = 'j.run, j.base, j.phase'
             job_join = 'LEFT JOIN lead_job j ON j.lease=l.id'
@@ -50,7 +52,7 @@ def _snapshot(work):
              WHERE l.closed IS NULL AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
              ORDER BY l.gap
         """)
-        return True, armed, [row for row in rows if row['lease'] not in retired]
+        return True, armed, stopped, [row for row in rows if row['lease'] not in retired]
 
 
 def _run_fields(work, run, ref=None):
@@ -66,7 +68,7 @@ def _run_fields(work, run, ref=None):
     return fields
 
 
-def _project(work, row, now):
+def _project(work, row, now, stopped):
     gap = row['gap']
     desk.require(desk.valid_gap(gap), 'invalid held gap')
     run = _run_fields(work, row['run'], row['base'])
@@ -84,6 +86,8 @@ def _project(work, row, now):
         state = 'dispatched'
     elif release is not None or row['pending']:
         state = 'fenced'
+    elif stopped:
+        state = 'paused'
     elif row['phase'] == 'working' and 'ref' in run:
         state = 'ready'
     elif row['run'] is not None:
@@ -95,9 +99,9 @@ def _project(work, row, now):
 
 
 def status(work, now):
-    authorized, armed, rows = _snapshot(work)
+    authorized, armed, stopped, rows = _snapshot(work)
     return {'authority': 'authorized' if authorized else 'standby', 'intake_armed': armed,
-            'held': [_project(work, row, now) for row in rows]}
+            'upstream_stop': stopped, 'held': [_project(work, row, now, stopped) for row in rows]}
 
 
 def _wait_ready(work, clock):
@@ -149,7 +153,7 @@ class Sweep:
 
     def step(self):
         self._collect()
-        authorized, armed, rows = _snapshot(self.work)
+        authorized, armed, stopped, rows = _snapshot(self.work)
         if not authorized:
             if self.authorized is not False:
                 self.emit('dispatch standby')
@@ -157,13 +161,15 @@ class Sweep:
             self.reported.clear()
             return
         self.authorized = True
+        if stopped:
+            desk._observe_stop(self.work)
         now = self.clock()
         held = {row['lease'] for row in rows}
         self.outcomes = {lease: outcome for lease, outcome in self.outcomes.items() if lease in held}
         alerts = {}
         for row in rows:
             lease, gap = row['lease'], row['gap']
-            projected = _project(self.work, row, now)
+            projected = _project(self.work, row, now, stopped)
             state, release = projected['state'], projected['release']
             if state == 'ready':
                 alerts[lease, state] = _alert(state, gap, {'run': projected['run'], 'ref': projected['ref']})

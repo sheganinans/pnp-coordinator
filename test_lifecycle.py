@@ -36,6 +36,9 @@ class Lifecycle(unittest.TestCase):
         authority.write_text(json.dumps(self.auth))
         authority.chmod(0o600)
         self.now = NOW
+        step = patch.object(desk.upstream, "terminal_step", return_value=False)
+        self.step_status = step.start()
+        self.addCleanup(step.stop)
 
     def grant(self, n=1, gap=GAP, level="solid", kind="check", search=False):
         lease = str(UUID(int=n))
@@ -269,6 +272,122 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual((status["phase"], status["reason"], status["release"]), ("release", "other", "queued"))
                 self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
                 self.assertIn(BASE, status["message"])
+
+    def test_exact_terminal_step_settles_before_build_or_fork_write(self):
+        for stage in ("check", "push"):
+            with (self.subTest(stage=stage), tempfile.TemporaryDirectory(dir=self.work) as work,
+                  patch.object(self, "work", Path(work))):
+                authority = self.work / "authority.json"
+                authority.write_text(json.dumps(self.auth))
+                authority.chmod(0o600)
+                lease, _, run, cap = self.issue()
+                self.write_candidate(run)
+                self.submit(cap)
+                with desk._local_writer(self.work) as db:
+                    db.execute("UPDATE intake SET armed=1")
+                calls = Mock(spec=publisher)
+                calls.verify.return_value = {"git_blob": "f" * 40}
+                runner = Runner(self.work, clock=lambda: self.now, publish=calls,
+                                transport=lambda *_: self.fail("status probe took a transport turn"))
+                self.step_status.reset_mock()
+                self.step_status.return_value = stage == "check"
+                runner.verify(self.job())
+                if stage == "push":
+                    self.step_status.return_value = True
+                    runner.advance(self.job())
+                    calls.verify.assert_called_once()
+                    calls.preflight.assert_called_once()
+                else:
+                    calls.verify.assert_not_called()
+                self.assertEqual([call.args for call in self.step_status.call_args_list],
+                                 [(GAP,)] * (1 if stage == "check" else 2))
+                calls.make_commit.assert_not_called()
+                calls.push.assert_not_called()
+                calls.create_pr.assert_not_called()
+                self.assertEqual(self.query("SELECT id FROM request"), [])
+                self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
+                self.assertIn("not_open", self.inspect(cap)["message"])
+
+    def test_terminal_step_after_fork_write_preserves_exact_reservation(self):
+        runner, calls, lease, cap = self.ready_runner()
+        job = self.job()
+        with self.assertRaises(desk.DeskError):
+            runner.resolve_no_effect(Path(job["run"]), "no write")
+        self.step_status.return_value = True
+        runner.advance(job)
+        parked = self.job()
+        self.assertEqual((parked["phase"], parked["revision"], parked["commit_sha"]),
+                         ("pr_wait", job["revision"], job["commit_sha"]))
+        self.assertIn("not_open", parked["message"])
+        self.assertEqual(self.query("SELECT sent FROM request"), [])
+        self.assertEqual(self.query("SELECT lease FROM release_queue"), [])
+        with self.assertRaisesRegex(desk.DeskError, "publication in progress"):
+            with desk._local_writer(self.work) as db:
+                desk._queue_release(db, GAP, "other", None, self.now)
+        calls.reset_mock()
+        self.step_status.reset_mock()
+        runner.advance(parked)
+        self.assertEqual(calls.mock_calls, [])
+        self.step_status.assert_not_called()
+        calls.find_pr.return_value = 12345
+        with self.assertRaises(desk.DeskError):
+            runner.resolve_no_effect(Path(job["run"]), "operator evidence of no POST")
+        calls.find_pr.return_value = None
+        runner.resolve_no_effect(Path(job["run"]), "operator evidence of no POST")
+        calls.beat.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.query("SELECT phase,commit_sha FROM lead_job WHERE lease=?", lease)[0][:],
+                         ("blocked", job["commit_sha"]))
+        self.assertIsNone(self.inspect(cap)["release"])
+
+    def test_stop_prevents_build_and_new_push_without_consuming_candidate(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        calls = Mock(spec=publisher)
+        calls.verify.return_value = {"git_blob": "f" * 40}
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        stop = desk.upstream.Accepted("e" * 40, True)
+        clear = desk.upstream.Accepted(BASE, False)
+        with patch.object(desk.upstream, "accepted", return_value=stop) as accepted:
+            runner.verify(self.job())
+            self.assertEqual(self.inspect(cap)["phase"], "queued")
+            calls.verify.assert_not_called()
+            self.step_status.assert_not_called()
+            accepted.return_value = clear
+            desk._arm(self.work, clear)
+            runner.verify(self.job())
+            calls.preflight.side_effect = lambda *_: setattr(accepted, "return_value", stop)
+            runner.advance(self.job())
+        self.assertEqual(self.inspect(cap)["phase"], "ready")
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.query("SELECT id FROM request"), [])
+        self.assertEqual(self.query("SELECT lease FROM release_queue"), [])
+
+    def test_stop_after_final_beat_preserves_pr_reservation_for_readback(self):
+        runner, calls, lease, cap = self.ready_runner()
+        stop = desk.upstream.Accepted("e" * 40, True)
+        reply = calls.beat.return_value
+        with patch.object(desk.upstream, "accepted", return_value=None) as accepted:
+            def beat(*args):
+                accepted.return_value = stop
+                return reply
+
+            calls.beat.side_effect = beat
+            runner.advance(self.job())
+            self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
+            self.assertFalse(desk.status(self.work, self.now)["intake_armed"])
+            self.assertIsNone(self.inspect(cap)["release"])
+            calls.find_pr.return_value = 12345
+            runner.advance(self.job())
+        calls.beat.assert_called_once_with("beat", {"lease": lease})
+        calls.create_pr.assert_not_called()
+        calls.confirm_pr.assert_called_once()
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "submitted"))
 
     def test_checker_retry_cannot_revive_a_run_with_a_release_decision(self):
         _, _, run, cap = self.issue()

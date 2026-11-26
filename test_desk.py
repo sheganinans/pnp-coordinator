@@ -1,4 +1,5 @@
 """Offline command-flow tests. Every invocation injects a transport and a clock."""
+from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -156,6 +157,168 @@ class DeskCommands(unittest.TestCase):
                 "lease": None, "handle": desk.HANDLE, "observed_at": self.now,
                 "outcome": "reply", "source": "private correlated desk confirmation"}
         return str(self.file("confirmation.json", data | fields))
+
+    def test_stop_uses_only_accepted_root_and_preserves_queued_release(self):
+        gap = self.acquire(1)
+        self.advance()
+        base = self.work / "proofs"
+        base.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                stderr=subprocess.DEVNULL, text=True).strip()
+
+        git("init", "-q", "--object-format=sha1", "--template=")
+        (base / "nested").mkdir()
+        (base / "nested" / "STOP").touch()
+        git("add", "nested/STOP")
+        git("commit", "-qm", "nested")
+        git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
+        (base / "STOP").write_text("untrusted note\n")
+        git("add", "STOP")
+        git("commit", "-qm", "root")
+        self.assertIsNone(self.status()["upstream_stop"], "HEAD and nested entries are not the accepted root notice")
+        stopped = git("rev-parse", "HEAD")
+        git("update-ref", desk.upstream.UPSTREAM_REF, stopped)
+        self.assertEqual(self.status()["upstream_stop"], stopped)
+
+        with patch.object(desk.upstream, "refresh", return_value=None):
+            self.cmd("next", code=2)
+            self.cmd("beat", gap, code=2)
+            self.cmd("dispatched", gap, code=2)
+            self.cmd("arm", code=2)
+        self.assertEqual([call[0] for call in self.calls], ["next"])
+        self.assertEqual(self.status()["intake"]["blocker"], "upstream_stop")
+        self.assertEqual(self.status()["undispatched"], [gap])
+
+        self.cmd("queue-release", gap, "other")
+        result = reply({"released": gap, "reason": "other"})
+        log = self.run_schedule(jumps=[], arm=False, requests=[
+            (self.now, "release", {"lease": receipt(1)["lease"]["id"], "reason": "other"}, result)])
+        self.assertIn(f"upstream STOP {stopped}", log)
+        self.assertIn(f"release released {gap}", log)
+        self.assertNotIn("untrusted note", log)
+        self.assertEqual(self.status()["active"], [])
+
+        git("rm", "-q", "STOP")
+        git("commit", "-qm", "resume")
+        clear = git("rev-parse", "HEAD")
+        git("update-ref", desk.upstream.UPSTREAM_REF, clear)
+        with patch.object(desk.upstream, "refresh", return_value=None):
+            self.cmd("arm", code=2)
+            self.cmd("next", code=2)
+        self.assertEqual(self.status()["upstream_stop"], stopped)
+        with patch.object(desk.upstream, "refresh", return_value=desk.upstream.Accepted(clear, False)):
+            self.cmd("arm")
+        self.assertTrue(self.status()["intake_armed"])
+        self.assertIsNone(self.status()["upstream_stop"])
+
+    def test_empty_scheduler_checks_upstream_before_first_intake_outside_desk_lock(self):
+        stopped = desk.upstream.Accepted("e" * 40, True)
+        refreshed = []
+
+        def refresh(work):
+            with desk.writer(work) as db:
+                self.assertEqual(list(db.execute("SELECT id FROM request")), [])
+            refreshed.append(work)
+            return stopped if len(refreshed) > 1 else None  # Initial arm succeeds; first eligible next cannot send.
+
+        def submit(fn, *args):
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+        with (patch.object(desk.upstream, "available", return_value=True),
+              patch.object(desk.upstream, "refresh", side_effect=refresh),
+              patch.object(desk.ThreadPoolExecutor, "submit", side_effect=submit)):
+            log = self.run_schedule(jumps=[self.now + 1], requests=[])
+        self.assertEqual(refreshed, [self.work, self.work])
+        self.assertEqual(self.calls, [])
+        self.assertIn(f"upstream STOP {stopped.sha}", log)
+        self.assertFalse(self.status()["intake_armed"])
+
+    def test_scheduler_sends_queued_release_while_stop_refresh_is_in_flight(self):
+        gap = self.acquire(1)
+        self.advance()
+        refreshing = Future()
+        sleeps = 0
+
+        def sleep(_delay):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 1:
+                self.cmd("arm")
+            elif sleeps == 2:
+                self.cmd("queue-release", gap, "other")
+            else:
+                raise StopSchedule
+
+        def send(action, params):
+            self.assertFalse(refreshing.done())
+            self.calls.append((action, params.copy()))
+            return reply({"released": gap, "reason": "other"})
+
+        with (patch.object(desk.upstream, "available", return_value=True),
+              patch.object(desk.upstream, "refresh", return_value=None) as refresh,
+              patch.object(desk.ThreadPoolExecutor, "submit", return_value=refreshing) as submit,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(StopSchedule)):
+            desk.main(["schedule"], work=self.work, clock=lambda: self.now, transport=send, sleep=sleep)
+        submit.assert_called_once_with(refresh, self.work)
+        self.assertEqual([call[0] for call in self.calls], ["next", "release"])
+        self.assertEqual(self.status()["active"], [])
+
+    def test_read_only_step_probe_confirms_only_matching_not_open(self):
+        gap = self.acquire(1)
+        before = self.status()
+        def body(gap, state, status=b"200"):
+            return json.dumps({"gap": gap, "state": state}).encode() + b"\n" + status
+
+        for output, terminal in (
+                (body(gap, "not_open"), True), (body("L-meta-2", "not_open"), False),
+                (body(gap, "leased"), False), (body(gap, "open"), False), (body(gap, "future_state"), False),
+                (body(gap, "not_open", b"302"), False), (b"broken\n200", False),
+                (b" " * desk.upstream.STEP_LIMIT + body(gap, "not_open"), False),
+                (subprocess.TimeoutExpired("curl", 10), False), (OSError("unavailable"), False)):
+            with (self.subTest(output=repr(output)[:80]),
+                  patch.object(desk.upstream.shutil, "which", return_value="/fixture/curl"),
+                  patch.object(desk.upstream.subprocess, "check_output") as request):
+                if isinstance(output, BaseException):
+                    request.side_effect = output
+                else:
+                    request.return_value = output
+                self.assertEqual(desk.upstream.terminal_step(gap), terminal)
+                argv = request.call_args.args[0]
+                self.assertEqual(argv[-1], "https://pequalnp.com/desk/step")
+                self.assertIn("--get", argv)
+                self.assertEqual(argv[argv.index("--data-urlencode") + 1], f"gap={gap}")
+                self.assertNotIn(receipt(1)["lease"]["id"], str(request.call_args))
+        self.assertEqual(self.status(), before)
+
+    def test_manual_check_step_exits_and_never_takes_a_desk_turn(self):
+        gap = self.acquire(1)
+        before = self.status()
+        with (patch.object(desk.upstream, "refresh", return_value=None) as refresh,
+              patch.object(desk.upstream, "terminal_step", return_value=True) as step):
+            self.cmd("check-step", "invalid/gap", code=2)
+            step.assert_not_called()
+            refresh.assert_not_called()
+            self.cmd("check-step", gap, code=3)
+            step.assert_called_once_with(gap)
+            step.return_value = False
+            self.cmd("check-step", gap)
+            self.assertEqual(self.status(), before)
+            step.reset_mock()
+            stopped = desk.upstream.Accepted("a" * 40, True)
+            refresh.return_value = stopped
+            self.cmd("check-step", gap, code=120)
+            step.assert_not_called()
+        after = self.status()
+        self.assertEqual(after["upstream_stop"], stopped.sha)
+        for field in ("active", "turn_at", "not_before", "pending", "queued_releases"):
+            self.assertEqual(after[field], before[field])
+        self.assertEqual([call[0] for call in self.calls], ["next"])
 
     def test_standby_and_invalid_authority_never_send(self):
         auth = self.work / "authority.json"

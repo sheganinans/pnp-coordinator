@@ -34,7 +34,15 @@ def ownership(work):
     return desk._desk_lock(work, 'dispatch-sweep.lock', 'another preparation owner is active')
 
 
+def _guard_stop(work):
+    try:
+        desk._guard_stop(work)
+    except desk._UpstreamStopped as exc:
+        raise Ineligible(str(exc)) from None
+
+
 def _current_receipt(work, gap, expected_lease, clock):
+    _guard_stop(work)
     # Consult the short local journal, not the writer lock held across desk IO.
     with desk._journal(desk._desk_directory(work)) as db:
         db.execute('BEGIN')
@@ -42,6 +50,8 @@ def _current_receipt(work, gap, expected_lease, clock):
             authority = desk.authority(work)
         except desk.DeskError:
             raise Ineligible('preparation is in standby') from None
+        if desk._latched_stop(db):
+            raise Ineligible(desk._STOPPED)
         if expected_lease is not None and not db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone():
             raise Ineligible('intake is disarmed')
         row = db.execute("""
@@ -74,6 +84,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
     if ref is None:
         ref = subprocess.check_output(['bash', ROOT / 'proof.sh', 'fetch'], text=True, stderr=quiet,
                                       timeout=remaining()).strip()
+    _guard_stop(work)
     report = run / 'race-dispatch.json'
     with report.open('wb') as out:
         subprocess.run([sys.executable, ROOT / 'race.py', '--ref', ref, '--receipt', receipt_path],
@@ -128,6 +139,7 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                             '[Exact brief](brief.md), `tree/`, `scratch/`. Prepared; lead not yet dispatched.\n'))
         result = {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
         if not present:
+            _guard_stop(work)
             # In production, let issue sample wall time under its write transaction.
             lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock())
             result['completion'] = True
