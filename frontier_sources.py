@@ -1,4 +1,5 @@
 """Read pinned public main and bounded, advisory PR observations."""
+from collections.abc import Iterator
 import email.utils
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import signal
 import subprocess
 import time
+from typing import NamedTuple
 
 REPO = 'open-goat/pequalnp-proofs'
 GIT_URL = f'https://github.com/{REPO}.git'
@@ -26,6 +28,8 @@ TRUSTED_DIRS = ('.github/scripts', '.github/workflows', 'tools/bin', 'lean')
 BARE_CONFIG = re.compile(rb'\[core\]\n\trepositoryformatversion = 0\n\tfilemode = (?:true|false)\n\tbare = true\n')
 INCOMING = 'refs/frontier/fetched-main'
 BOOTSTRAP_COMMITS = 28
+MAIN_BATCH_COMMITS = 128
+MAIN_BATCHES_PER_SCAN = 8
 MAIN_CHANGE_LIMIT = 512
 MAIN_PATH_LIMIT = 256
 RESEARCH_NOTE_LIMIT = 32
@@ -40,6 +44,18 @@ PR_BYTES = 2 * 1024 * 1024
 
 class SourceError(RuntimeError):
     """Redacted source failure safe for the watcher to report."""
+
+
+class _DeltaLimit(SourceError):
+    pass
+
+
+class MainSnapshot(NamedTuple):
+    tip: str
+    fetched: str
+    remaining: int
+    changes: list[dict]
+    present: dict[str, str]
 
 
 def is_proof_path(path: str) -> bool:
@@ -157,12 +173,12 @@ def _main_changes(raw: bytes) -> list[dict]:
         change = 'removed' if blob is None else 'modified' if old in REGULAR else 'added'
         changes.append(dict(path=path, change=change, blob=blob))
         if len(changes) > MAIN_CHANGE_LIMIT:
-            raise SourceError('accepted tree delta exceeds the observation bound')
+            raise _DeltaLimit('accepted tree delta exceeds the observation bound')
     return changes
 
 
-def main_snapshot(store: Path, previous: str | None, paths: set[str]) -> tuple[str, list[dict], dict[str, str]]:
-    """Fetch exact main, returning a complete net delta or a recent bootstrap sample."""
+def main_snapshots(store: Path, previous: str | None, paths: set[str]) -> Iterator[MainSnapshot]:
+    """Fetch once, then yield bounded, ordered main checkpoints."""
     if previous is not None and not _sha(previous):
         raise SourceError('invalid accepted checkpoint')
     if len(paths) > MAIN_PATH_LIMIT or not all(map(is_frontier_path, paths)):
@@ -177,18 +193,58 @@ def main_snapshot(store: Path, previous: str | None, paths: set[str]) -> tuple[s
         if not recent or recent[0] != tip or not all(map(_sha, recent)):
             raise SourceError('incomplete accepted bootstrap history')
         baseline = recent[-1] if len(recent) == BOOTSTRAP_COMMITS + 1 else EMPTY_TREE
-    else:
-        try:
-            _git(store, 'merge-base', '--is-ancestor', previous, tip)
-        except SourceError:
-            raise SourceError('accepted history is not a provable fast-forward') from None
-        baseline = previous
-        if baseline != tip:
-            _git(store, 'rev-list', '--objects', '--quiet', f'{baseline}..{tip}')
-    changes = [] if baseline == tip else _main_changes(
+        yield _snapshot(store, tip, tip, 0, _delta(store, baseline, tip), paths)
+        return
+    if previous == tip:
+        yield _snapshot(store, tip, tip, 0, [], paths)
+        return
+    try:
+        _git(store, 'merge-base', '--is-ancestor', previous, tip)
+    except SourceError:
+        raise SourceError('accepted history is not a provable fast-forward') from None
+    history = ('--first-parent', '--ancestry-path', f'{previous}..{tip}')
+    remaining = int(_git(store, 'rev-list', '--count', *history))
+    window = min(remaining, MAIN_BATCH_COMMITS * MAIN_BATCHES_PER_SCAN)
+    commits = _git(store, 'rev-list', '--reverse', f'--skip={remaining - window}',
+                   f'--max-count={window}', *history).decode('ascii').splitlines()
+    if not commits or len(commits) != window or not all(map(_sha, commits)):
+        raise SourceError('incomplete accepted catch-up history')
+    baseline = previous
+    offset = 0
+    for _ in range(MAIN_BATCHES_PER_SCAN):
+        if offset == len(commits):
+            break
+        size = min(MAIN_BATCH_COMMITS, len(commits) - offset)
+        while True:
+            checkpoint = commits[offset + size - 1]
+            try:
+                changes = _delta(store, baseline, checkpoint)
+            except _DeltaLimit:
+                if size == 1:
+                    raise
+                size //= 2
+            else:
+                break
+        _git(store, 'rev-list', '--objects', '--quiet', f'{baseline}..{checkpoint}')
+        remaining -= size
+        yield _snapshot(store, checkpoint, tip, remaining, changes, paths)
+        baseline = checkpoint
+        offset += size
+
+
+def _delta(store, baseline, tip):
+    return _main_changes(
         _git(store, 'diff-tree', '-r', '--raw', '-z', '--no-commit-id', '--no-renames',
              '--no-abbrev', baseline, tip, '--', *TRUSTED_FILES, *TRUSTED_DIRS, 'notes/'))
 
+
+def _snapshot(store, checkpoint, fetched, remaining, changes, paths):
+    present = _present(store, checkpoint, paths)
+    _verify_blobs(store, changes, present)
+    return MainSnapshot(checkpoint, fetched, remaining, changes, present)
+
+
+def _present(store, tip, paths):
     current = {}
     # Seed notes that predate this watcher (or the research-note cutover), without resetting the Git cursor.
     raw = _git(store, 'ls-tree', '-r', '-z', '--full-tree', tip, '--', *sorted(paths), 'notes/')
@@ -208,13 +264,16 @@ def main_snapshot(store: Path, previous: str | None, paths: set[str]) -> tuple[s
             if kind != b'blob' or not _sha(blob):
                 raise SourceError('invalid watched blob identity')
             current[path] = blob
+    return current
+
+
+def _verify_blobs(store, changes, current):
     blobs = sorted(set(current.values()).union(row['blob'] for row in changes if row['blob']))
     if blobs:
         batch = ''.join(f'{blob}\n' for blob in blobs).encode('ascii')
         found = _git(store, 'cat-file', '--batch-check=%(objectname) %(objecttype)', stdin=batch)
         if found != ''.join(f'{blob} blob\n' for blob in blobs).encode('ascii'):
             raise SourceError('accepted tree references missing or invalid blobs')
-    return tip, changes, current
 
 
 class _PRFailure(Exception):

@@ -16,11 +16,12 @@ from frontier_hub import snapshot as hub_snapshot
 from frontier_structure import STRUCTURE_SCHEMA, link_card, page as structure_page
 from brief import UUID
 from frontier_resume import DISPOSITIONS, resume as resume_frontier, review as review_alert
-from frontier_catalog import build as build_catalog, git_history, query as query_catalog
+from frontier_catalog import ACCEPTED_REF, build as build_catalog, git_history, query as query_catalog
 
 WORK = Path(__file__).resolve().parent / '.workdir'
 DEFAULT = WORK / 'frontier'
 POLL = 180
+CATCH_UP_POLL = 5
 WAKE_GAP = 300
 WAKE_BUDGET = 24  # Leave room below omp's 30 service notices per launch.
 ADVISORY_POLL = 600
@@ -103,6 +104,68 @@ def watched_proofs(db):
     return {json.loads(row['data'])['number']: row['path'] for row in rows}
 
 
+def _advance_ref(store, tip):
+    refs = sources._git(store, 'for-each-ref', '--format=%(objectname) %(refname)', ACCEPTED_REF)
+    current = next((sha for sha, name in (row.split() for row in refs.decode('ascii').splitlines())
+                    if name == ACCEPTED_REF), '0' * 40)
+    if current == tip:
+        return
+    if current != '0' * 40:
+        try:
+            sources._git(store, 'merge-base', '--is-ancestor', current, tip)
+        except sources.SourceError:
+            # A crash can leave the verified Git ref ahead of the journal.
+            # Replay the missing checkpoint without moving that ref backwards.
+            sources._git(store, 'merge-base', '--is-ancestor', tip, current)
+            return
+    sources._git(store, 'update-ref', ACCEPTED_REF, tip, current)
+
+
+def _collect_accepted(root, previous, paths, baseline, indexed, now):
+    store = root / 'main.git'
+    progress = {'tip': previous, 'attempt': now, 'checkpoints': 0, 'changes': 0}
+    try:
+        for snapshot in sources.main_snapshots(store, previous, paths):
+            tip = snapshot.tip
+            _advance_ref(store, tip)
+            progress = {'status': 'catching-up' if snapshot.remaining else 'current',
+                        'attempt': now, 'tip': tip, 'fetched_tip': snapshot.fetched,
+                        'remaining_first_parent': snapshot.remaining,
+                        'checkpoints': progress['checkpoints'] + int(tip != previous),
+                        'changes': progress['changes'] + len(snapshot.changes)}
+            with journal(root, write=True) as db:
+                for change in snapshot.changes:
+                    path = change['path']
+                    data = {**change, 'tip': tip, 'baseline': previous is None}
+                    if sources.is_research_note(path):
+                        data['artifact'] = 'research-note'
+                    observe(db, 'accepted', path, path, data, now)
+                for path, blob in snapshot.present.items():
+                    old = db.execute("SELECT data FROM item WHERE kind='accepted' AND item_key=? AND current=1",
+                                     (path,)).fetchone()
+                    if not old or json.loads(old['data']).get('blob') != blob:
+                        data = {'path': path, 'blob': blob, 'tip': tip, 'change': 'present', 'baseline': True}
+                        if sources.is_research_note(path):
+                            data['artifact'] = 'research-note'
+                        observe(db, 'accepted', path, path, data, now)
+                put(db, 'accepted_tip', tip)
+                put(db, 'accepted_source', progress)
+            previous = tip
+            if baseline and (indexed.get('pin') != tip or indexed.get('status') != 'current'):
+                try:
+                    indexed = {**build_catalog(root, tip), 'status': 'current'}
+                except (sources.SourceError, OSError, sqlite3.Error, ValueError):
+                    indexed = {**indexed, 'status': 'stale', 'attempted_pin': tip}
+                with journal(root, write=True) as db:
+                    put(db, 'catalog_source', indexed)
+    except (sources.SourceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, sources.SourceError) else 'accepted checkpoint operation failed'
+        progress = {**progress, 'status': 'stale', 'tip': previous, 'reason': reason}
+        with journal(root, write=True) as db:
+            put(db, 'accepted_source', progress)
+    return progress
+
+
 def scan(root):
     now = int(time.time())
     with journal(root, write=True) as db:
@@ -119,40 +182,7 @@ def scan(root):
         indexed = get(db, 'catalog_source', {})
         retry_at = max(advisory.get('retry_at') or 0, advisory.get('attempt', -ADVISORY_POLL) + ADVISORY_POLL)
     # No SQLite write lock while fetching; Main can review or acknowledge in parallel.
-    try:
-        tip, changes, present = sources.main_snapshot(root / 'main.git', previous, paths)
-        sources._git(root / 'main.git', 'update-ref', 'refs/frontier/accepted-main', tip)
-    except (sources.SourceError, OSError, ValueError, subprocess.SubprocessError):
-        with journal(root, write=True) as db:
-            put(db, 'accepted_source', {'status': 'stale', 'attempt': now, 'tip': previous})
-    else:
-        with journal(root, write=True) as db:
-            for change in changes:
-                path = change['path']
-                data = {**change, 'tip': tip, 'baseline': previous is None}
-                if sources.is_research_note(path):
-                    data['artifact'] = 'research-note'
-                observe(db, 'accepted', path, path, data, now)
-            for path, blob in present.items():
-                old = db.execute("SELECT data FROM item WHERE kind='accepted' AND item_key=? AND current=1",
-                                 (path,)).fetchone()
-                # Stable tip advances alone are not new observations.
-                if (not old or json.loads(old['data']).get('blob') != blob):
-                    data = {'path': path, 'blob': blob, 'tip': tip, 'change': 'present', 'baseline': True}
-                    if sources.is_research_note(path):
-                        data['artifact'] = 'research-note'
-                    observe(db, 'accepted', path, path, data, now)
-            put(db, 'accepted_tip', tip)
-            put(db, 'accepted_source', {'status': 'current', 'attempt': now, 'tip': tip})
-        if baseline and (indexed.get('pin') != tip or indexed.get('status') != 'current'):
-            try:
-                built = build_catalog(root, tip)
-            except (sources.SourceError, OSError, sqlite3.Error, ValueError):
-                built = {**indexed, 'status': 'stale', 'attempted_pin': tip}
-            else:
-                built['status'] = 'current'
-            with journal(root, write=True) as db:
-                put(db, 'catalog_source', built)
+    accepted = _collect_accepted(root, previous, paths, baseline, indexed, now)
     if not retry_at or now >= retry_at:
         try:
             rows, info = sources.pr_snapshot(paths, tracked)
@@ -171,6 +201,7 @@ def scan(root):
                 resource = row['resource']
                 observe(db, 'hub', resource, resource, row, now)
             put(db, 'hub_source', {**info, 'attempt': now})
+    return accepted
 
 
 def _has_cards(db):
@@ -367,10 +398,15 @@ def run(root, *, watch):
         with journal(root, write=True) as db:
             put(db, 'wake', {'generation': uuid4().hex[:12], 'count': 0, 'high': 0, 'at': 0})
         print('frontier ready', flush=True)
+        prior = None
         while True:
-            scan(root)
+            accepted = scan(root)
             announce(root)
-            time.sleep(POLL)
+            status = accepted['status']
+            if status == 'catching-up' or status != prior:
+                print(f'frontier accepted {encode(accepted)}', flush=True)
+            prior = status
+            time.sleep(CATCH_UP_POLL if status == 'catching-up' else POLL)
 
 
 def main():

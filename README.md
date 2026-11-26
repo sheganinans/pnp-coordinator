@@ -183,6 +183,10 @@ The same watcher tracks published top-level `notes/*.md` by Git pin and blob (`f
 2. Use the isolated frontier operator below and load `%load frontier_tools.py` in its Python eval. Run one native bootstrap analyst job with the pin, actual catalog counts and representative reviewed excerpts. The original core was synthesized with `openai-codex/gpt-6-luna`; do not confuse that historical run with the live Sol role. Use bounded catalog/notes pages and optional independent specialists to cover broad work. Distinguish reviewed, sampled and unavailable families. Cite exact pin/path/blob and contributor where corroborated.
 3. Review the result against its sources. Save the main map and focused family notes with `python3 frontier.py record TITLE FILE --core --source SHA:PROOF_PATH` (repeat `--source` or `--observation SEQ`, up to eight total). Then `python3 frontier.py bootstrap --caught-up` marks that indexed pin reviewed. Live collection and proof dispatch need not wait, but keep post-pin analysis queued until the baseline synthesis is reviewed. Go through the pending post-pin inbox before declaring the incremental handoff caught up. Record later changes without `--core`: the core stays browsable as a pinned baseline, and accepted inventory snapshots track new main pins without overwriting older ones.
 
+If the accepted collector falls behind, it fetches once per scan and walks forward in first-parent batches (up to 128 commits and 512 changed paths per checkpoint, eight checkpoints per scan). An oversized batch is shortened, not skipped. Each checkpoint retains its net path changes, exact Git identities, and a catalog snapshot. A failed batch leaves the last verified checkpoint intact and reports a reason; it never advances past the failure or resets history.
+
+Read `frontier.py status` or `resume`: `accepted.status` is `catching-up` until the verified `tip` reaches `fetched_tip`; `remaining_first_parent`, `checkpoints`, and `changes` show progress. The watcher pauses five seconds between bounded catch-up scans, then returns to its normal cadence. `catalog.pin` is the last successfully indexed checkpoint, not necessarily the fetched tip. Consider accepted ingest caught up only when accepted is `current` and the current catalog pin matches its `tip`. PR and hub sampling retain their independent cadences.
+
 ### Live watch and agent handoff
 
 Only start when authorized. Adopt the actual `proc://pnp-frontier` service when healthy; inspect it before starting because reusing a live name replaces the process. The collector has its own bare Git store, public read-only HTTP, and no desk or model operations. Use the native omp service:
@@ -193,7 +197,7 @@ Only start when authorized. Adopt the actual `proc://pnp-frontier` service when 
   "command": "exec python3 -u frontier.py watch",
   "pty": false,
   "ready": {"log": "^frontier ready$", "timeout": 15},
-  "notify": "^frontier (wake|budget) "
+  "notify": "^frontier (wake|budget|accepted) "
 }
 ```
 

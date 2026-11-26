@@ -201,6 +201,51 @@ class FrontierReplay(unittest.TestCase):
         self.assertEqual(current, accepted)
         self.assert_identity(original, current=False, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
 
+    def test_backlog_advances_through_exact_catalog_checkpoints(self):
+        def proof(path, proposition):
+            return f'theorem {Path(path).stem} : {proposition} := by trivial\n'.encode()
+
+        alpha = proof(ALPHA, 'True')
+        beta = proof(BETA, 'True')
+        cut = proof(CUT, 'True')
+        value = proof(VALUE_CUT, 'True')
+        self.commit({ALPHA: alpha})
+        self.scan()
+        self.command('bootstrap')
+
+        pin_a, blobs_a = self.commit({ALPHA: proof(ALPHA, '1 = 1'), BETA: beta})
+        pin_b, blobs_b = self.commit({ALPHA: proof(ALPHA, '2 = 2'), BETA: beta, CUT: cut})
+        pin_c, _ = self.commit({ALPHA: proof(ALPHA, '2 = 2'), BETA: beta, CUT: cut,
+                                VALUE_CUT: value})
+        final, _ = self.commit({ALPHA: proof(ALPHA, '2 = 2'), CUT: cut, VALUE_CUT: value})
+        # Model interruption after recording the verified Git ref but before
+        # the journal advances. Replaying older slices must not rewind it.
+        self.git('update-ref', 'refs/frontier/accepted-main', pin_c)
+        with patch.multiple(sources, MAIN_BATCH_COMMITS=4, MAIN_BATCHES_PER_SCAN=2,
+                            MAIN_CHANGE_LIMIT=2):
+            partial = self.scan()
+            self.assert_identity(partial['accepted'], status='catching-up', tip=pin_b,
+                                 fetched_tip=final, remaining_first_parent=2, checkpoints=2)
+            self.assert_identity(partial['catalog'], status='current', pin=pin_b)
+            self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), pin_c)
+            historical = frontier.lookup(self.root, 'catalog', 'L-meta-101', pin=pin_a)
+            self.assertEqual(historical['rows'][0]['blob'], blobs_a[ALPHA])
+            latest = frontier.lookup(self.root, 'catalog', 'L-meta-101')
+            self.assertEqual(latest['rows'][0]['blob'], blobs_b[ALPHA])
+
+            complete = self.scan()
+            self.assert_identity(complete['accepted'], status='current', tip=final,
+                                 fetched_tip=final, remaining_first_parent=0)
+            self.assert_identity(complete['catalog'], status='current', pin=final)
+            self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), final)
+            current = frontier.lookup(self.root, 'catalog', 'L-meta-102')['rows']
+            self.assertEqual([row['path'] for row in current], [CUT])
+            historical = frontier.lookup(self.root, 'catalog', 'L-meta-102', pin=pin_b)['rows']
+            self.assertEqual({row['path']: row['blob'] for row in historical},
+                             {BETA: blobs_b[BETA], CUT: blobs_b[CUT]})
+            history = frontier.lookup(self.root, 'history', 'L-meta-101')['observations']
+            self.assertEqual([row['tip'] for row in history[:2]], [pin_b, pin_a])
+
     def test_only_sol_lookup_can_read_prepared_grant_fields(self):
         pin, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
         with frontier.journal(self.root, write=True):
