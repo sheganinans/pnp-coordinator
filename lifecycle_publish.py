@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
 import desk
@@ -27,6 +28,7 @@ FORK = f'{OWNER}/pequalnp-proofs'
 FORK_SSH = f'ssh://git@ssh.github.com:443/{FORK}.git'
 UPSTREAM = f'https://github.com/{REPO}.git'
 UPSTREAM_REF = 'refs/remotes/upstream/main'
+CACHE_REF = 'refs/heads/main'
 NOREPLY = '2146203+sheganinans@users.noreply.github.com'
 SHA = re.compile(r'[a-f0-9]{40}')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
@@ -255,6 +257,59 @@ def _sandbox_runtime(work):
     return bwrap, runtime
 
 
+def _accepted_objects(work, base):
+    """Keep one accepted-only object store; staged repositories never write to it."""
+    cache = work / 'verifier-objects.git'
+    with (work / 'verifier-objects.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not cache.exists() and not cache.is_symlink():
+            with tempfile.TemporaryDirectory(prefix='verifier-objects.', dir=work) as tmp:
+                seed = Path(tmp) / 'repo'
+                seed.mkdir()
+                _git(seed, 'init', '--bare', '--quiet', '--object-format=sha1', '--template=')
+                seed.rename(cache)
+        objects = cache / 'objects'
+        _require(cache.resolve(strict=True) == cache and
+                 all(p.is_file() and not p.is_symlink() for p in (cache / 'HEAD', cache / 'config')) and
+                 all(p.is_dir() and not p.is_symlink() for p in (objects, objects / 'info', objects / 'pack')) and
+                 not any(os.path.lexists(objects / 'info' / name) for name in ('alternates', 'http-alternates')),
+                 'verifier object cache is not an independent accepted store')
+        head = _digest(_git(base, 'rev-parse', '--verify', UPSTREAM_REF))
+        if _git(cache, 'for-each-ref', '--format=%(objectname)', CACHE_REF) != (head + '\n').encode():
+            _git(cache, '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+                 'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance',
+                 str(base), f'{UPSTREAM_REF}:{CACHE_REF}', deadline=GIT_FETCH)
+            head = _digest(_git(cache, 'rev-parse', '--verify', CACHE_REF))
+    return objects, head
+
+
+def _defs_backing(base, backing):
+    """Link only trusted Defs build outputs; Bubblewrap gives each check private writes."""
+    build = base / 'lean/.lake/build'
+    for rel in ('ir/PEqualNP', 'lib/lean/PEqualNP'):
+        source, target = build / rel, backing / rel
+        target.mkdir(parents=True)
+        if not source.is_dir():
+            continue
+        _require(source.resolve(strict=True) == source, 'trusted Defs build outputs are redirected')
+        for entry in source.iterdir():
+            if entry.name == 'Defs':
+                _require(entry.is_dir() and not entry.is_symlink(), 'invalid trusted Defs build directory')
+                for parent, dirs, files in os.walk(entry):
+                    parent = Path(parent)
+                    _require(not any((parent / name).is_symlink() for name in dirs),
+                             'trusted Defs build directory is redirected')
+                    dest = target / parent.relative_to(source)
+                    dest.mkdir()
+                    for name in files:
+                        artifact = parent / name
+                        _require(stat.S_ISREG(artifact.lstat().st_mode), 'invalid trusted Defs artifact')
+                        os.link(artifact, dest / name, follow_symlinks=False)
+            elif entry.name.startswith('Defs.'):
+                _require(stat.S_ISREG(entry.lstat().st_mode), 'invalid trusted Defs artifact')
+                os.link(entry, target / entry.name, follow_symlinks=False)
+
+
 def _prepare(work, attempt, job, gap, runtime):
     base = _base(work)
     pin = _sha(job['base'])
@@ -263,14 +318,11 @@ def _prepare(work, attempt, job, gap, runtime):
     tree = attempt / 'tree'
     tree.mkdir(mode=0o700)
     _git(tree, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1')
-    # Fetch once from a local path. Only public accepted ancestry is copied, never worktree refs,
-    # private candidate objects, host repository config or the worktree registry.
-    _git(tree, '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', 'fetch', '--no-tags',
-         '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-gc', str(base),
-         f'{UPSTREAM_REF}:{UPSTREAM_REF}', deadline=GIT_FETCH)
+    objects, accepted = _accepted_objects(work, base)
+    (tree / '.git/objects/info/alternates').write_text(str(objects) + '\n')
+    _git(tree, 'update-ref', UPSTREAM_REF, accepted)
     _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
-    accepted = _digest(_git(tree, 'rev-parse', '--verify', UPSTREAM_REF))
     if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
@@ -318,7 +370,7 @@ def _prepare(work, attempt, job, gap, runtime):
     return verifier, tree, meta, receipt
 
 
-def _sandbox(work, bwrap, runtime, tree, meta, receipt):
+def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
@@ -331,9 +383,12 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt):
             '--new-session', '--clearenv',
             '--ro-bind', STORE, STORE, '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--dir', '/tmp/home',
             '--tmpfs', work, '--ro-bind', base, base, '--ro-bind', meta, base / '.git',
+            '--tmpfs', base / 'lean/.lake', '--remount-ro', base / 'lean/.lake',
+            '--ro-bind', work / 'verifier-objects.git/objects', work / 'verifier-objects.git/objects',
             '--ro-bind', runtime, runtime,
             '--ro-bind', tree, judge, '--bind', tree / 'lean/.lake', judge / 'lean/.lake',
             '--ro-bind', receipt, synthetic]
+    argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
     for name in ('check.py', 'brief.py', 'proof.sh'):
@@ -385,10 +440,21 @@ def verify(work, job, stage):
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
+            start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
             desk._guard_stop(work)
-            result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt), 'isolated checker', {},
-                           deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt)
+            with tempfile.TemporaryDirectory(prefix='defs.', dir=attempt) as tmp:
+                backing = Path(tmp)
+                _defs_backing(_base(work), backing)
+                staged = time.monotonic()
+                try:
+                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
+                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt)
+                finally:
+                    _save_json(attempt / 'check-timings.json', {
+                        'staging_s': round(staged - start, 3),
+                        'sandbox_s': round(time.monotonic() - staged, 3),
+                    })
         code, output, stderr = result
         log = _safe_log(stderr, work)
         _save(log_path, log.encode())

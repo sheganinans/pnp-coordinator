@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+from threading import Barrier, Event
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -131,6 +132,43 @@ class Lifecycle(unittest.TestCase):
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
         return runner, calls, lease, cap
+
+    def test_two_queued_checks_overlap_and_leave_publication_free(self):
+        caps = {}
+        for n, gap in enumerate((GAP, "L-meta-43", "L-meta-44"), 1):
+            lease, _ = self.grant(n, gap)
+            run = self.run_dir(gap)
+            caps[gap] = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
+            self.ack(gap)
+            self.write_candidate(run)
+            self.submit(caps[gap])
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        prior = "L-meta-44"
+        ready = {"git_blob": "f" * 40}
+        self.assertTrue(self.transition(next(j for j in self.jobs() if j["gap"] == prior), "checking"))
+        self.assertTrue(self.transition(next(j for j in self.jobs() if j["gap"] == prior), "ready", ready=ready))
+
+        both = Barrier(2, timeout=5)
+        published = Event()
+        calls = Mock(spec=publisher)
+
+        def verify(*_):
+            both.wait()
+            if not published.wait(5):
+                raise TimeoutError("publication was blocked by checks")
+            return ready
+
+        calls.verify.side_effect = verify
+        calls.make_commit.return_value = "b" * 40
+        calls.push.side_effect = lambda *_: published.set()
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        with patch("lifecycle_runner.time.sleep", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                runner.run(2)
+        self.assertEqual({gap: self.inspect(cap)["phase"] for gap, cap in caps.items()},
+                         {GAP: "ready", "L-meta-43": "ready", prior: "pushed"})
+        self.assertEqual(calls.verify.call_count, 2)
 
     def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):
         runner, calls, lease, cap = self.ready_runner()

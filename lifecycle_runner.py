@@ -15,6 +15,7 @@ import lifecycle_publish as publisher
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
+CHECK_SLOTS = 2
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
 PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
 UNCERTAIN = ('push_pending', 'pr_pending')
@@ -245,38 +246,44 @@ class Runner:
             desk.require(self.change(job, 'blocked', message=disposition + evidence),
                          'exact run changed during reconciliation')
 
-    def run(self):
+    def run(self, check_slots=CHECK_SLOTS):
         with desk._desk_lock(self.work, 'lifecycle.lock', 'another lifecycle runner is active'):
-            with ThreadPoolExecutor(2) as pool:
-                checking = publication = None
+            with ThreadPoolExecutor(check_slots + 1) as pool:
+                checking = {}
+                publication = None
                 recovery = {}
                 previous_stop = None
                 decoder = ('queued', 'checking')
-                print('lifecycle ready', flush=True)
+                print(f'lifecycle ready ({check_slots} check slots)', flush=True)
                 while True:
+                    for lease, future in tuple(checking.items()):
+                        if future.done():
+                            future.result()
+                            del checking[lease]
+                    if publication is not None and publication.done():
+                        publication.result()
+                        publication = None
+                    # Read after reaping so a completed check cannot be relaunched
+                    # from a snapshot taken before its final journal transition.
                     now = self.clock()
                     jobs = lifecycle.jobs(self.work, now=now)
                     active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
                     recovery = {key: until for key, until in recovery.items() if key in active}
-                    if checking is not None and checking.done():
-                        checking.result()
-                        checking = None
-                    if publication is not None and publication.done():
-                        publication.result()
-                        publication = None
                     stopped = desk.status(self.work, now)['upstream_stop'] if jobs else None
                     if stopped and stopped != previous_stop:
                         desk._observe_stop(self.work)
                     previous_stop = stopped
-                    if checking is None and not stopped:
-                        job = next((job for job in jobs if job['phase'] in decoder), None)
-                        if job is not None:
-                            checking = pool.submit(self.verify, job)
+                    if not stopped:
+                        for job in jobs:
+                            if len(checking) == check_slots:
+                                break
+                            if job['phase'] in decoder and job['lease'] not in checking:
+                                checking[job['lease']] = pool.submit(self.verify, job)
                     if publication is None:
                         job = None
                         if not stopped:
                             job = next((job for job in jobs if job['phase'] not in (*decoder, *UNCERTAIN)
-                                        and not self._parked(job)), None)
+                                        and job['lease'] not in checking and not self._parked(job)), None)
                         if job is None:
                             job = next((job for job in jobs if job['phase'] in UNCERTAIN and
                                         recovery.get(job['lease'], 0) <= now), None)
@@ -290,7 +297,9 @@ class Runner:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
-    sub.add_parser('run', help='process queued completions under current authority')
+    run = sub.add_parser('run', help='process queued completions under current authority')
+    run.add_argument('--check-slots', type=int, choices=range(1, desk.CAPACITY + 1), default=CHECK_SLOTS,
+                     help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
     sub.add_parser('status', help='inspect recent redacted runs and phase timings')
     retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
     retry.add_argument('run', type=Path)
@@ -311,7 +320,7 @@ def main():
             runner.resolve_no_effect(args.run.absolute(), args.evidence)
             return
         desk.authority(desk.WORK)
-        runner.run()
+        runner.run(args.check_slots)
     except LOCAL_FAILURE as exc:
         p.exit(1, f'lifecycle stopped: {exc}\n')
 
