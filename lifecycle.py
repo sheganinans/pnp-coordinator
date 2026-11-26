@@ -318,6 +318,51 @@ def inspect(work, capability, now=None):
         return _status(_known(db, cap_hash), _now(now))
 
 
+def _helper_target(work, db, row, now):
+    if (row is None or row["phase"] not in LEAD_PHASES or desk._latched_stop(db)
+            or not _live_worker(row, now, _authorization(work))):
+        return None
+    receipt = _posted(row)
+    gap = receipt["gap"]
+    if (gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
+            and receipt.get("shard") is None and receipt.get("shards") is None):
+        return gap
+    return None
+
+
+def helper_route_is_current(work, run, revision, *, now=None):
+    """Check an exact lead run and revision without revealing the lease or holding its writer."""
+    with _reader(work) as db:
+        row = (db.execute(SELECT_JOB + " WHERE j.run=? AND j.revision=?", (str(run), revision)).fetchone()
+               if _has_table(db) else None)
+        return row is not None and _helper_target(work, db, row, _now(now)) is not None
+
+
+def helper_assist(work, capability, premise=None, *, now=None):
+    """Optional near-PR help scoped to a live lead. Never changes proof or desk phase."""
+    import opportunity_explore
+
+    with _reader(work) as db:
+        row = _known(db, _cap_hash(capability))
+        current = _now(now)
+        posted = _helper_target(work, db, row, current)
+        if posted is None:
+            return {"state": "unavailable"}
+        run, revision, gap = row["run"], row["revision"], row["gap"]
+    if premise is None:
+        result = opportunity_explore.held_status(work, run=run, revision=revision)
+        if result["state"] == "idle":
+            prior = opportunity_explore.reusable_for(work, gap=gap, binding=desk.target_binding(posted))
+            if prior is not None:
+                return {"state": "reusable", **prior}
+        return result
+    return opportunity_explore.enqueue_held(work, gap=gap, run=run, revision=revision, now=current, premise={
+        "finding": premise,
+        "first_check": "Give the smallest local proof replay for the standalone premise.",
+        "limits": "Report only the reusable helper; do not assert the assigned theorem or checker verdict.",
+    })
+
+
 def inventory(work, now=None):
     """List recent redacted runs and the lifecycle timings recorded by Main."""
     with _reader(work) as db:

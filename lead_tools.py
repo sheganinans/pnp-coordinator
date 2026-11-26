@@ -9,7 +9,7 @@ import lifecycle as _lead_jobs
 _mounted_leads = {}
 
 
-def mount_lead(run, *, work=_lead_desk.WORK):
+def mount_lead(run, *, work=_lead_desk.WORK, assistance=False):
     """Bind an opaque native tool name to one prepared run; never pass its token."""
     run = _LeadPath(run).absolute()
     key = (work, run)
@@ -31,12 +31,21 @@ def mount_lead(run, *, work=_lead_desk.WORK):
                 return _lead_jobs.finish(work, token, reason, evidence)
             if action == 'submit' and not (reason or evidence):
                 return _lead_jobs.submit(work, token, filename, sha256)
-            return {'error': 'Use status, finish(reason,evidence), or submit(filename,sha256).'}
+            if assistance:
+                if action == 'assist' and evidence and not (reason or filename or sha256):
+                    return _lead_jobs.helper_assist(work, token, evidence)
+                if action == 'assist_status' and not (reason or evidence or filename or sha256):
+                    return _lead_jobs.helper_assist(work, token)
+            return {'error': 'Use one of the actions in this exact-run tool description.'}
         except (_lead_desk.DeskError, ValueError) as exc:
             return {'error': str(exc)}
         except (OSError, _lead_sqlite.Error):
             return {'error': 'Local completion state or candidate could not be read; inform Main.'}
 
-    tool(complete, name=name, description=complete.__doc__)  # type: ignore[name-defined]
+    description = complete.__doc__ or ''
+    if assistance:
+        description += ('\nassist: evidence = standalone helper premise for a complete or imminently PR-ready proof.'
+                        '\nassist_status: read this exact run/revision help or matching reusable work; never wait to submit.')
+    tool(complete, name=name, description=description)  # type: ignore[name-defined]
     _mounted_leads[key] = name
     return name

@@ -9,8 +9,10 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import desk
+import desk_opportunities
 import frontier
 import lifecycle
 import opportunity_explore as explore
@@ -22,11 +24,34 @@ NEXT_SESSION = 'main-restarted'
 CAPSULE = 'Public reduction question: ∃ x, P x\n\tCompare the induction hypotheses.'
 REPORT = {'disposition': 'promising', 'finding': 'The induction parameter may transfer.',
           'first_check': 'Compare the quantified bounds.', 'limits': 'No proof or lease established.'}
+PREMISE = {'finding': 'For finite α, a strict subset has smaller cardinality.',
+           'first_check': 'Try the statement for Fin 2.', 'limits': 'Finite types with decidable equality.'}
+PREMISE_CAPSULE = json.dumps(PREMISE, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+# Exact schema and enqueue SQL from the still-running pre-execution watcher.
+_OLD_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS opportunity_explore (
+    id INTEGER PRIMARY KEY, gap TEXT NOT NULL, key TEXT NOT NULL UNIQUE,
+    capsule TEXT NOT NULL, queued_at REAL NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('queued','invoking','running','completed','failed','cancelled','resolved','withdrawn')),
+    session TEXT, claimed_at REAL, job TEXT, agent TEXT, recorded_at REAL,
+    settled_at REAL, report TEXT, reason TEXT,
+    UNIQUE(session,job),
+    CHECK((session IS NULL) = (phase IN ('queued','withdrawn'))),
+    CHECK((session IS NULL) = (claimed_at IS NULL)),
+    CHECK((job IS NULL) = (agent IS NULL)),
+    CHECK((job IS NULL) = (recorded_at IS NULL)),
+    CHECK(phase='resolved' OR (job IS NULL) = (phase IN ('queued','invoking','withdrawn'))),
+    CHECK((settled_at IS NOT NULL) = (phase IN ('completed','failed','cancelled','resolved','withdrawn'))),
+    CHECK(report IS NULL OR phase IN ('completed','failed','cancelled')),
+    CHECK((reason IS NOT NULL) = (phase IN ('resolved','withdrawn'))));
+CREATE INDEX IF NOT EXISTS opportunity_explore_open ON opportunity_explore(phase,id)
+ WHERE phase IN ('queued','invoking','running');
+'''
 
 
 class ExplorationJournal(unittest.TestCase):
     def setUp(self):
-        scratch = frontier.WORK / 'verify' / 'opportunity-exploration' / 'journal'
+        scratch = frontier.WORK / 'verify' / 'opportunity-execution' / 'ledger'
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         fixture = TemporaryDirectory(prefix='journal-test.', dir=scratch)
         self.addCleanup(fixture.cleanup)
@@ -36,6 +61,35 @@ class ExplorationJournal(unittest.TestCase):
     def enqueue(self, evidence, capsule=CAPSULE, *, gap=GAP):
         key = sha256(f'{gap}\0{evidence}'.encode()).hexdigest()
         return explore.enqueue(self.root, gap=gap, key=key, capsule=capsule)
+
+    def held(self, name, *, revision=0, premise=PREMISE, now=None):
+        return explore.enqueue_held(self.work, gap=GAP, run=self.run_path(name), revision=revision,
+                                    premise=premise, now=now)
+
+    def run_path(self, name):
+        return self.work.resolve() / 'runs' / name
+
+    def status(self, name, revision=0):
+        return explore.held_status(self.work, run=self.run_path(name), revision=revision)
+
+    def scout_report(self, evidence, *, report=REPORT, capsule=CAPSULE, outcome='completed'):
+        self.assertTrue(self.enqueue(evidence, capsule))
+        ident = explore.claim(self.root, SESSION)['id']
+        job = f'scout-job-{ident}'
+        self.cli('record', SESSION, ident, job, 'Scout')
+        self.assertEqual(self.cli('settle', SESSION, ident, job, outcome, stdin=json.dumps(report).encode()),
+                         {'state': outcome})
+        return ident
+
+    def clear_fences(self, current=None, *, blobs=None):
+        accepted = desk.upstream.Accepted('a' * 40, False)
+        accepted_patch = patch.object(explore, '_accepted_for_claim', return_value=accepted)
+        blob_patch = patch.object(desk.upstream, 'pinned_proof_blobs', return_value=blobs or {})
+        route_patch = patch.object(lifecycle, 'helper_route_is_current', side_effect=current,
+                                   return_value=True)
+        for change in (accepted_patch, blob_patch, route_patch):
+            change.start()
+            self.addCleanup(change.stop)
 
     def cli(self, *args, stdin=b'', code=0) -> dict:
         out, err = StringIO(), StringIO()
@@ -115,7 +169,7 @@ class ExplorationJournal(unittest.TestCase):
         self.assertFalse(self.enqueue('one', 'Altered capsule for same mathematical evidence.'))
         self.assertEqual(self.cli('inbox'), before)
         self.assertEqual(before['active_ids'], [other])
-        item = before['items'][1]
+        item = next(row for row in before['items'] if row['id'] == ident)
         self.assertEqual((item['phase'], item['session'], item['job'], item['agent']),
                          ('completed', SESSION, 'job-1', 'Researcher1'))
         self.assertEqual((item['capsule'], item['report']), (CAPSULE, REPORT))
@@ -123,8 +177,10 @@ class ExplorationJournal(unittest.TestCase):
         for stamp in ('queued_at', 'claimed_at', 'recorded_at', 'settled_at'):
             self.assertIsInstance(item[stamp], float)
         first_page = self.cli('inbox', '--limit', 1)
-        self.assertEqual(first_page['next_before'], other)
-        self.assertEqual(self.cli('inbox', '--before', other)['items'], [item])
+        newest, *older = before['items']
+        self.assertEqual((newest['lane'], newest['parent_id']), ('execute', ident))
+        self.assertEqual(first_page['next_before'], newest['id'])
+        self.assertEqual(self.cli('inbox', '--before', newest['id'])['items'], older)
         self.assertFalse((self.work / 'desk').exists())
 
     def test_reject_unsafe_capsules_reports_and_operator_reason_without_echo(self):
@@ -255,6 +311,233 @@ class ExplorationJournal(unittest.TestCase):
         self.assertEqual(self.cli('claim', SESSION), idle)
         local = self.cli('inbox')['items'][0]
         self.assertEqual((local['phase'], local['reason']), ('withdrawn', 'locally-checked'))
+
+    def test_live_old_watcher_excludes_executor_backlog_during_migration(self):
+        with frontier.journal(self.root, write=True) as db:
+            db.executescript(_OLD_SCHEMA)
+
+        def old_enqueue(n):
+            gap = f'L-meta-{n + 6000}'
+            key = sha256(f'old exact evidence {n}'.encode()).hexdigest()
+            with frontier.journal(self.root, write=True) as db:
+                db.execute('BEGIN IMMEDIATE')
+                return db.execute('''
+                    INSERT INTO opportunity_explore(gap,key,capsule,queued_at,phase)
+                    SELECT ?,?,?,?,'queued'
+                     WHERE (SELECT count(*) FROM opportunity_explore WHERE phase='queued') < ?
+                    ON CONFLICT(key) DO NOTHING
+                ''', (gap, key, CAPSULE, float(n), 16)).rowcount
+
+        self.assertEqual(old_enqueue(0), 1)
+        self.assertEqual(self.status('unissued'), {'state': 'idle'})
+        self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 0)
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            writes = [(workers.submit(self.held, f'run-{n}'), workers.submit(old_enqueue, n))
+                      for n in range(1, 18)]
+            self.assertEqual(sum(watcher.result() for _, watcher in writes), 15)
+            self.assertEqual(len({held.result()['id'] for held, _ in writes}), 17)
+        lanes = self.cli('inbox')['lanes']
+        self.assertEqual((lanes['scout']['queued'], lanes['execute']['queued']), (16, 17))
+        self.assertEqual(explore.claim(self.root, SESSION), {'state': 'invoking', 'id': 1, 'capsule': CAPSULE})
+        self.assertTrue(self.enqueue('new producer after migration'))
+        self.assertEqual(old_enqueue(90), 0)
+
+    def test_completed_promising_scout_hands_off_only_three_standalone_fields_once(self):
+        self.clear_fences()
+        scout = json.dumps({'public_proposition': 'theorem specialGoal : F 4 = 9',
+                            'accepted_shapes': [{'path': 'lean/Special.lean'}],
+                            'target_binding': {'statement_sha256': 'a' * 64}, 'gap': GAP})
+        report = {'disposition': 'promising', **PREMISE}
+        parent = self.scout_report('promising', report=report, capsule=scout)
+        replay = json.dumps(report, indent=2).encode()
+        self.assertEqual(self.cli('settle', SESSION, parent, f'scout-job-{parent}', 'completed', stdin=replay),
+                         {'state': 'completed'})
+        self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 1)
+        job = self.cli('claim', SESSION, '--lane', 'execute')
+        ident = job['id']
+        self.assertNotEqual(parent, ident)
+        self.assertEqual(job, {'state': 'invoking', 'id': ident,
+                               'capsule': PREMISE_CAPSULE})
+        self.cli('record', SESSION, ident, f'scout-job-{parent}', 'Executor', code=2)
+        self.cli('record', SESSION, ident, 'execute-job', 'Executor')
+        self.assertEqual(self.cli('settle', SESSION, ident, 'execute-job', 'completed', stdin=replay),
+                         {'state': 'completed'})
+        self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})
+        receipt = next(item for item in self.cli('inbox')['items'] if item['id'] == ident)
+        self.assertEqual((receipt['lane'], receipt['parent_id'], receipt['origin'], receipt['outcome']),
+                         ('execute', parent, 'scout-report', 'completed'))
+        self.assertEqual(receipt['report'], report)
+        self.assertEqual(explore.previous_outcome(self.root, GAP)['attempt'], parent)
+
+    def test_reusable_read_matches_exact_posted_context_and_excludes_private_held_reports(self):
+        self.clear_fences()
+        binding = {'mode': 'check', 'statement_sha256': 'a' * 64, 'imports_sha256': 'b' * 64}
+        different_imports = {**binding, 'imports_sha256': 'c' * 64}
+        promising = {'disposition': 'promising', **PREMISE}
+
+        def complete(name, context, result):
+            parent = self.scout_report(name, capsule=json.dumps({'target_binding': context}))
+            claim = self.cli('claim', SESSION, '--lane', 'execute')
+            self.cli('record', SESSION, claim['id'], name, 'Executor')
+            self.cli('settle', SESSION, claim['id'], name, 'completed', stdin=json.dumps(result).encode())
+            return {'parent_id': parent, 'id': claim['id'], 'report': result}
+
+        exact = complete('exact', binding, promising)
+        other = complete('different-imports', different_imports, {**promising, 'finding': 'Other context.'})
+        complete('no-route', binding, {**promising, 'disposition': 'no-route'})
+        held = self.held('private')
+        self.cli('claim', SESSION, '--lane', 'execute')
+        self.cli('record', SESSION, held['id'], 'private-job', 'Executor')
+        self.cli('settle', SESSION, held['id'], 'private-job', 'completed',
+                 stdin=json.dumps({**promising, 'finding': 'Private held result.'}).encode())
+        self.assertEqual(explore.reusable_for(self.work, gap=GAP, binding=binding), exact)
+        self.assertEqual(explore.reusable_for(self.work, gap=GAP, binding=different_imports), other)
+        self.assertIsNone(explore.reusable_for(self.work, gap=GAP,
+                                               binding={**binding, 'statement_sha256': 'd' * 64}))
+        self.assertIsNone(explore.reusable_for(self.work, gap=GAP, binding={**binding, 'mode': 'refute'}))
+        self.assertIsNone(explore.reusable_for(self.work, gap='L-meta-1235', binding=binding))
+
+    def test_executor_does_not_reserve_accepted_or_desk_terminal_targets(self):
+        self.clear_fences(blobs={frontier.proof_path(GAP): 'a' * 40})
+        parent = self.scout_report('now-accepted')
+        self.held('accepted')
+        terminal_gap = 'L-meta-3456'
+        terminal = explore.enqueue_held(self.work, gap=terminal_gap, run=self.run_path('terminal'),
+                                        revision=0, premise=PREMISE)
+        desk_opportunities._record_settlement(self.root, terminal_gap, 'desk-terminal', 'a' * 40, '', 7)
+        scope = {'run': self.run_path('terminal'), 'revision': 0}
+        self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})
+        self.assertEqual(self.status('accepted')['reason'], 'accepted-proof')
+        self.assertEqual(explore.held_status(self.work, **scope)['reason'], 'desk-terminal')
+        inbox = self.cli('inbox')
+        self.assertNotIn(terminal['id'], inbox['active_ids'])
+        derived = next(item for item in inbox['items'] if item['parent_id'] == parent)
+        self.assertEqual((derived['phase'], derived['reason']), ('withdrawn', 'accepted-proof'))
+
+    def test_only_completed_standalone_promises_are_queued(self):
+        candidate = 'theorem specialGoal : F 4 = 9'
+        capsule = json.dumps({'public_proposition': candidate})
+        for n, (outcome, report) in enumerate((
+                ('completed', {**REPORT, 'disposition': 'no-route'}),
+                ('completed', {**REPORT, 'disposition': 'needs-evidence'}),
+                ('failed', REPORT),
+                ('completed', {**REPORT, 'first_check': 'Use lean/Special.lean.'}),
+                ('completed', {**REPORT, 'first_check': 'Use L-meta-6666 as the goal.'}),
+                ('completed', {**REPORT, 'finding': f'Exact proposition: {candidate}'}))):
+            self.scout_report(n, report=report, capsule=capsule, outcome=outcome)
+        self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 0)
+        self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})
+
+    def test_promises_survive_backlog_without_backpressuring_scouts(self):
+        parents = [self.scout_report(n) for n in range(18)]
+        self.clear_fences()
+        self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 18)
+        first = self.cli('claim', SESSION, '--lane', 'execute')['id']
+        second = self.cli('claim', SESSION, '--lane', 'execute')['id']
+        page = self.cli('inbox', '--limit', 32)
+        older = self.cli('inbox', '--before', page['next_before'])
+        entries = {item['id']: item for item in page['items'] + older['items']}
+        self.assertEqual([entries[ident]['parent_id'] for ident in (first, second)], parents[:2])
+
+    def test_held_priority_stale_withdrawal_and_exact_private_delivery(self):
+        derived = self.scout_report('derived')
+        stale = self.held('old-run')
+        first_held = self.held('first-held', revision=3)
+        second_held = self.held('second-held')
+        self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})  # Standby.
+        current = {(str(self.run_path('first-held')), 3), (str(self.run_path('second-held')), 0)}
+        self.clear_fences(lambda work, run, revision: work == self.work and (run, revision) in current)
+        first = self.cli('claim', SESSION, '--lane', 'execute')
+        first_route = {'run': str(self.run_path('first-held')), 'revision': 3}
+        self.assertEqual(first, {'state': 'invoking', 'id': first_held['id'],
+                                 'capsule': PREMISE_CAPSULE, 'route': first_route})
+        self.assertEqual(self.status('old-run')['id'], stale['id'])
+        self.assertEqual(self.status('old-run')['state'], 'withdrawn')
+        self.assertEqual(self.status('old-run')['reason'], 'stale-held-run')
+        self.assertIsNone(self.status('old-run')['claimed_at'])
+        second = self.cli('claim', SESSION, '--lane', 'execute')
+        self.assertEqual(second['id'], second_held['id'])
+        later = self.cli('claim', SESSION, '--lane', 'execute')
+        self.assertNotIn('route', later)
+        entries = {item['id']: item for item in self.cli('inbox')['items']}
+        self.assertEqual(entries[later['id']]['parent_id'], derived)
+        ident = first['id']
+        self.cli('record', SESSION, ident, 'first-job', 'Executor')
+        self.cli('record', SESSION, second['id'], 'second-job', 'Executor')
+        result = {'disposition': 'promising', **PREMISE, 'finding': 'Private helper proof sketch for strict subsets.'}
+        private = json.dumps(result).encode()
+        rejected = {**result, 'limits': f'Read {self.run_path("secret-path")}'}
+        err = self.cli('settle', SESSION, ident, 'first-job', 'completed', stdin=json.dumps(rejected).encode(),
+                       code=3)['stderr']
+        self.assertNotIn('secret-path', err)
+        self.assertEqual(self.cli('settle', SESSION, ident, 'first-job', 'completed', stdin=private),
+                         {'state': 'completed', 'route': first_route})
+        current.remove((str(self.run_path('second-held')), 0))  # Lease/revision became ineligible.
+        self.assertEqual(self.cli('settle', SESSION, second['id'], 'second-job', 'completed', stdin=private),
+                         {'state': 'completed'})
+        self.assertEqual(self.status('first-held'), {'state': 'idle'})
+        self.assertEqual(self.status('other-run', 3), {'state': 'idle'})
+        exact = self.status('first-held', 3)
+        self.assertEqual((exact['state'], exact['id'], exact['report']), ('completed', ident, result))
+        self.assertEqual(self.held('first-held', revision=3), {'state': 'completed', 'id': ident})
+        for stamp in ('queued_at', 'claimed_at', 'recorded_at', 'settled_at'):
+            self.assertIsInstance(exact[stamp], float)
+        self.assertNotIn(result['finding'], json.dumps(self.cli('inbox')))
+        self.assertNotIn(first_route['run'], json.dumps(self.cli('inbox')))
+        self.assertNotIn(result['finding'], json.dumps(explore.previous_outcome(self.root, GAP)))
+
+    def test_held_key_is_exact_immutable_and_input_is_bounded(self):
+        self.assertEqual(self.status('not-present'), {'state': 'idle'})
+        self.assertFalse(self.root.exists())
+        invalid = [('relative', 0, PREMISE), (self.run_path('..'), 0, PREMISE),
+                   (self.work / 'other' / 'run', 0, PREMISE), (self.run_path('name'), True, PREMISE),
+                   (self.run_path('name'), -1, PREMISE), (self.run_path('name'), 2 ** 53, PREMISE),
+                   (self.run_path(SESSION), 0, PREMISE), (self.run_path('name'), 0, 'not structured'),
+                   (self.run_path('name'), 0, {**PREMISE, 'limits': ' '}),
+                   (self.run_path('name'), 0, {**PREMISE, 'limits': 'See /tmp/private'}),
+                   (self.run_path('name'), 0, {**PREMISE, 'limits': 'lease_id: special-value'}),
+                   (self.run_path('name'), 0, {**PREMISE, 'limits': 'x' * 43}),
+                   (self.run_path('name'), 0, {**PREMISE, 'limits': '∃' * 342})]
+        for run, revision, premise in invalid:
+            with self.subTest(run=run, revision=revision), self.assertRaises(ValueError):
+                explore.enqueue_held(self.work, gap=GAP, run=run, revision=revision, premise=premise)
+        self.assertFalse(self.root.exists())
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            receipts = list(workers.map(lambda _: self.held('name', now=4), range(12)))
+        self.assertEqual(receipts, [receipts[0]] * 12)
+        self.assertEqual(self.status('name')['queued_at'], 4.0)
+        self.assertNotEqual(self.held('name', revision=1)['id'], receipts[0]['id'])
+        with self.assertRaisesRegex(ValueError, 'different premise'):
+            self.held('name', premise={**PREMISE, 'limits': 'Private different text.'})
+        self.assertEqual(self.held('name'), receipts[0])
+
+    def test_lane_caps_survive_restart_and_turn_over_independently(self):
+        self.clear_fences()
+        for n in range(6):
+            self.held(f'run-{n}')
+            self.assertTrue(self.enqueue(n, gap=f'L-meta-{7000 + n}'))
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            sessions = [f'main-{n}' for n in range(8)]
+            results = list(workers.map(
+                lambda session: explore._claim(self.root, session, work=self.work, lane='execute'), sessions))
+        executions = [(session, result['id']) for session, result in zip(sessions, results)
+                      if result['state'] == 'invoking']
+        self.assertEqual(len(executions), 3)
+        self.assertEqual(self.cli('claim', NEXT_SESSION, '--lane', 'execute'), {'state': 'idle'})
+        first = explore.claim(self.root, SESSION)['id']
+        explore.claim(self.root, SESSION)
+        self.assertEqual(explore.claim(self.root, NEXT_SESSION), {'state': 'idle'})
+        self.cli('record', SESSION, first, 'unrelated-scout', 'Scout')
+        self.cli('settle', SESSION, first, 'unrelated-scout', 'cancelled')
+        self.assertEqual(self.cli('claim', NEXT_SESSION, '--lane', 'execute'), {'state': 'idle'})
+        self.assertEqual(explore.claim(self.root, NEXT_SESSION)['state'], 'invoking')
+        owner, ident = executions[0]
+        self.cli('resolve', NEXT_SESSION, ident, 'Cannot restart the previous invocation.', code=2)
+        self.cli('resolve', owner, ident, 'Confirmed the previous invocation cannot start.')
+        new = self.cli('claim', NEXT_SESSION, '--lane', 'execute')
+        self.assertEqual(new['state'], 'invoking')
+        self.assertNotIn(new['id'], [ident for _, ident in executions])
+        self.assertEqual(explore.claim(self.root, NEXT_SESSION), {'state': 'idle'})
 
 
 if __name__ == '__main__':
