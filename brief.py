@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 
@@ -119,6 +121,12 @@ def _receipt_fields(receipt):
     return gap, secret
 
 
+def only_core_imports(imports):
+    """Outside files are not needed in the working tree for these imports."""
+    return all(name in ("Mathlib", "PEqualNP.Defs") or name.startswith(("Mathlib.", "PEqualNP.Defs."))
+               for name in imports)
+
+
 @dataclass
 class Example:
     path: str
@@ -135,8 +143,8 @@ def terms(text):
     return {name for name in names - STOP - binders if len(name) >= 3 and not re.fullmatch(r"[A-Za-z]_?\d+", name)}
 
 
-def inspect_blob(path, data, posted):
-    # Compare the final named declaration, not large generated witnesses/helper bodies.
+def _declaration(path, data):
+    # Cache only the accepted declaration, never the grant or full proof body.
     name = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".").encode()
     decl = re.search(rb"(?m)^theorem[ \t]+" + re.escape(name) + rb"(?=[\s:({])", data)
     if not decl:
@@ -146,12 +154,40 @@ def inspect_blob(path, data, posted):
     if not end:
         return None
     signature = tail[:end.start()].strip().removeprefix(b":").decode("utf-8", errors="replace")
-    return Example(path, 1 + data.count(b"\n", 0, decl.start()), terms(signature),
+    return 1 + data.count(b"\n", 0, decl.start()), signature
+
+
+def _example(path, line, signature, posted):
+    return Example(path, line, terms(signature),
                    set(re.findall(r"\b\d+\b", signature)), " ".join(signature.split()) == posted,
                    family_signature(signature))
 
 
-def snapshot(checkout, ref, gap, note_paths=()):
+DECLARATIONS = """CREATE TABLE IF NOT EXISTS declaration_v1 (
+    path TEXT PRIMARY KEY, blob BLOB NOT NULL, line INTEGER, signature TEXT) WITHOUT ROWID"""
+
+
+@contextmanager
+def _declaration_index(path):
+    db = None
+    try:
+        if path is not None:
+            try:
+                db = sqlite3.connect(path, timeout=0)
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute(DECLARATIONS)
+                db.execute("BEGIN")
+            except sqlite3.Error:
+                if db is not None:
+                    db.close()
+                db = None
+        yield db
+    finally:
+        if db is not None:
+            db.close()
+
+
+def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
     # Read only Git objects; disable promisor fetching and replacement refs even in partial clones.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
@@ -173,8 +209,10 @@ def snapshot(checkout, ref, gap, note_paths=()):
     already_present = False
     examples = []
     note_blobs = {}
-    with subprocess.Popen(git + ["cat-file", "--batch"], env=env, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+    new_rows = []
+    with (_declaration_index(declaration_cache) as index,
+          subprocess.Popen(git + ["cat-file", "--batch-command"], env=env, stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc):
         assert proc.stdin is not None and proc.stdout is not None
         try:
             for entry in tree.split(b"\0"):
@@ -190,21 +228,40 @@ def snapshot(checkout, ref, gap, note_paths=()):
                     continue
                 if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
                     continue
-                proc.stdin.write(oid + b"\n")
+                stored = None
+                if index is not None:
+                    try:
+                        stored = index.execute("SELECT line,signature FROM declaration_v1 WHERE path=? AND blob=?",
+                                               (path, oid)).fetchone()
+                    except sqlite3.Error:
+                        index = None  # Recompute from accepted Git if the non-authoritative cache is unavailable.
+                # Keep local availability checks on hits without inflating proof bodies.
+                proc.stdin.write((b"contents " if stored is None else b"info ") + oid + b"\n")
                 proc.stdin.flush()
                 header = proc.stdout.readline().split()
                 if len(header) != 3 or header[:2] != [oid, b"blob"]:
                     raise BriefError("pinned proof blob unavailable locally; no network fallback")
-                data = proc.stdout.read(int(header[2]))
-                if proc.stdout.read(1) != b"\n":
-                    raise BriefError("incomplete pinned proof blob")
-                item = inspect_blob(path, data, posted)
-                if item:
-                    examples.append(item)
+                if stored is None:
+                    data = proc.stdout.read(int(header[2]))
+                    if proc.stdout.read(1) != b"\n":
+                        raise BriefError("incomplete pinned proof blob")
+                    stored = _declaration(path, data) or (None, None)
+                    if index is not None:
+                        new_rows.append((path, oid, *stored))
+                line, signature = stored
+                if line is not None:
+                    examples.append(_example(path, line, signature, posted))
         finally:
             proc.stdin.close()
         if proc.wait() != 0:
             raise BriefError("cannot read pinned proof corpus")
+        if index is not None and new_rows:
+            index.rollback()  # Release the read snapshot before the short bulk update.
+            try:
+                with index:
+                    index.executemany("INSERT OR REPLACE INTO declaration_v1 VALUES (?,?,?,?)", new_rows)
+            except sqlite3.Error:
+                pass  # The exact pinned brief is already derived; don't wait on the cache.
     return commit, already_present, examples, note_blobs
 
 
@@ -334,7 +391,8 @@ def brief(args):
     statement_sha = digest(statement.encode())
     notes = _reviewed_notes(note_ids, secret, gap["id"], statement_sha) if note_ids else {}
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
-    commit, present, examples, note_blobs = snapshot(args.checkout, args.ref, gap, note_paths)
+    commit, present, examples, note_blobs = snapshot(
+        args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
                 f"Proof repository snapshot: `{commit}`",
                 f"Leased points: {points_display}.",
@@ -404,6 +462,9 @@ def brief(args):
                      "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
                      "Read a lead with `git show COMMIT:PATH` (omit the line number). Find the first differing hypothesis and replay the certificate, witness or transfer argument before formalizing. Record the source commit/path, changed parameters, passed checks and uncovered cases. A similar statement does not authorize copying proof bytes or importing its module.",
+                     f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
+                     f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
+                     f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
                      "## Optional frontier lookup",
                      "If mounted, `frontier_lookup` is read-only. For `structure`, `catalog`, and `commits`, use the exact proof "
                      f"pin `{commit}`, not a newer default. A proof card may be historical or bound to a different statement. "
@@ -443,6 +504,7 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="local proof repository (not coordinator state)")
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
+    parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
     add_frontier_note_argument(parser)
     try:

@@ -11,7 +11,7 @@ import time
 
 import desk
 import lifecycle
-from brief import add_frontier_note_argument, receipt_fields
+from brief import add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
@@ -70,40 +70,69 @@ def _current_receipt(work, gap, expected_lease, clock):
         return row['id'], row['receipt']
 
 
+def _checkout(base, tree, ref, gap, remaining):
+    sparse = only_core_imports(gap['imports'])
+    args = ['git', '-C', base, 'worktree', 'add', '--quiet', '--detach']
+    if sparse:
+        args.append('--no-checkout')
+    quiet = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'check': True}
+    subprocess.run([*args, tree, ref], timeout=remaining(), **quiet)
+    if sparse:
+        git = ['git', '-C', tree]
+        patterns = f"/*\n!/lean/PEqualNP/Outside/*\n/{gap['file']}\n"
+        subprocess.run([*git, 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                       input=patterns.encode(), timeout=remaining(), **quiet)
+        subprocess.run([*git, 'read-tree', '-m', '-u', ref], timeout=remaining(), **quiet)
+    return 'sparse' if sparse else 'full'
+
+
 def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
     quiet = subprocess.DEVNULL
     base = work / 'proofs'
-    deadline = time.monotonic() + PREPARE_TIMEOUT
+    started = time.monotonic()
+    deadline = started + PREPARE_TIMEOUT
+    phases = {}
 
     def remaining():
         return max(0, deadline - time.monotonic())
 
+    def timed(name, fn, *args, **kwargs):
+        start = time.monotonic()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            phases[name] = round(time.monotonic() - start, 3)
+
     if ref is None:
-        ref = subprocess.check_output(['bash', ROOT / 'proof.sh', 'fetch'], text=True, stderr=quiet,
-                                      timeout=remaining()).strip()
+        ref = timed('fetch', subprocess.check_output, ['bash', ROOT / 'proof.sh', 'fetch'],
+                    text=True, stderr=quiet, timeout=remaining()).strip()
     _guard_stop(work)
     report = run / 'race-dispatch.json'
     with report.open('wb') as out:
-        subprocess.run([sys.executable, ROOT / 'race.py', '--ref', ref, '--receipt', receipt_path],
-                       stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
+        timed('race', subprocess.run, [sys.executable, ROOT / 'race.py', '--ref', ref, '--receipt', receipt_path],
+              stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
     present = json.loads(report.read_bytes())['present']
     if not present:
+        posted, _ = receipt_fields(Path(receipt_path))
         tree = run / 'tree'
-        subprocess.run(['git', '-C', base, 'worktree', 'add', '--quiet', '--detach', tree, ref],
-                       stdout=quiet, stderr=quiet, check=True, timeout=remaining())
-        subprocess.run(['bash', ROOT / 'proof.sh', 'attach'], stdout=quiet, stderr=quiet,
-                       env={**os.environ, 'PNP_TREE': str(tree)}, check=True, timeout=remaining())
+        phases['workspace'] = timed('checkout', _checkout, base, tree, ref, posted, remaining)
+        timed('attach', subprocess.run, ['bash', ROOT / 'proof.sh', 'attach'], stdout=quiet, stderr=quiet,
+              env={**os.environ, 'PNP_TREE': str(tree)}, check=True, timeout=remaining())
         (run / 'scratch').mkdir()
-        command = [sys.executable, ROOT / 'brief.py', '--checkout', base, '--ref', ref, '--receipt', receipt_path]
+        command = [sys.executable, ROOT / 'brief.py', '--checkout', base, '--ref', ref, '--receipt', receipt_path,
+                   '--declaration-cache', work / 'brief-declarations.sqlite3']
         if evidence is not None:
             command.extend(['--evidence', evidence])
         for note_id in frontier_notes:
             command.extend(['--frontier-note', str(note_id)])
         with (run / 'brief.md').open('wb') as out:
-            subprocess.run(command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
+            timed('brief', subprocess.run, command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,),
+                  check=True, timeout=remaining())
+    phases['total'] = round(time.monotonic() - started, 3)
+    (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
     return ref, present
 
 

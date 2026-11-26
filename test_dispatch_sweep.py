@@ -5,12 +5,15 @@ from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from threading import Event
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+import brief
 import desk
 import dispatch_sweep
 import lifecycle
@@ -353,6 +356,69 @@ class DispatchSweep(unittest.TestCase):
             self.assertTrue(output.getvalue().startswith('dispatch fault '))
             self.assertNotIn('dispatch sweep ready', output.getvalue())
             self.assertEqual(self.status()['held'], [])
+
+
+@unittest.skipUnless(shutil.which('git'), 'local Git required')
+class PreparedWorkspace(unittest.TestCase):
+    example = 'lean/PEqualNP/Outside/L_meta_31.lean'
+    candidate = 'lean/PEqualNP/Outside/L_meta_42.lean'
+
+    def setUp(self):
+        scratch = desk.WORK / 'verify' / 'dispatch-sweep'
+        scratch.mkdir(parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.base = self.root / 'base'
+        self.base.mkdir()
+        self.git('init', '-q', '--object-format=sha1')
+        (self.base / 'lean').mkdir()
+        (self.base / 'lean/lean-toolchain').write_text('fixture\n')
+
+    def git(self, *args, tree=None):
+        return subprocess.check_output(['git', '-C', tree or self.base,
+                                        '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net', *args])
+
+    def commit_example(self, statement):
+        source = self.base / self.example
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f'theorem PEqualNP.Outside.L_meta_31 : {statement} := by rfl\n')
+        self.git('add', 'lean')
+        self.git('commit', '-qm', 'accepted fixture')
+        return self.git('rev-parse', 'HEAD').decode().strip()
+
+    def test_sparse_workspace_preserves_pin_and_candidate_and_full_imports_keep_sources(self):
+        first = self.commit_example('2 = 2')
+        sparse, full = self.root / 'sparse', self.root / 'full'
+        grant = {'file': self.candidate, 'imports': ['PEqualNP.Defs.Core']}
+        prepare_grant._checkout(self.base, sparse, first, grant, lambda: 10)
+        prepare_grant._checkout(self.base, full, first, {**grant, 'imports': ['PEqualNP.Outside.L_meta_31']},
+                                lambda: 10)
+        self.assertFalse((sparse / self.example).exists())
+        self.assertTrue((sparse / 'lean/lean-toolchain').is_file())
+        self.assertEqual(self.git('show', f'{first}:{self.example}', tree=sparse),
+                         (full / self.example).read_bytes())
+        path = sparse / self.candidate
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('-- frozen candidate\n')
+        self.git('add', '--', self.candidate, tree=sparse)
+        self.assertEqual(self.git('diff', '--cached', '--name-only', tree=sparse).decode().splitlines(),
+                         [self.candidate])
+
+    def test_declaration_cache_respects_exact_blob_changes_and_missing_sources(self):
+        old = self.commit_example('2 = 2')
+        new = self.commit_example('3 = 3')
+        cache = self.root / 'declarations.sqlite3'
+        grant = {'file': self.candidate, 'statement': ' 3 = 3 '}
+        brief.snapshot(self.base, old, grant, declaration_cache=cache)
+        expected = brief.snapshot(self.base, new, grant, (self.example,))
+        self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
+        self.assertTrue(expected[2][0].same_text)
+        self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
+        oid = expected[3][self.example]
+        (self.base / '.git/objects' / oid[:2] / oid[2:]).unlink()
+        with self.assertRaisesRegex(brief.BriefError, 'blob unavailable locally'):
+            brief.snapshot(self.base, new, grant, declaration_cache=cache)
 
 
 if __name__ == '__main__':

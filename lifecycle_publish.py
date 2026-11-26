@@ -17,7 +17,7 @@ import time
 import unicodedata
 
 import desk
-from brief import receipt_fields
+from brief import only_core_imports, receipt_fields
 from desk import uuid_ok
 from verdict import REPO
 
@@ -327,8 +327,7 @@ def _prepare(work, attempt, job, gap, runtime):
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
-    if all(item in ('PEqualNP.Defs', 'Mathlib') or item.startswith(('PEqualNP.Defs.', 'Mathlib.'))
-           for item in gap['imports']):
+    if only_core_imports(gap['imports']):
         _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
              data=b'/*\n!/lean/PEqualNP/Outside/*\n')
     _git(tree, 'checkout', '--quiet', '--detach', pin)

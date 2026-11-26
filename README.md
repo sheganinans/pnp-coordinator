@@ -112,6 +112,10 @@ On completion, recheck the ledger and actual jobs, launch or adopt each eligible
 
 On a sweep notice, lead completion or resume, compare `python3 dispatch_sweep.py status` and `desk.py status` with actual jobs. Dispatch each ready run immediately if its exact lease is live and no lead already owns it. A finished job with a still-held lease is an exception: inspect its decision and the exact release queue/request. The scheduler already sends recorded eligible decisions immediately; don't replay an uncertain release or infer a decision from a stopped job. Recover or hand off the exact run if there is no recorded decision. `dispatched` is not proof of liveness.
 
+Core-only grants (`Mathlib`, `PEqualNP.Defs`, and their submodules) get sparse detached worktrees. Their exact pin, core sources, runtime links and writable scratch are unchanged; accepted `Outside` proofs remain available via local Git, not copied per workspace. Other imports get full worktrees so the checked source closure is present. From `tree/`, use `git show "$PIN:$PATH"` or `git grep -n -e 'PATTERN' "$PIN" -- lean/PEqualNP/Outside` for examples. Plain `rg` searches only materialized files. For manual cuts outside the sparse patterns, use `git add --sparse -- "$CUT_PATH"` after normal authorization and checks; ordinary scoped submissions still freeze the candidate from scratch.
+
+`brief.py` reuses exact accepted declarations cached by path and blob, checks local object availability and ranks the entire pinned corpus. The cache contains no grants or proof bodies; it is independent of the frontier index and summarizer. A cold or unavailable cache computes the same brief from local Git.
+
 ### Upstream stops
 
 The root `STOP` file on accepted upstream `main` pauses the project, not just one assignment. Once observed, stop new desk work, dispatch and publication; preserve frozen candidates and reconcile already attempted writes by readback. An honest release already recorded remains eligible. Main checks the trusted ref and actual jobs, relays the stop to affected leads, and rearms only after the marker has cleared and authority and outstanding operations have been reconciled. An inaccessible server or a PR comment is not a project-wide stop.
@@ -189,6 +193,8 @@ If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` 
 ### Measuring throughput
 
 Use `python3 throughput.py --hours 6` for complete-candidate and confirmed-PR conversion, desk round trips, and phase wall times. Compare windows with similar assignment mix and separate reoffers (grants minus distinct gaps). Report sample counts: absent timestamps are not zero, dispatch acknowledgment is not the exact lead start, and PR confirmation is not upstream acceptance. Older revisions may have candidate-to-ready time but no separate queue or checker records.
+
+Prepared runs retain `prepare-timings.json`: fetch (if requested), race check, checkout, runtime attachment and brief generation. Compare the same import class and a warm declaration cache separately from its initial fill. The file ends at local preparation, not actual lead launch.
 
 Each new isolated attempt retains `check-timings.json` (local staging and sandbox wall seconds) and `check.log` (guard and Lake output). Test changes on the same frozen revision with a separate local stage and no publication. Compare one and two overlapping builds, elapsed time per candidate and batch makespan; corroborate system pressure with actual block-device and swap activity, not I/O PSI alone. Tune slots only when candidates are observed waiting and measured capacity improves. Do not weaken isolation or correctness gates to change a timing number.
 
