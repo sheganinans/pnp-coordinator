@@ -13,7 +13,7 @@ import time
 from brief import UUID
 from frontier import DEFAULT, encode, evidence_row, get, journal
 from frontier_prs import summarize as summarize_prs
-from frontier_resume import LANES, small_json
+from frontier_resume import ACCEPTED_CUTOFF, LANES, small_json
 from frontier_sources import SHA, is_proof_path
 
 REPO = Path(__file__).resolve().parent
@@ -160,15 +160,54 @@ def analyze(batch, attempt, capsule, *, scope=None):
     return _settle_result(DEFAULT, batch, attempt, scope)
 
 
-def save(path, value):
+def save(path, value, *, durable=False):
     temp = path.with_suffix('.tmp')
-    temp.write_text(encode(value) + '\n', encoding='utf-8')
+    with temp.open('w', encoding='utf-8') as stream:
+        stream.write(encode(value) + '\n')
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
     os.replace(temp, path)
+    if durable:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
-def next_batch(root, cursor, kind):
+def _load_cursors(root, state):
+    saved = small_json(state, 2048)
+    if saved is None and (state.exists() or state.is_symlink()):
+        raise ValueError('unreadable frontier analysis cursor record')
+    cursors = saved[0] if saved else {'accepted': 0, 'advisory': 0}
+    if any(type(cursors.get(lane)) is not int or cursors[lane] < 0 for lane in ('accepted', 'advisory')):
+        raise ValueError('invalid frontier analysis cursors')
+    if ACCEPTED_CUTOFF in cursors:
+        cutoff, live = cursors[ACCEPTED_CUTOFF], cursors.get('accepted-live')
+        if type(cutoff) is not int or type(live) is not int or not cursors['accepted'] <= cutoff <= live:
+            raise ValueError('invalid saved accepted analysis split')
+        return cursors
+    if 'accepted-live' in cursors:
+        raise ValueError('missing accepted analysis cutoff for live cursor')
+
+    cutoff = 0
+    if (root / 'frontier.sqlite3').exists():
+        with journal(root) as db:
+            # Include disposed and superseded history; do not split on eligibility.
+            cutoff = db.execute("SELECT coalesce(max(seq), 0) FROM item WHERE kind='accepted'").fetchone()[0]
+    if cursors['accepted'] > cutoff:
+        raise ValueError('accepted cursor is ahead of the journal high-water mark')
+    cursors.update({ACCEPTED_CUTOFF: cutoff, 'accepted-live': cutoff})
+    save(state, cursors, durable=True)
+    return cursors
+
+
+def next_batch(root, lane, cursors):
     if not (root / 'frontier.sqlite3').exists():
         return []
+    kind = LANES[lane]
+    through = cursors[ACCEPTED_CUTOFF] if lane == 'accepted' else None
     with journal(root) as db:
         if (get(db, 'bootstrap') or {}).get('phase') != 'incremental':
             return []
@@ -176,8 +215,9 @@ def next_batch(root, cursor, kind):
             "SELECT i.*, (SELECT json_extract(h.data,'$.state') FROM item h "
             "WHERE h.kind='advisory' AND h.item_key=i.item_key AND h.seq<i.seq "
             "ORDER BY h.seq DESC LIMIT 1) AS previous_state FROM item i "
-            "WHERE i.kind=? AND i.seq>? AND i.current=1 AND i.disposition IS NULL "
-            "ORDER BY i.seq LIMIT 8", (kind, cursor))
+            "WHERE i.kind=? AND i.seq>? AND i.seq<=coalesce(?, 9223372036854775807) "
+            "AND i.current=1 AND i.disposition IS NULL "
+            "ORDER BY i.seq LIMIT 8", (kind, cursors[lane], through))
         return [{**evidence_row(row), 'previous_state': row['previous_state']} if kind == 'advisory'
                 else evidence_row(row) for row in rows]
 
@@ -240,11 +280,11 @@ def emit(report):
         print('frontier significant ' + encode(report), flush=True)
 
 
-def activity_details(kind, pending):
+def activity_details(lane, pending):
     first, last = pending['first'], pending['last']
     if type(first) is not int or type(last) is not int or not 0 < first <= last:
         raise ValueError('invalid interrupted analysis range')
-    batch = f'{kind}-{first}-{last}'
+    batch = f'{LANES[lane]}-{first}-{last}'
     attempt = pending['attempt']
     if not re.fullmatch(batch + r'(?:-r[1-9][0-9]*)?', attempt):
         raise ValueError('invalid interrupted analysis attempt')
@@ -252,42 +292,53 @@ def activity_details(kind, pending):
 
 
 def reconcile_activity(root, state, cursors):
+    cutoff = cursors[ACCEPTED_CUTOFF]
     blocked = set()
-    for kind in LANES:
-        activity = root / f'analysis-{kind}.json'
+    for lane in LANES:
+        activity = root / f'analysis-{lane}.json'
         saved = small_json(activity, 2048)
         if not saved:
             continue
         pending = saved[0]
-        batch, attempt = activity_details(kind, pending)
+        batch, attempt = activity_details(lane, pending)
         first, last = pending['first'], pending['last']
+        if (lane == 'accepted' and last > cutoff) or (lane == 'accepted-live' and first <= cutoff):
+            raise ValueError('interrupted analysis range violates the accepted cutoff')
         path = root / 'attempts' / attempt
         luna = path.with_name(batch + '-luna')
-        if last <= cursors[kind] or (path / 'complete.json').is_file():
-            cursors[kind] = max(last, cursors[kind])
-            save(state, cursors)
+        if last <= cursors[lane]:
+            pass  # Cursor replacement already committed before interruption.
+        elif (path / 'complete.json').is_file():
+            cursors[lane] = last
+            save(state, cursors, durable=True)
         elif (path / 'cancelled-timeout.json').is_file():
             pass  # Operator confirmed cancellation; select a fresh attempt without advancing.
-        elif path.exists() or (luna.exists() and not (luna / 'reports.json').is_file()):
-            blocked.add(kind)
+        elif path.exists() or (lane == 'advisory' and luna.exists() and not (luna / 'reports.json').is_file()):
+            blocked.add(lane)
             save(activity, {**pending, 'phase': 'needs-reconciliation'})
-            print(f'frontier analyst fault {kind} {first} {last}: retained attempt {attempt}', flush=True)
+            print(f'frontier analyst fault {lane} {first} {last}: retained attempt {attempt}', flush=True)
             continue
         activity.unlink()
     return blocked
 
 
 def _retry_timeout(root, attempt):
-    kind, _, _ = attempt.partition('-')
-    if kind not in LANES:
+    kind = attempt.partition('-')[0]
+    if not ID.fullmatch(attempt) or kind not in LANES.values():
         raise ValueError('expected a lane attempt ID')
-    activity = root / f'analysis-{kind}.json'
-    saved = small_json(activity, 2048)
-    if not saved or saved[0]['phase'] != 'needs-reconciliation':
+    matches = []
+    for lane, source in LANES.items():
+        if source == kind:
+            activity = root / f'analysis-{lane}.json'
+            saved = small_json(activity, 2048)
+            if saved and saved[0].get('attempt') == attempt:
+                matches.append((lane, activity, saved[0]))
+    if len(matches) != 1:
+        raise ValueError('not the exact paused attempt of a single lane')
+    lane, activity, pending = matches[0]
+    if pending.get('phase') != 'needs-reconciliation':
         raise ValueError('lane is not paused for reconciliation')
-    batch, recorded = activity_details(kind, saved[0])
-    if recorded != attempt:
-        raise ValueError('not the exact paused attempt')
+    batch, _ = activity_details(lane, pending)
     path = root / 'attempts' / attempt
     intent = json.loads(bounded(path / 'intent.json', 16384))
     if (intent['batch'], intent['attempt']) != (batch, attempt):
@@ -304,7 +355,7 @@ def watch():
     with (DEFAULT / 'analyst.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = DEFAULT / 'analysis-cursor.json'
-        cursors = json.loads(bounded(state, 2048)) if state.exists() else dict.fromkeys(LANES, 0)
+        cursors = _load_cursors(DEFAULT, state)
         blocked = reconcile_activity(DEFAULT, state, cursors)
         print('frontier analyst ready', flush=True)
         _drain(state, cursors, blocked)
@@ -312,42 +363,42 @@ def watch():
 
 def _drain(state, cursors, blocked):
     # Only the coordinator writes cursor and activity files. A slow Luna or
-    # Sol request must not prevent the other lane from reading new work.
+    # Sol request must not prevent another lane from reading new work.
     active = {}
     with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
         while True:
-            for kind in LANES:
-                if kind in blocked or kind in active:
+            for lane in LANES:
+                if lane in blocked or lane in active:
                     continue
-                rows = next_batch(DEFAULT, cursors[kind], kind)
+                rows = next_batch(DEFAULT, lane, cursors)
                 if not rows:
                     continue
-                activity = DEFAULT / f'analysis-{kind}.json'
+                activity = DEFAULT / f'analysis-{lane}.json'
                 pending = {'attempt': batch_attempt(batch_name(rows)), 'first': rows[0]['seq'],
                            'last': rows[-1]['seq']}
                 save(activity, {**pending, 'phase': 'in-flight'})
-                active[kind] = (pool.submit(run_batch, rows, pending['attempt']), activity, pending)
+                active[lane] = (pool.submit(run_batch, rows, pending['attempt']), activity, pending)
             if not active:
                 time.sleep(IDLE_CHECK)
                 continue
             idle_lanes = len(active) + len(blocked) < len(LANES)
             done, _ = wait([job[0] for job in active.values()],
                            timeout=IDLE_CHECK if idle_lanes else None, return_when=FIRST_COMPLETED)
-            for kind in tuple(active):
-                job, activity, pending = active[kind]
+            for lane in tuple(active):
+                job, activity, pending = active[lane]
                 if job not in done:
                     continue
-                del active[kind]
+                del active[lane]
                 try:
                     report = job.result()
                 except WORK_ERRORS as exc:
-                    blocked.add(kind)
+                    blocked.add(lane)
                     save(activity, {**pending, 'phase': 'needs-reconciliation'})
-                    print(f"frontier analyst fault {kind} {pending['first']} {pending['last']}: "
+                    print(f"frontier analyst fault {lane} {pending['first']} {pending['last']}: "
                           f"{pending['attempt']} ({type(exc).__name__})", flush=True)
                     continue
-                cursors[kind] = pending['last']
-                save(state, cursors)
+                cursors[lane] = pending['last']
+                save(state, cursors, durable=True)
                 activity.unlink()
                 emit(report)
 

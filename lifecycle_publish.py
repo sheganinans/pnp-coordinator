@@ -427,10 +427,8 @@ def preflight(work, job, ready, stage):
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
-    # race.py uses the real trusted checkout but needs only the same synthetic receipt as check.py.
+    # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
     label = 'upstream compatibility preflight'
-    env = _network_env(github=True)
-    env['PATH'] = f'{_tool("bash").parent}:{env["PATH"]}'
     result = _exec([sys.executable, work.parent / 'race.py', '--receipt', attempt / 'checker-receipt.json',
                     '--ref', current, '--ready', ready_path], label, env, deadline=45, cwd=work.parent)
     if result[0]:

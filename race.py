@@ -98,7 +98,10 @@ def preflight(args):
                '--', 'lean/PEqualNP/Outside'):
             raise ValueError('existing outside dependencies may have changed; recheck on current upstream')
         report['checked_base'] = record['base']
-    public_evidence(gap['id'], path, report)
+    # Ordinary publication depends on accepted Git and the checked file,
+    # not on the health, order or contents of competing PRs.
+    if not args.ready or args.cut is not None:
+        public_evidence(gap['id'], path, report)
     return report
 
 
@@ -108,7 +111,8 @@ def main():
         'search can miss PRs and a bot comment is advisory. Exit nonzero on local input or compatibility errors.'))
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--ref', required=True, help='exact fetched upstream SHA from proof.sh fetch')
-    parser.add_argument('--ready', type=Path, help='also check current upstream against the readiness record')
+    parser.add_argument('--ready', type=Path,
+                        help='check upstream compatibility; skip advisory PR search for ordinary proofs')
     parser.add_argument('--cut', type=int, choices=range(1, 1000), metavar='1..999')
     args = parser.parse_args()
     try:

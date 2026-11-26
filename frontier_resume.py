@@ -7,7 +7,8 @@ import time
 
 ATTEMPT = re.compile(r'[a-z0-9][a-z0-9-]{0,79}')
 REVISION = re.compile(r'[0-9a-f]{64}')
-LANES = ('accepted', 'advisory')
+LANES = {'accepted': 'accepted', 'accepted-live': 'accepted', 'advisory': 'advisory'}
+ACCEPTED_CUTOFF = 'accepted_cutoff'
 DISPOSITIONS = ('retained', 'applied', 'irrelevant')
 
 
@@ -70,9 +71,11 @@ def resume(root, db, source, limit):
             break
     return {
         'core': source['bootstrap'], 'catalog': source['catalog'],
-        'sources': {name: source[name] for name in (*LANES, 'hub')},
+        'sources': {name: source[name] for name in ('accepted', 'advisory', 'hub')},
         'proof_cards': source['proof_cards'],
-        'analysis_cursors': {lane: processed.get(lane, 0) for lane in LANES},
+        'analysis_cursors': {lane: processed.get(lane, None if lane == 'accepted-live' else 0)
+                             for lane in LANES},
+        'analysis_accepted_cutoff': processed.get(ACCEPTED_CUTOFF),
         'analysis_activity': activity, 'pending_observations': source['pending'],
         'unread_alerts': unread[:limit], 'more_alerts': len(unread) > limit,
     }

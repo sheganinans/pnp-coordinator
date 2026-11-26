@@ -1,0 +1,282 @@
+"""Offline dispatch reconciliation against real lease and lifecycle journals."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+import desk
+import dispatch_sweep
+import lifecycle
+import prepare_grant
+
+
+NOW = 1_700_000_000
+BASE = 'a' * 40
+GAP = 'L-meta-42'
+
+
+class DispatchSweep(unittest.TestCase):
+    def setUp(self):
+        scratch = desk.WORK / 'verify' / 'dispatch-sweep'
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(fixture.cleanup)
+        self.work = Path(fixture.name)
+        self.authority = self.work / 'authority.json'
+        self.auth = dict(handle=desk.HANDLE, retired=[], handoff='offline fixture', not_before=0)
+        self.authority.write_text(json.dumps(self.auth))
+        self.authority.chmod(0o600)
+        self.messages = []
+        self.calls = []
+        self.do_prepare = self.ready_files
+        patcher = patch.object(prepare_grant, '_prepare_files', side_effect=self.external_files)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def grant(self, generation, gap=GAP, *, expiry=NOW + 300):
+        token = str(UUID(int=generation))
+        stem = gap.replace('-', '_')
+        receipt = {'gap': {'id': gap, 'module': f'PEqualNP.Outside.{stem}',
+                           'file': f'lean/PEqualNP/Outside/{stem}.lean', 'statement': 'True', 'imports': []},
+                   'lease': {'id': token, 'expires_at': datetime.fromtimestamp(expiry, timezone.utc).isoformat()}}
+        with desk.writer(self.work) as db, db:
+            self.assertEqual(desk.apply_reply(db, {'action': 'next'}, desk.Reply(200, None, json.dumps(receipt).encode()),
+                                              NOW, self.auth, NOW), ('grant ' + gap, int(expiry <= NOW)))
+        return token
+
+    def arm(self):
+        with desk._local_writer(self.work) as db:
+            db.execute('UPDATE intake SET armed=1')
+
+    def pending(self, db, gap, lease, action='beat'):
+        db.execute('INSERT INTO request(id,action,gap,lease,sent,floor) VALUES (?,?,?,?,?,?)',
+                   ('request-' + lease, action, gap, lease, NOW, NOW))
+
+    def external_files(self, work, run, ref, receipt, evidence, notes):
+        self.assertEqual(work, self.work)
+        self.assertEqual((ref, evidence, notes), (None, None, ()))
+        receipt.seek(0)
+        data = json.loads(receipt.read())
+        gap, lease = data['gap']['id'], data['lease']['id']
+        self.calls.append((gap, lease))
+        return self.do_prepare(gap, run)
+
+    @staticmethod
+    def ready_files(gap, run):
+        (run / 'scratch').mkdir()
+        return BASE, False
+
+    @contextmanager
+    def sweep(self, workers=desk.CAPACITY):
+        with prepare_grant.ownership(self.work), ThreadPoolExecutor(max_workers=workers) as executor:
+            yield dispatch_sweep.Sweep(self.work, executor, clock=lambda: NOW, emit=self.messages.append)
+
+    @staticmethod
+    def drain(sweep):
+        for future in tuple(sweep.in_flight.values()):
+            future.exception(timeout=5)
+        sweep.step()
+
+    def status(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(dispatch_sweep.main(['status'], work=self.work, clock=lambda: NOW), 0)
+        return json.loads(output.getvalue())
+
+    def test_prepares_without_notice_and_reannounces_existing_binding_on_restart(self):
+        lease = self.grant(1)
+        self.arm()
+        # A desk request may hold this lock while the local grant is visible.
+        with desk.writer(self.work), self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+            sweep.step()
+        self.assertEqual(self.calls, [(GAP, lease)])
+        row, = self.status()['held']
+        self.assertEqual((row['state'], row['ref'], row['dispatched']), ('ready', BASE, False))
+        run = Path(row['run'])
+        capability = lifecycle.mount_token(self.work, run)
+        line, = self.messages
+        self.assertTrue(line.startswith(f'dispatch ready {GAP} '), line)
+        self.assertEqual(json.loads(line.split(' ', 3)[3]), {'run': str(run), 'ref': BASE})
+        with self.sweep() as restarted:
+            restarted.step()
+            restarted.step()
+            self.assertEqual(restarted.in_flight, {})
+        self.assertEqual(self.messages, [line, line])
+        with prepare_grant.ownership(self.work), self.assertRaises(prepare_grant.Ineligible):
+            prepare_grant.prepare(GAP, None, None, work=self.work, clock=lambda: NOW)
+        self.assertEqual(self.calls, [(GAP, lease)])
+        self.assertEqual(lifecycle.mount_token(self.work, run), capability)
+        self.assertNotIn(lease, json.dumps([self.messages, self.status()]))
+        self.assertNotIn(capability, json.dumps([self.messages, self.status()]))
+
+    def test_does_not_prepare_disarmed_standby_expired_queued_or_pending(self):
+        expired, queued, pending = ('L-meta-1', 'L-meta-2', 'L-meta-3')
+        self.grant(1, expired, expiry=NOW)
+        self.grant(2, queued)
+        pending_lease = self.grant(3, pending)
+        with desk._local_writer(self.work) as db:
+            desk._queue_release(db, queued, 'out_of_time', None, NOW)
+            self.pending(db, pending, pending_lease)
+        with self.sweep() as sweep:
+            sweep.step()
+            self.assertEqual(sweep.in_flight, {})
+            self.grant(4)  # This would be eligible except for disarm/standby.
+            sweep.step()
+            self.assertEqual(sweep.in_flight, {})
+            self.arm()
+            self.authority.unlink()
+            sweep.step()
+            sweep.step()
+            self.assertEqual(sweep.in_flight, {})
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.work / 'runs').exists())
+        self.assertEqual(self.messages, [f'dispatch expired-held {expired}',
+                                         f'dispatch queued-release {queued}', 'dispatch standby'])
+        self.assertEqual(self.status(), {'authority': 'standby', 'intake_armed': False, 'held': []})
+        self.authority.write_text(json.dumps(self.auth))
+        self.authority.chmod(0o600)
+        with self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+        self.assertEqual(self.calls, [(GAP, str(UUID(int=4)))])
+        states = {row['gap']: row['state'] for row in self.status()['held']}
+        self.assertEqual(states, {expired: 'expired-held', queued: 'fenced', pending: 'fenced', GAP: 'ready'})
+
+    def test_reoffer_between_snapshot_and_admission_does_not_prepare_wrong_generation(self):
+        old = self.grant(1)
+        self.arm()
+        with self.sweep(workers=1) as sweep:
+            gate = Event()
+            blocker = sweep.executor.submit(gate.wait)
+            try:
+                sweep.step()  # The snapshot nominates old, but its worker has not started.
+                old_attempt = sweep.in_flight[old]
+                with desk._local_writer(self.work) as db:
+                    self.pending(db, GAP, old)
+                    desk.close_lease(db, {'gap': GAP, 'lease': old}, 'gone')
+                new = self.grant(2)
+            finally:
+                gate.set()
+            blocker.result(timeout=5)
+            self.assertIsInstance(old_attempt.exception(timeout=5), prepare_grant.Ineligible)
+            self.assertEqual(self.calls, [])
+            sweep.step()  # Pending for old on the same gap does not fence new.
+            self.drain(sweep)
+        self.assertEqual(self.calls, [(GAP, new)])
+        self.assertEqual(self.status()['held'][0]['state'], 'ready')
+
+    def test_independent_in_flight_and_release_during_preparation(self):
+        first = self.grant(1)
+        second_gap = 'L-meta-43'
+        second = self.grant(2, second_gap)
+        self.arm()
+        started, gate = Event(), Event()
+
+        def files(gap, run):
+            if gap == GAP:
+                started.set()
+                if not gate.wait(10):
+                    raise TimeoutError('fixture waited for first preparation')
+            return self.ready_files(gap, run)
+
+        self.do_prepare = files
+        with self.sweep() as sweep:
+            try:
+                sweep.step()
+                self.assertTrue(started.wait(5))
+                first_attempt, second_attempt = sweep.in_flight[first], sweep.in_flight[second]
+                self.assertEqual(second_attempt.result(timeout=5)['state'], 'ready')
+                sweep.step()
+                self.assertIs(sweep.in_flight[first], first_attempt)
+                self.assertFalse(first_attempt.done())
+                self.assertTrue(any(line.startswith(f'dispatch ready {second_gap} ') for line in self.messages))
+                with desk._local_writer(self.work) as db:
+                    desk._queue_release(db, GAP, 'out_of_time', None, NOW)
+            finally:
+                gate.set()
+            self.assertIsInstance(first_attempt.exception(timeout=5), prepare_grant.Ineligible)
+            sweep.step()
+        self.assertCountEqual(self.calls, [(GAP, first), (second_gap, second)])
+        self.assertIn(f'dispatch queued-release {GAP}', self.messages)
+        self.assertFalse(any(line.startswith(f'dispatch ready {GAP} ') for line in self.messages))
+        self.assertNotIn('run', self.status()['held'][0])
+
+    def test_queued_pending_then_stranded_decisions_are_deduped(self):
+        lease = self.grant(1)
+        run = self.work / 'runs' / 'prepared'
+        (run / 'scratch').mkdir(parents=True)
+        capability = lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+        with desk._local_writer(self.work) as db:
+            desk._ack_dispatch(db, GAP, NOW)
+        lifecycle.finish(self.work, capability, 'missing_lemma', 'offline fixture', now=NOW)
+        self.arm()
+        with self.sweep() as sweep:
+            sweep.step()
+            with desk._local_writer(self.work) as db:
+                db.execute('DELETE FROM release_queue WHERE lease=?', (lease,))
+                self.pending(db, GAP, lease, action='release')
+            sweep.step()
+            sweep.step()
+            with desk._local_writer(self.work) as db:
+                db.execute("UPDATE request SET outcome='not_applied' WHERE lease=?", (lease,))
+            sweep.step()
+            sweep.step()
+            row, = self.status()['held']
+            self.assertEqual((row['state'], row['release']), ('dispatched', 'stranded-decision'))
+            with desk._local_writer(self.work) as db:
+                db.execute("UPDATE lead_job SET phase='submitted',reason='submitted',pr=1 WHERE lease=?", (lease,))
+            sweep.step()
+            sweep.step()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.messages, [f'dispatch queued-release {GAP}', f'dispatch pending-release {GAP}',
+                                         f'dispatch stranded-decision {GAP} {{"decision":"release"}}',
+                                         f'dispatch stranded-decision {GAP} {{"decision":"submitted"}}'])
+
+    def test_settled_and_fault_do_not_retry_or_disclose_exception(self):
+        bad = 'L-meta-43'
+        lease = self.grant(1)
+        other = self.grant(2, bad)
+        self.arm()
+        secret = 'must not log ' + other
+
+        def files(gap, run):
+            if gap == bad:
+                raise ValueError(secret)
+            return BASE, True
+
+        self.do_prepare = files
+        with self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+            sweep.step()
+        self.assertCountEqual(self.calls, [(GAP, lease), (bad, other)])
+        self.assertEqual(len(self.messages), 2)
+        self.assertTrue(self.messages[0].startswith(f'dispatch settled {GAP} '))
+        self.assertTrue(self.messages[1].startswith(f'dispatch fault {bad} '))
+        self.assertNotIn(secret, '\n'.join(self.messages))
+        self.assertNotIn(other, '\n'.join(self.messages))
+        self.assertEqual({row['state'] for row in self.status()['held']}, {'unprepared'})
+
+    def test_status_never_owns_prep_and_second_watcher_is_refused(self):
+        self.assertEqual(self.status(), {'authority': 'authorized', 'intake_armed': False, 'held': []})
+        self.assertFalse((self.work / 'desk').exists())
+        with prepare_grant.ownership(self.work):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(dispatch_sweep.main(['watch'], work=self.work, clock=lambda: NOW), 1)
+            self.assertTrue(output.getvalue().startswith('dispatch fault '))
+            self.assertNotIn('dispatch sweep ready', output.getvalue())
+            self.assertEqual(self.status()['held'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

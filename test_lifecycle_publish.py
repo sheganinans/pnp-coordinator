@@ -1,3 +1,4 @@
+from argparse import Namespace
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import call, patch
 
 import lifecycle_publish as publish
+import race
 
 GAP = 'L-meta-999999999'
 PATH = 'lean/PEqualNP/Outside/L_meta_999999999.lean'
@@ -142,6 +144,50 @@ class PublicationBoundaries(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('git'), 'local Git required')
 class LocalCommit(unittest.TestCase):
+    def test_ordinary_submission_uses_accepted_git_not_competing_prs(self):
+        scratch = race.ROOT / '.workdir' / 'verify'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix='publication-race.') as tmp:
+            root = Path(tmp)
+            base = root / '.workdir' / 'proofs'
+            base.mkdir(parents=True)
+            shutil.copyfile(race.ROOT / 'proof.sh', root / 'proof.sh')
+
+            def git(*args):
+                return subprocess.check_output(['git', '-C', base, *args]).decode().strip()
+
+            git('init', '-q', '--object-format=sha1', '--template=')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                'commit', '--allow-empty', '-qm', 'base')
+            pin = git('rev-parse', 'HEAD')
+            git('update-ref', 'refs/remotes/upstream/main', pin)
+            receipt, ready = root / 'receipt.json', root / 'ready.json'
+            receipt.write_bytes(candidate(pin)['receipt'])
+            ready.write_text(json.dumps(readiness(pin)))
+            args = Namespace(receipt=receipt, cut=None, ref=pin, ready=None)
+            competing = {'pr': URL, 'head': COMMIT, 'state': 'OPEN',
+                         'bot_comment': {'reported_result': 'ACCEPTED', 'head_relation': 'exact-head'}}
+            with (patch.object(race, 'BASE', base), patch.object(race, 'ROOT', root),
+                  patch.object(race, 'public_evidence',
+                               side_effect=lambda _, __, report: report['matching_prs'].append(competing)) as search):
+                dispatch = race.preflight(args)
+                self.assertEqual(dispatch['matching_prs'], [competing])
+                args.ready = ready
+                submit = race.preflight(args)
+                self.assertFalse(submit['present'])
+                self.assertEqual(submit['checked_base'], pin)
+                self.assertEqual(search.call_count, 1)
+
+                target = base / PATH
+                target.parent.mkdir(parents=True)
+                target.write_bytes(SOURCE)
+                git('add', PATH)
+                git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                    'commit', '-qm', 'accepted')
+                args.ref = git('rev-parse', 'HEAD')
+                git('update-ref', 'refs/remotes/upstream/main', args.ref)
+                self.assertTrue(race.preflight(args)['present'])
+
     def test_commit_uses_staged_pin_and_exact_bytes_and_is_deterministic(self):
         # No fetch, push or PR request: both repositories are fixtures on the local filesystem.
         git_path = shutil.which('git')
