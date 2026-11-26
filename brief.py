@@ -15,6 +15,8 @@ import sqlite3
 import subprocess
 import sys
 
+import pair_promise
+
 
 OUTSIDE = "lean/PEqualNP/Outside/"
 STEM = r"L_[a-z0-9_]{1,160}"
@@ -209,6 +211,16 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
     already_present = False
     examples = []
     note_blobs = {}
+    # Reviewed replay semantics can depend on definitions outside the corpus.
+    extra = sorted(path for path in note_paths if not path.startswith(OUTSIDE))
+    if extra:
+        for entry in run(["ls-tree", "-rz", "--full-tree", commit, "--", *extra],
+                         "cannot read pinned definition anchors").split(b"\0"):
+            if entry:
+                meta, filename = entry.split(b"\t", 1)
+                mode, kind, oid = meta.split()
+                if kind == b"blob" and mode == b"100644":
+                    note_blobs[os.fsdecode(filename)] = oid.decode("ascii")
     new_rows = []
     with (_declaration_index(declaration_cache) as index,
           subprocess.Popen(git + ["cat-file", "--batch-command"], env=env, stdin=subprocess.PIPE,
@@ -391,6 +403,11 @@ def brief(args):
     statement_sha = digest(statement.encode())
     notes = _reviewed_notes(note_ids, secret, gap["id"], statement_sha) if note_ids else {}
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
+    replay = (pair_promise.match_statement(statement)
+              if gap.get("kind", "check") == "check" and "search_assignment" not in gap
+              and "PEqualNP.Defs" in gap["imports"] else None)
+    if replay is not None:
+        note_paths.update(pair_promise.ANCHORS)
     commit, present, examples, note_blobs = snapshot(
         args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
@@ -430,6 +447,21 @@ def brief(args):
             "Preserve what was checked and what remains open. A bounded exclusion or a search with no verdict does "
             "not prove the statement false. Stop on lease loss or confirmed settlement.",
         ])
+        if replay is not None and all(note_blobs.get(path) == blob for path, blob in pair_promise.ANCHORS.items()):
+            script = Path(pair_promise.__file__).resolve()
+            command = 'timeout 15s prlimit --as=536870912: -- ' + shlex.join(
+                [sys.executable, str(script), *map(str, replay)])
+            sections.extend([
+                "## Optional pair-promise witness replay",
+                f"Accepted example: `{pair_promise.EXAMPLE}` at the proof pin above. "
+                "The posted statement matches its singleton/pair evaluator shape and the pinned definitions match. "
+                "Run from assigned scratch if this is a new route for this run:",
+                fence(command, "sh"),
+                "A `witness` includes an explicit Lean circuit and a replay of every ordered pair. "
+                "Use the example's proof pattern and submit only the exact Lean-checked candidate. "
+                "`no_witness` or a timeout does not exclude shared circuits. "
+                "Do not repeat a retained run with identical inputs and bounds.",
+            ])
         solver_bin = Path(__file__).resolve().parent / ".workdir" / "search-tools" / "pysat-1.9.dev25-r1" / "bin"
         sections.extend([
             "## Optional local search tools",
