@@ -118,6 +118,38 @@ class DispatchSweep(unittest.TestCase):
         self.assertNotIn(lease, json.dumps([self.messages, self.status()]))
         self.assertNotIn(capability, json.dumps([self.messages, self.status()]))
 
+    def test_wait_ready_recovers_unannounced_binding_until_acknowledged(self):
+        lease = self.grant(1)
+        self.arm()
+        run = self.work / 'runs' / 'unannounced'
+        (run / 'scratch').mkdir(parents=True)
+        output = io.StringIO()
+
+        def wait_for_preparation(_delay):
+            lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+
+        # No sweep notices at all: the consumer must see the committed binding.
+        with (patch.object(dispatch_sweep.time, 'sleep', side_effect=wait_for_preparation),
+              redirect_stdout(output)):
+            self.assertEqual(dispatch_sweep.main(['wait-ready'], work=self.work, clock=lambda: NOW), 0)
+        wake = json.loads(output.getvalue())
+        self.assertEqual(wake['state'], 'ready')
+        self.assertEqual([(row['gap'], row['run'], row['ref']) for row in wake['ready']], [(GAP, str(run), BASE)])
+        self.assertNotIn(lease, output.getvalue())
+        self.assertFalse(self.status()['held'][0]['dispatched'])
+
+        # A fresh operator gets the same ready work without waiting for an edge.
+        self.assertEqual(dispatch_sweep._wait_ready(self.work, lambda: NOW), wake)
+
+        def pause_intake(_delay):
+            with desk._local_writer(self.work) as db:
+                db.execute('UPDATE intake SET armed=0')
+
+        with desk._local_writer(self.work) as db:
+            desk._ack_dispatch(db, GAP, NOW)
+        with patch.object(dispatch_sweep.time, 'sleep', side_effect=pause_intake):
+            self.assertEqual(dispatch_sweep._wait_ready(self.work, lambda: NOW), {'state': 'paused', 'ready': []})
+
     def test_does_not_prepare_disarmed_standby_expired_queued_or_pending(self):
         expired, queued, pending = ('L-meta-1', 'L-meta-2', 'L-meta-3')
         self.grant(1, expired, expiry=NOW)

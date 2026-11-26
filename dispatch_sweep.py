@@ -100,6 +100,19 @@ def status(work, now):
             'held': [_project(work, row, now) for row in rows]}
 
 
+def _wait_ready(work, clock):
+    # A finite completion wakes Main independently of the service's stdout
+    # notification budget. Read the level immediately, then while it is empty.
+    while True:
+        state = status(work, clock())
+        if not state['intake_armed']:
+            return {'state': 'paused', 'ready': []}
+        ready = [row for row in state['held'] if row['state'] == 'ready']
+        if ready:
+            return {'state': 'ready', 'ready': ready}
+        time.sleep(1)
+
+
 def _alert(event, gap, fields):
     suffix = ' ' + json.dumps(fields, separators=(',', ':')) if fields else ''
     return f'dispatch {event} {gap}{suffix}'
@@ -178,10 +191,14 @@ def main(argv=None, *, work=desk.WORK, clock=time.time):
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('watch', help='own preparation and report local dispatch transitions')
     sub.add_parser('status', help='read redacted held generations and readiness, not service or job liveness')
+    sub.add_parser('wait-ready', help='wait for a live prepared grant or an intake pause; read only')
     args = parser.parse_args(argv)
     try:
         if args.command == 'status':
             print(json.dumps(status(work, clock())))
+            return 0
+        if args.command == 'wait-ready':
+            print(json.dumps(_wait_ready(work, clock)))
             return 0
         with prepare_grant.ownership(work), ThreadPoolExecutor(max_workers=desk.CAPACITY) as executor:
             print('dispatch sweep ready', flush=True)
