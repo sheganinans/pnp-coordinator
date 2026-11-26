@@ -1,0 +1,67 @@
+import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { AgentSession, CreateAgentSessionOptions, ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
+import { attachNativeDispatch } from './native_dispatch';
+
+// native-main.sh pins the SDK/engine, exact transcript, profile and exclusive
+// owner lock. This uses the stock CLI's existing TUI factory, not a second UI
+// or a second writer on the same transcript.
+const [root, runtime, python, sessions, sessionFile] = process.argv.slice(2);
+if (!root || !runtime || !python || !sessions || !sessionFile || process.env.OMP_PROFILE !== 'pnp-live') {
+  throw new Error('Use ops/native-main.sh run with the installed pnp-live profile.');
+}
+const moduleAt = (name: string) => import(Bun.resolveSync(name, runtime));
+const { setProfile } = await moduleAt('@oh-my-pi/pi-utils');
+setProfile('pnp-live');
+const { createAgentSession } = await moduleAt('@oh-my-pi/pi-coding-agent');
+const { runRootCommand } = await moduleAt('@oh-my-pi/pi-coding-agent/main');
+const { parseArgs } = await moduleAt('@oh-my-pi/pi-coding-agent/cli/args');
+
+const argv = ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions',
+  '--session-dir', sessions, '--resume', sessionFile];
+await runRootCommand(parseArgs(argv), argv, {
+  async createAgentSession(options: CreateAgentSessionOptions) {
+    let session: AgentSession | undefined;
+    let routeChanged = true;
+    let active: { stop(): Promise<void> } | undefined;
+    const report = (event: object, failed: () => void) => {
+      void appendFile(join(root, '.workdir/native-dispatch-events.jsonl'),
+        JSON.stringify({ at: new Date().toISOString(), event }) + '\n', { mode: 0o600 }).catch(failed);
+    };
+    const owner = (pi: ExtensionAPI) => {
+      const refuse = (_event: unknown, ctx: { ui: { notify(message: string, level: 'warning'): void } }) => {
+        ctx.ui.notify('This terminal owns one Main transcript. Stop it before opening a different session.', 'warning');
+        return { cancel: true };
+      };
+      pi.on('session_before_switch', refuse);
+      pi.on('session_before_branch', refuse);
+      pi.on('session_before_tree', refuse);
+      pi.on('session_start', async (_event, ctx) => {
+        if (active || ctx.mode !== 'tui' || ctx.agent.kind !== 'main') return;
+        const warn = (message: string) => ctx.ui.notify(message, 'warning');
+        const failed = () => warn('Could not save a native dispatch event; inspect the exact lease ledger.');
+        if (!session || session.sessionFile !== sessionFile || routeChanged || session.model?.provider !== 'openai-codex') {
+          report({ state: 'blocked', reason: 'owner-or-model' }, failed);
+          warn('Native dispatch is stopped: verify the exact Main transcript and configured Codex route.');
+          return;
+        }
+        try {
+          active = await attachNativeDispatch(session, { root, runtime, python, sessionFile, report: event => {
+            report(event, failed);
+            if (event.state === 'fault') warn(`Native dispatch ${event.operation} needs review${event.gap ? `: ${event.gap}` : ''}.`);
+          } });
+          report({ state: 'attached' }, failed);
+        } catch {
+          report({ state: 'blocked', reason: 'native-attachment' }, failed);
+          warn('Native dispatch could not attach; inspect the owning Main session before using the manual fallback.');
+        }
+      });
+      pi.on('session_shutdown', async () => { await active?.stop(); });
+    };
+    const built = await createAgentSession({ ...options, enableMCP: false, disableExtensionDiscovery: true,
+      topLevelExtensions: [...(options.topLevelExtensions ?? []), owner] });
+    session = built.session;
+    routeChanged = Boolean(built.modelFallbackMessage);
+    return built;
+  },
+});

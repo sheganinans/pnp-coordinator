@@ -11,6 +11,7 @@ import time
 
 import desk
 import lifecycle
+import native_dispatch
 import prepare_grant
 
 
@@ -41,14 +42,20 @@ def _snapshot(work):
         else:
             binding = 'NULL AS run, NULL AS base, NULL AS phase'
             job_join = ''
+        if native_dispatch._has_table(db):
+            claim = 'n.attempt, n.session, n.phase AS claim_phase, n.run AS claim_run, n.ref AS claim_ref'
+            claim_join = "LEFT JOIN native_dispatch n ON n.lease=l.id AND n.phase IN ('reserved','invoking','stale')"
+        else:
+            claim = 'NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref'
+            claim_join = ''
         rows = db.execute(f"""
             SELECT l.id AS lease, l.gap, l.expiry, d.at IS NOT NULL AS dispatched,
-                   q.lease IS NOT NULL AS queued_release, {binding},
+                   q.lease IS NOT NULL AS queued_release, {binding}, {claim},
                    EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL) AS pending,
                    EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL
                           AND r.action='release') AS pending_release
               FROM lease l LEFT JOIN dispatched d ON d.lease=l.id
-              LEFT JOIN release_queue q ON q.lease=l.id {job_join}
+              LEFT JOIN release_queue q ON q.lease=l.id {job_join} {claim_join}
              WHERE l.closed IS NULL AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
              ORDER BY l.gap
         """)
@@ -80,8 +87,15 @@ def _project(work, row, now, stopped):
         release = 'stranded-decision'
     else:
         release = None
+    claim = {}
+    if claim_phase := row['claim_phase']:
+        # Report the actual claimed binding, not a later binding on this lease.
+        run = _run_fields(work, row['claim_run'], row['claim_ref'])
+        claim['claim'] = {'attempt': row['attempt'], 'session': row['session'], 'phase': claim_phase}
     if row['expiry'] <= now:
         state = 'expired-held'
+    elif claim:
+        state = 'dispatch-' + row['claim_phase']
     elif row['dispatched']:
         state = 'dispatched'
     elif release is not None or row['pending']:
@@ -95,7 +109,7 @@ def _project(work, row, now, stopped):
     else:
         state = 'unprepared'
     return {'gap': gap, 'expiry': row['expiry'], 'state': state, 'release': release,
-            'dispatched': bool(row['dispatched']), 'pending_action': bool(row['pending']), **run}
+            'dispatched': bool(row['dispatched']), 'pending_action': bool(row['pending']), **run, **claim}
 
 
 def status(work, now):
@@ -173,8 +187,8 @@ class Sweep:
             state, release = projected['state'], projected['release']
             if state == 'ready':
                 alerts[lease, state] = _alert(state, gap, {'run': projected['run'], 'ref': projected['ref']})
-            elif state == 'expired-held':
-                alerts[lease, state] = _alert(state, gap, {})
+            elif row['expiry'] <= now:
+                alerts[lease, 'expired-held'] = _alert('expired-held', gap, {})
             if release is not None:
                 fields = {'decision': row['phase']} if release == 'stranded-decision' else {}
                 alerts[lease, release] = _alert(release, gap, fields)

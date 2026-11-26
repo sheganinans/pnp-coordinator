@@ -617,12 +617,25 @@ def export_receipt(db, work, gap):
     return str(path)
 
 
-def _ack_dispatch(db, gap, now):
+def _native_phase(db, lease):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_dispatch'").fetchone():
+        row = db.execute("SELECT phase FROM native_dispatch WHERE lease=?", (lease,)).fetchone()
+        return row["phase"] if row else None
+    return None
+
+
+def _ack_dispatch(db, gap, now, *, run=None):
     if _latched_stop(db):
         raise _UpstreamStopped(_STOPPED)
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL AND expiry>?",
                      (gap, now)).fetchone()
     require(row is not None, "gap is not held and unexpired")
+    binding = (db.execute("SELECT run FROM lead_job WHERE lease=?", (row["id"],)).fetchone()
+               if _has_lead_jobs(db) else None)
+    expected = binding["run"] if binding is not None else None
+    require(run == expected, "acknowledge the exact prepared run with --run; never acknowledge a reoffer")
+    require(_native_phase(db, row["id"]) in (None, "dispatched"),
+            "this lease has a native dispatch claim; reconcile its exact attempt")
     db.execute("INSERT OR IGNORE INTO dispatched(lease,at) VALUES(?,?)", (row["id"], now))
 
 
@@ -772,11 +785,13 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
-                               ("dispatched", "locally acknowledge dispatch for a held unexpired gap"),
+                               ("dispatched", "locally acknowledge an actual manual dispatch"),
                                ("release", "release one held gap now"),
                                ("queue-release", "record a local release decision for the scheduler")]:
         p = sub.add_parser(command, help=help_text)
         p.add_argument("gap")
+        if command == "dispatched":
+            p.add_argument("--run", type=Path, help="exact prepared run; required for prepared leases")
         if command in ("release", "queue-release"):
             p.add_argument("reason", choices=REASONS)
             p.add_argument("--program", help="SHA-256 for exhausted")
@@ -834,7 +849,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 _guard_stop(work)
             with _local_writer(work) as db:
                 if args.command == "dispatched":
-                    _ack_dispatch(db, args.gap, clock())
+                    _ack_dispatch(db, args.gap, clock(), run=str(args.run.absolute()) if args.run else None)
                     code, message = 0, f"dispatched {args.gap}"
                 else:
                     _queue_release(db, args.gap, args.reason, args.program, clock())

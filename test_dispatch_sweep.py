@@ -17,6 +17,7 @@ import brief
 import desk
 import dispatch_sweep
 import lifecycle
+import native_dispatch
 import prepare_grant
 
 
@@ -93,6 +94,88 @@ class DispatchSweep(unittest.TestCase):
             self.assertEqual(dispatch_sweep.main(['status'], work=self.work, clock=lambda: NOW), 0)
         return json.loads(output.getvalue())
 
+    def native(self, *args, now=NOW):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(native_dispatch.main(list(map(str, args)), work=self.work, clock=lambda: now), 0)
+        return json.loads(output.getvalue())
+
+    def test_native_claim_fences_manual_ack_and_ready_until_cancel(self):
+        lease = self.grant(1)
+        self.arm()
+        run = self.work / 'runs' / 'prepared'
+        (run / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+        claim = self.native('reserve', run, BASE, 'MainSession')
+        self.assertEqual(self.status()['held'][0]['state'], 'dispatch-reserved')
+        self.assertEqual(self.native('reserve', run, BASE, 'OtherSession')['state'], 'ineligible')
+        replacement = self.work / 'runs' / 'replacement'
+        (replacement / 'scratch').mkdir(parents=True)
+        with self.assertRaisesRegex(desk.DeskError, 'native dispatch claim'):
+            lifecycle.issue(self.work, GAP, lease, replacement, BASE, now=NOW)
+        with desk._local_writer(self.work) as db, self.assertRaisesRegex(desk.DeskError, 'native dispatch claim'):
+            desk._ack_dispatch(db, GAP, NOW, run=str(run))
+        self.assertEqual(self.native('cancel', run, claim['attempt'], 'MainSession')['state'], 'cancelled')
+        self.assertEqual(self.status()['held'][0]['state'], 'ready')
+
+    def test_native_registration_is_exact_and_idempotent_during_a_beat(self):
+        lease = self.grant(1)
+        self.arm()
+        run = self.work / 'runs' / 'prepared'
+        (run / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+        claim = self.native('reserve', run, BASE, 'MainSession')
+        key = (run, claim['attempt'], 'MainSession')
+        self.assertEqual(self.native('begin', *key)['state'], 'invoking')
+        self.assertEqual(self.native('reserve', run, BASE, 'MainSession')['state'], 'ineligible')
+        self.assertEqual(self.status()['held'][0]['state'], 'dispatch-invoking')
+        with desk._local_writer(self.work) as db:
+            self.pending(db, GAP, lease)
+        receipt = self.native('record', *key, 'NativeJob', 'NativeAgent')
+        self.assertEqual(receipt, {'state': 'dispatched', 'job': 'NativeJob', 'agent': 'NativeAgent'})
+        self.assertEqual(self.native('record', *key, 'NativeJob', 'NativeAgent'), receipt)
+        self.assertTrue(self.status()['held'][0]['dispatched'])
+
+    def test_native_begin_does_not_cross_disarm_or_an_outstanding_release(self):
+        lease = self.grant(1)
+        self.arm()
+        run = self.work / 'runs' / 'prepared'
+        (run / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
+        claim = self.native('reserve', run, BASE, 'MainSession')
+        key = (run, claim['attempt'], 'MainSession')
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=0")
+        self.assertEqual(self.native('begin', *key)['state'], 'ineligible')
+        self.arm()
+        with desk._local_writer(self.work) as db:
+            self.pending(db, GAP, lease, 'release')
+        self.assertEqual(self.native('begin', *key)['state'], 'ineligible')
+        self.assertEqual(self.native('cancel', *key)['state'], 'cancelled')
+
+    def test_late_native_and_manual_ack_cannot_ack_a_same_gap_reoffer(self):
+        lease = self.grant(1)
+        self.arm()
+        old = self.work / 'runs' / 'old'
+        (old / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, lease, old, BASE, now=NOW)
+        claim = self.native('reserve', old, BASE, 'MainSession')
+        key = (old, claim['attempt'], 'MainSession')
+        self.native('begin', *key)
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE lease SET closed='gone' WHERE id=?", (lease,))
+        reoffered = self.grant(2)
+        new = self.work / 'runs' / 'new'
+        (new / 'scratch').mkdir(parents=True)
+        lifecycle.issue(self.work, GAP, reoffered, new, BASE, now=NOW)
+        receipt = self.native('record', *key, 'OldJob', 'OldAgent')
+        self.assertEqual(receipt, {'state': 'stale', 'job': 'OldJob', 'agent': 'OldAgent'})
+        self.assertEqual(self.native('record', *key, 'OldJob', 'OldAgent'), receipt)
+        with desk._local_writer(self.work) as db, self.assertRaisesRegex(desk.DeskError, 'exact prepared run'):
+            desk._ack_dispatch(db, GAP, NOW, run=str(old))
+        row, = self.status()['held']
+        self.assertEqual((row['run'], row['state']), (str(new), 'ready'))
+
     def test_prepares_without_notice_and_reannounces_existing_binding_on_restart(self):
         lease = self.grant(1)
         self.arm()
@@ -149,7 +232,7 @@ class DispatchSweep(unittest.TestCase):
                 db.execute('UPDATE intake SET armed=0')
 
         with desk._local_writer(self.work) as db:
-            desk._ack_dispatch(db, GAP, NOW)
+            desk._ack_dispatch(db, GAP, NOW, run=str(run))
         with patch.object(dispatch_sweep.time, 'sleep', side_effect=pause_intake):
             self.assertEqual(dispatch_sweep._wait_ready(self.work, lambda: NOW), {'state': 'paused', 'ready': []})
 
@@ -295,7 +378,7 @@ class DispatchSweep(unittest.TestCase):
         (run / 'scratch').mkdir(parents=True)
         capability = lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
         with desk._local_writer(self.work) as db:
-            desk._ack_dispatch(db, GAP, NOW)
+            desk._ack_dispatch(db, GAP, NOW, run=str(run))
         lifecycle.finish(self.work, capability, 'missing_lemma', 'offline fixture', now=NOW)
         self.arm()
         with self.sweep() as sweep:

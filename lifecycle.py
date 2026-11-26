@@ -253,6 +253,9 @@ def issue(work, gap, lease, run, base, now=None):
             desk.require(previous["phase"] == "working" and previous["revision"] == 0 and previous["reason"] is None,
                          "completion generation already has an accepted decision")
             previous_run = Path(previous["run"])
+            if str(previous_run) != run:
+                desk.require(desk._native_phase(db, lease) is None,
+                             "cannot replace a prepared run with a native dispatch claim")
         with _completion_files(work, create=True) as directory:
             if previous is not None and previous["run"] == run:
                 desk.require(previous["base"] == base, "cannot change the accepted base of an existing prepared run")

@@ -68,12 +68,12 @@ class Lifecycle(unittest.TestCase):
         run = self.run_dir()
         cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now)
         if dispatch:
-            self.ack()
+            self.ack(run)
         return lease, body, run, cap
 
-    def ack(self, gap=GAP):
+    def ack(self, run, gap=GAP):
         with desk._local_writer(self.work) as db:
-            desk._ack_dispatch(db, gap, self.now)
+            desk._ack_dispatch(db, gap, self.now, run=str(run))
 
     def dispatch(self, command, transport, *, gap=GAP, **kwargs):
         with desk.writer(self.work) as db:
@@ -139,7 +139,7 @@ class Lifecycle(unittest.TestCase):
             lease, _ = self.grant(n, gap)
             run = self.run_dir(gap)
             caps[gap] = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
-            self.ack(gap)
+            self.ack(run, gap)
             self.write_candidate(run)
             self.submit(caps[gap])
         with desk._local_writer(self.work) as db:
@@ -473,7 +473,7 @@ class Lifecycle(unittest.TestCase):
             self.inspect(cap)
         with self.assertRaisesRegex(desk.DeskError, "no operator completion"):
             lifecycle.mount_token(self.work, run)
-        self.ack()
+        self.ack(newer)
         with self.assertRaisesRegex(desk.DeskError, "undispatched"):
             lifecycle.issue(self.work, GAP, lease, newer, BASE, now=self.now)
 
@@ -502,7 +502,7 @@ class Lifecycle(unittest.TestCase):
                 run = self.run_dir(level)
                 cap = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
                 self.now += 100
-                self.ack(gap)
+                self.ack(run, gap)
                 result = self.finish(cap)
                 self.assertEqual((result["phase"], result["release"]), ("release", "queued"))
                 self.assertNotIn("eligible_at", result)
@@ -568,7 +568,7 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(desk.DeskError, "another lease generation"):
             lifecycle.issue(self.work, GAP, replacement, run, BASE, now=self.now)
         new_cap = lifecycle.issue(self.work, GAP, replacement, new_run, BASE, now=self.now)
-        self.ack()
+        self.ack(new_run)
         self.assertEqual(self.finish(cap)["release"], "confirmed")
         self.assertEqual(self.query("SELECT * FROM release_queue"), [])
         self.assertEqual(self.inspect(new_cap)["phase"], "working")
