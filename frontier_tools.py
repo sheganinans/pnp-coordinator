@@ -18,9 +18,9 @@ def frontier_lookup(view: str, key: str, cursor: str = '', pin: str = '') -> dic
 
 @tool  # type: ignore[name-defined]
 def frontier_grant(gap: str) -> dict:
-    """Sol-only: read one exact gap's prepared theorem context (not lease status).
+    """Sol-only: read one exact gap's prepared target and archived desk value observations.
 
-    Use a canonical gap ID from the current question or evidence. A missing projection
-    means unavailable; do not infer lease activity, eligibility, or proof acceptance.
+    Use a canonical gap ID from the current question or evidence. Board prices and frozen
+    lease points have different provenance; neither is present eligibility or proof acceptance.
     """
     return _read_grant(_frontier_root, gap)

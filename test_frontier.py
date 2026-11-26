@@ -331,15 +331,18 @@ class FrontierReplay(unittest.TestCase):
             'statement': 'True', 'imports': [],
         }}))
         args = Namespace(receipt=receipt, checkout=self.store, ref=pin, evidence=None,
-                         frontier_note=(result['note'],))
+                         frontier_note=(result['note'],),
+                         frontier_premise=(str(result['note']), 'Check that the proposition is closed.'))
         with patch.object(frontier, 'DEFAULT', self.root):
             handoff = brief.brief(args)
             self.assertIn(method.read_text(), handoff)
+            self.assertIn('Check that the proposition is closed.', handoff)
             self.assertIn(blobs[ALPHA], handoff)
             self.assertNotIn(token, handoff)
             args.ref, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := True.intro\n'})
             stale = brief.brief(args)
         self.assertNotIn(method.read_text(), stale)
+        self.assertNotIn('Check that the proposition is closed.', stale)
         self.assertIn('source missing or changed at this proof pin', stale)
 
         subprocess.run(cli + ['alert-review', attempt, saved['revision'], 'retained'], check=True)

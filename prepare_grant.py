@@ -86,7 +86,7 @@ def _checkout(base, tree, ref, gap, remaining):
     return 'sparse' if sparse else 'full'
 
 
-def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
+def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, named_review=None):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
@@ -128,6 +128,8 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
             command.extend(['--evidence', evidence])
         for note_id in frontier_notes:
             command.extend(['--frontier-note', str(note_id)])
+        if named_review is not None:
+            command.extend(['--frontier-premise', str(named_review['note']), named_review['premise']])
         with (run / 'brief.md').open('wb') as out:
             timed('brief', subprocess.run, command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,),
                   check=True, timeout=remaining())
@@ -158,7 +160,12 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                 level = 'not posted'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
-            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
+            review = desk.named_review_for_lease(work, token)
+            if review is not None:
+                frontier_notes = tuple(dict.fromkeys((review['note'], *frontier_notes)))[:3]
+                ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, named_review=review)
+            else:
+                ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
         current_token, _ = _current_receipt(work, gap, expected_lease, clock)
         if current_token != token:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')

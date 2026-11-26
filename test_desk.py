@@ -138,7 +138,7 @@ class DeskCommands(unittest.TestCase):
             self.calls.append((action, params.copy()))
             if isinstance(response, BaseException):
                 raise response
-            return response
+            return response() if callable(response) else response
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
@@ -158,9 +158,7 @@ class DeskCommands(unittest.TestCase):
                 "outcome": "reply", "source": "private correlated desk confirmation"}
         return str(self.file("confirmation.json", data | fields))
 
-    def test_stop_uses_only_accepted_root_and_preserves_queued_release(self):
-        gap = self.acquire(1)
-        self.advance()
+    def proof_repo(self):
         base = self.work / "proofs"
         base.mkdir()
 
@@ -171,6 +169,26 @@ class DeskCommands(unittest.TestCase):
                 stderr=subprocess.DEVNULL, text=True).strip()
 
         git("init", "-q", "--object-format=sha1", "--template=")
+        return base, git
+
+    def named_proof_repo(self):
+        # Exercise actual local ref/tree reads without submitting a fetch.
+        for name, value in (("refresh", None), ("available", False)):
+            stub = patch.object(desk.upstream, name, return_value=value)
+            stub.start()
+            self.addCleanup(stub.stop)
+        base, git = self.proof_repo()
+        git("commit", "--allow-empty", "-qm", "initial accepted pin")
+        git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
+        return base, git
+
+    def named_review(self, *, pin="e" * 40, note=17):
+        return {"desk_version": "d" * 64, "note": note, "premise": "Check the two-gate premise.", "proof_pin": pin}
+
+    def test_stop_uses_only_accepted_root_and_preserves_queued_release(self):
+        gap = self.acquire(1)
+        self.advance()
+        base, git = self.proof_repo()
         (base / "nested").mkdir()
         (base / "nested" / "STOP").touch()
         git("add", "nested/STOP")
@@ -498,6 +516,220 @@ class DeskCommands(unittest.TestCase):
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
+    def test_named_replaces_the_next_ordinary_slot_and_binds_only_its_generation(self):
+        _, git = self.named_proof_repo()
+        start = self.now
+        gap = "L-meta-7"
+        review = self.named_review(pin=git("rev-parse", "HEAD"))
+        empty = reply({"gap": None})
+        plain = {"handle": desk.HANDLE}
+        named = plain | {"gap": gap}
+        another = plain | {"another": "1"}
+
+        def checkpoints():
+            # A nomination after ordinary intake cannot replace its hard companion.
+            intent = desk.queue_named(self.work, gap, review, self.now)
+            self.assertEqual(desk.queue_named(self.work, gap, review, self.now), intent)
+            with self.assertRaisesRegex(desk.DeskError, "different named intake"):
+                desk.queue_named(self.work, "L-meta-8", review, self.now)
+            self.assertEqual(desk.named_history(self.work)[0]["state"], "queued")
+            yield from (start + 14, start + 15, start + 29, start + 30, start + 45, start + 60)
+
+        def grant_named():
+            pending, = self.status()["pending"]
+            intent, = desk.named_history(self.work)
+            self.assertEqual((pending["action"], pending["gap"]), ("next", gap))
+            self.assertEqual((intent["gap"], intent["state"], intent["review"]), (gap, "pending", review))
+            return reply(receipt(7))
+
+        self.run_schedule(
+            ordinary_only=False, jumps=checkpoints(),
+            requests=[(start, "next", plain, empty),
+                      (start + 15, "next", plain | {"hard": "1"}, empty),
+                      (start + 30, "next", named, grant_named),
+                      (start + 45, "next", another | {"hard": "1"}, empty),
+                      (start + 60, "next", another, empty)],
+        )
+        intent, = desk.named_history(self.work, gap, 1)
+        self.assertEqual((intent["state"], intent["outcome"], intent["observed_gap"]),
+                         ("resolved", f"grant {gap}", gap))
+        self.assertEqual(self.status()["undispatched"], [gap])
+        token = receipt(7)["lease"]["id"]
+        self.assertEqual(desk.named_review_for_lease(self.work, token), review)
+        self.assertNotIn(token, json.dumps(intent))
+        self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}))
+        self.assertIsNone(desk.named_review_for_lease(self.work, token))
+        self.advance()
+        ordinary_grant = receipt(7) | {"lease": receipt(8)["lease"]}
+        self.cmd("next", response=reply(ordinary_grant))
+        self.assertIsNone(desk.named_review_for_lease(self.work, ordinary_grant["lease"]["id"]))
+
+    def test_named_skips_exact_accepted_file_not_an_unaccepted_pr_or_reduction(self):
+        base, git = self.named_proof_repo()
+        review = self.named_review(pin=git("rev-parse", "HEAD"))
+        start = self.now
+        first, second = "L-meta-2", "L-meta-3"
+        desk.queue_named(self.work, first, review, start)
+
+        def commit_paths(*paths):
+            for path in paths:
+                file = base / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("-- fixture proof\n")
+            git("add", *paths)
+            git("commit", "-qm", "fixture paths")
+
+        commit_paths(receipt(2)["gap"]["file"], "lean/PEqualNP/Outside/R_meta_3.lean",
+                     "lean/PEqualNP/Outside/L_meta_30.lean")
+        git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
+        commit_paths(receipt(3)["gap"]["file"])
+        git("update-ref", "refs/pull/42/head", "HEAD")
+
+        def checkpoints():
+            intent, = desk.named_history(self.work, first)
+            self.assertEqual((intent["state"], intent["outcome"]), ("skipped", "accepted_proof"))
+            desk.queue_named(self.work, second, review, self.now)
+            yield start + 15
+
+        plain = {"handle": desk.HANDLE}
+        self.run_schedule(
+            jumps=checkpoints(),
+            requests=[(start, "next", plain, reply({"gap": None})),
+                      (start + 15, "next", plain | {"gap": second}, reply(receipt(3)))],
+        )
+        self.assertEqual(self.status()["undispatched"], [second])
+        self.assertEqual([x["gap"] for x in desk.named_history(self.work)], [second, first])
+
+    def test_wrong_named_grant_stays_captured_and_requires_exact_inactivity(self):
+        _, git = self.named_proof_repo()
+        start = self.now
+        gap = "L-meta-4"
+        wrong = receipt(5)
+        wrong_gap, wrong_token = wrong["gap"]["id"], wrong["lease"]["id"]
+        review = self.named_review(pin=git("rev-parse", "HEAD"))
+        desk.queue_named(self.work, gap, review, start)
+        plain = {"handle": desk.HANDLE}
+        log = self.run_schedule(
+            jumps=[start + 15, start + 60],
+            requests=[(start, "next", plain | {"gap": gap}, reply(wrong))],
+        )
+        self.assertIn("named next granted a different gap", log)
+        self.assertNotIn(wrong_token, log)
+        state = self.status()
+        self.assertEqual((state["active"], state["undispatched"]), ([], []))
+        item, = state["pending"]
+        self.assertEqual((item["gap"], item["action"], item["status"]), (gap, "next", 200))
+        intent, = desk.named_history(self.work)
+        self.assertEqual((intent["state"], intent["outcome"], intent["observed_gap"]),
+                         ("pending", "mismatched_grant", wrong_gap))
+        self.assertNotIn(wrong_token, json.dumps(intent))
+        self.assertIsNone(desk.named_review_for_lease(self.work, wrong_token))
+        with self.assertRaisesRegex(desk.DeskError, "reconcile pending named intake"):
+            desk.queue_named(self.work, gap, review, self.now)
+
+        self.cmd("recover", item["id"], code=2)
+        for fields in ({"outcome": "not_applied"},
+                       {"status": 200, "body": wrong},
+                       {"status": 200, "body": receipt(4)},
+                       {"outcome": "inactive", "affected_lease": wrong_token, "affected_gap": gap},
+                       {"outcome": "inactive", "affected_lease": receipt(4)["lease"]["id"],
+                        "affected_gap": wrong_gap}):
+            self.cmd("recover", item["id"], "--evidence", self.evidence(item, **fields), code=2)
+        self.assertEqual(self.status()["pending"], [item])
+        evidence = self.evidence(item, outcome="inactive", affected_lease=wrong_token, affected_gap=wrong_gap)
+        self.cmd("recover", item["id"], "--evidence", evidence)
+        intent, = desk.named_history(self.work)
+        self.assertEqual((intent["state"], intent["outcome"], intent["observed_gap"]),
+                         ("resolved", "inactive", wrong_gap))
+        self.run_schedule(jumps=[], requests=[(self.now, "next", plain, reply({"gap": None}))])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_named_unavailable_stale_and_now_held_do_not_block_ordinary_intake(self):
+        plain, empty = {"handle": desk.HANDLE}, reply({"gap": None})
+        review = self.named_review()
+        desk.queue_named(self.work, "L-meta-2", review, self.now)
+        self.run_schedule(jumps=[], requests=[(self.now, "next", plain, empty)])
+        self.advance()
+        desk.queue_named(self.work, "L-meta-3", review, self.now)
+        self.now += desk.NAMED_REVIEW_MAX_AGE
+        self.run_schedule(jumps=[], requests=[(self.now, "next", plain, empty)])
+        self.advance()
+        desk.queue_named(self.work, "L-meta-4", review, self.now)
+        self.acquire(4)  # Manual next does not consume named intent.
+        self.assertEqual(desk.named_history(self.work)[0]["state"], "queued")
+        self.advance()
+        self.run_schedule(jumps=[], requests=[(self.now, "next", plain | {"another": "1"}, empty)])
+        self.assertEqual([x["outcome"] for x in desk.named_history(self.work)],
+                         ["already_held", "review_expired", "git_unavailable"])
+
+    def test_local_release_queued_during_named_probe_takes_transport_first(self):
+        first = self.acquire(1)
+        self.advance()
+        _, git = self.named_proof_repo()
+        start = self.now
+        gap = "L-meta-2"
+        desk.queue_named(self.work, gap, self.named_review(pin=git("rev-parse", "HEAD")), start)
+        real_lookup = desk.upstream.pinned_proof_blobs
+        release_queued = False
+
+        def lookup(*args):
+            nonlocal release_queued
+            if not release_queued:
+                self.cmd("queue-release", first, "other")
+                release_queued = True
+            return real_lookup(*args)
+
+        with patch.object(desk.upstream, "pinned_proof_blobs", side_effect=lookup):
+            self.run_schedule(
+                jumps=[start + desk.SPACING],
+                requests=[(start, "release", {"lease": receipt(1)["lease"]["id"], "reason": "other"},
+                           reply({"released": first, "reason": "other"})),
+                          (start + desk.SPACING, "next", {"handle": desk.HANDLE, "gap": gap},
+                           reply(receipt(2)))],
+            )
+        self.assertEqual(self.status()["undispatched"], [gap])
+
+    def test_stop_appearing_during_named_probe_cancels_without_sending(self):
+        base, git = self.named_proof_repo()
+        gap = "L-meta-3"
+        review = self.named_review(pin=git("rev-parse", "HEAD"))
+        desk.queue_named(self.work, gap, review, self.now)
+        real_lookup = desk.upstream.pinned_proof_blobs
+
+        def lookup(*args):
+            blobs = real_lookup(*args)
+            (base / "STOP").touch()
+            git("add", "STOP")
+            git("commit", "-qm", "accepted root STOP")
+            git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
+            return blobs
+
+        with patch.object(desk.upstream, "pinned_proof_blobs", side_effect=lookup):
+            log = self.run_schedule(jumps=[], requests=[])
+        intent, = desk.named_history(self.work)
+        self.assertEqual((intent["state"], intent["outcome"]), ("skipped", "upstream_stop"))
+        self.assertEqual(self.status()["intake"]["blocker"], "upstream_stop")
+        self.assertIn(f"upstream STOP {git('rev-parse', 'HEAD')}", log)
+        self.assertEqual(self.calls, [])
+
+    def test_named_queue_validates_exact_review_and_replaces_only_expired_intent(self):
+        gap = "L-meta-2"
+        review = self.named_review()
+        for fields in ({"note": True}, {"note": 0}, {"desk_version": "g" * 64}, {"proof_pin": "e" * 41},
+                       {"premise": "x" * 513}, {"premise": "line\nbreak"}, {"premise": str(UUID(int=1))},
+                       {"receipt_path": "/private"}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(desk.DeskError, "invalid named intake review"):
+                desk.queue_named(self.work, gap, review | fields, self.now)
+        self.assertEqual(desk.named_history(self.work), [])
+        first = desk.queue_named(self.work, gap, review, self.now)
+        self.now += desk.NAMED_REVIEW_MAX_AGE
+        next_review = review | {"note": 18}
+        second = desk.queue_named(self.work, gap, next_review, self.now)
+        self.assertGreater(second, first)
+        new, old = desk.named_history(self.work, gap)
+        self.assertEqual((new["state"], new["review"]), ("queued", next_review))
+        self.assertEqual((old["state"], old["outcome"], old["review"]), ("skipped", "review_expired", review))
+
     def test_paired_schedule_skips_hard_if_ordinary_fills_fifth_slot(self):
         for n in range(1, 5):
             self.acquire(n)
@@ -695,8 +927,9 @@ class DeskCommands(unittest.TestCase):
             item, = self.status()["pending"]
             self.assertEqual((item["action"], item["sent"]), ("next", uncertain))
             self.assert_timing(uncertain + 5, uncertain + 15)
-            yield uncertain + 20  # The send-time floor has passed, but the pending row still fences intake.
-            self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+            yield uncertain + 14
+            self.assertEqual(self.status()["quarantined_intake"], [item["id"]])
+            self.assertEqual(self.status()["intake"]["blocker"], "retry_floor")
             evidence = self.evidence(item, status=200, body=body, observed_at=observed, retry_after="900")
             self.assertEqual(self.cmd("recover", item["id"], "--evidence", evidence, code=1),
                              "empty (15-second poll)")
@@ -853,7 +1086,7 @@ class DeskCommands(unittest.TestCase):
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
 
-    def test_schedule_never_replays_ambiguous_next_but_releases_and_renews(self):
+    def test_schedule_reserves_one_ambiguous_slot_but_releases_renews_and_dispatches_other_grants(self):
         first, second = self.two_live_leases()
         third = self.acquire(3)
         self.advance()
@@ -862,7 +1095,7 @@ class DeskCommands(unittest.TestCase):
         def checkpoints():
             self.cmd("queue-release", third, "other")
             yield start + 1
-            yield from (first + 260, first + 600, second + 600, first + 800)
+            yield from (first + 260, first + 275, first + 600, second + 600, first + 800)
 
         log = self.run_schedule(
             jumps=checkpoints(),
@@ -870,6 +1103,8 @@ class DeskCommands(unittest.TestCase):
                 (start, "next", {"handle": desk.HANDLE, "another": "1"}, TimeoutError("private-value")),
                 (start + 1, "release", {"lease": str(UUID(int=3)), "reason": "other"},
                  reply({"released": third, "reason": "other"})),
+                (first + 260, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(4))),
+                (first + 275, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(5))),
                 (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
@@ -880,7 +1115,30 @@ class DeskCommands(unittest.TestCase):
         state = self.status()
         item, = state["pending"]
         self.assertEqual((item["action"], item["gap"], item["sent"]), ("next", None, start))
-        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600])
+        self.assertEqual(state["quarantined_intake"], [item["id"]])
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600, None, None])
+        self.assertIn("L-meta-4", state["undispatched"])
+        self.assertIn("L-meta-5", state["undispatched"])
+
+    def test_second_unanswered_next_fences_intake_and_manual_next_cannot_bypass_quarantine(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        self.run_schedule(
+            ordinary_only=False, jumps=[start + 15, start + 30, start + 45],
+            requests=[
+                (start, "next", params, TimeoutError()),
+                (start + 15, "next", params | {"another": "1"}, TimeoutError()),
+            ],
+        )
+        state = self.status()
+        original, second = state["pending"]
+        self.assertEqual(state["quarantined_intake"], [original["id"]])
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.cmd("next", code=2)
+        self.now += desk.REQUEST_TIMEOUT
+        self.cmd("quarantine-next", second["id"], code=2)
+        self.assertEqual(len(self.calls), 2)
 
     def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
         first, second = self.two_live_leases()

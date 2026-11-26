@@ -28,9 +28,13 @@ def _child_page(root: str, view: str, key: str, cursor: str, pin: str) -> bytes:
 
     try:
         if view == 'prepared-grant':
+            from desk_opportunity_store import history as desk_history
             from frontier_grants import lookup as lookup_grant
-            grant = lookup_grant(Path(root).absolute(), key)
-            page = {'grant': grant} if grant is not None else _unavailable('source', 'no prepared grant context')
+            local = Path(root).absolute()
+            grant = lookup_grant(local, key)
+            observations = desk_history(local, key, limit=3)
+            page = {'grant': grant, 'desk_observations': observations} if grant or observations else (
+                _unavailable('source', 'no prepared grant context or archived desk observations'))
             payload = encode(page).encode('ascii')
             if len(payload) <= _MAX_BYTES:
                 return payload
