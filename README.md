@@ -26,6 +26,7 @@
 | `python3 lifecycle_runner.py --help` | Runs, inspects and reconciles the trusted worker for lead decisions. `status` shows per-revision phase timings; `retry-check` handles local checker faults before publication. The worker uses credential-free Bubblewrap for verification, then can push, perform the final exact beat, open/confirm the PR and queue `submitted`. |
 | `python3 verdict.py PR "$RUN/ready.json"` | Read-only comparison of the upstream PR with the submitted readiness record. Does not open, retry, or release anything. |
 | `python3 frontier.py --help` | Collects public evidence separately from the desk. `resume` recovers compact state and unread pushes; `alert-review` records Main's review. `core`, `notes`, `catalog`, `commits`, and `history` retrieve local evidence. |
+| `python3 prune_runs.py plan\|apply\|watch` | Preview or remove rebuildable detached proof worktrees after confirmed release and one hour of retention. Leaves notes, evidence, candidates and archived pins intact. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
 
 ## Handoff before live use
@@ -113,6 +114,12 @@ On a sweep notice, lead completion or resume, compare `python3 dispatch_sweep.py
 A lease counts toward five until the desk confirms release or loss. Record `finish` as soon as the decision is made. [The public desk asks for at least 20 minutes of work before returning an unresolved hard step](https://pequalnp.com/join.txt). The owner explicitly chose different local turnover: once a release decision is recorded, send it without a local hold, including for unresolved hard/open work. This does not change the public desk's guidance. Use `does_not_elaborate` only when the posted statement itself fails to elaborate, not for a candidate compile failure. Main uses `queue-release` for legacy or operator-owned cases and alone may report `exhausted` with a verified program SHA-256. A finished job, checker timeout, or competing PR is not itself a release decision.
 
 `queue-release` and `dispatched` commit locally without waiting for the HTTP lock. The scheduler sends eligible releases as soon as the transport is free, ahead of due beats and either kind of intake, at capacity or with intake disarmed. Release bypasses all timing floors, not transport serialization, owner standby or exact-generation fences. An in-flight or uncertain beat for the same lease prevents sending the release, not recording the decision; a confirmed loss clears it. `queued_releases` lists unsent decisions; `release released GAP` or `release gone GAP` confirms that the slot cleared. A release timeout moves the decision to `pending`; reconcile it rather than resending. On a confirmed throttle the lease remains held; inspect before requeuing. After restart, reconcile queued and pending items before dispatching or resuming a lead for that gap.
+
+### Completed run cleanup
+
+Keep one Main-owned `pnp-run-prune` service running `exec python3 -u prune_runs.py watch`, ready on `^prune ready`, with notifications limited to `^prune fault`. It checks immediately, then every five minutes, and removes at most 24 eligible trees per pass. Use `python3 prune_runs.py plan` to preview a batch or `apply` for immediate cleanup. These commands do not call the desk; their lock serializes automatic and manual cleanup.
+
+Remove only the `tree/` checkout after an exact recorded release or a desk `gone` reply to that release has been confirmed for at least one hour. It must be inactive, detached at the recorded pin still reachable from accepted main, and clean apart from standard generated Lake build data. Any local modifications, unknown ignored files, lock, or process reference keeps the tree. `work.md`, `brief.md`, `scratch/`, the ledger and verifier evidence remain. Keep new evidence in scratch, not the checkout. For a pruned tree, read an accepted source with `git -C .workdir/proofs show SHA:PATH` or recreate the exact detached pin in a fresh scratch worktree, then attach the runtime; do not resume work in the retired path.
 
 ## Lead-owned completion
 
