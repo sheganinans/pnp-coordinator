@@ -1,5 +1,6 @@
 """Run isolated Sol frontier analysis; push only model-selected material changes."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
 import os
@@ -20,6 +21,9 @@ MODEL = 'openai-codex/gpt-6.2-sol'
 AGENT = 'FrontierAnalyst'
 ID = re.compile(r'[a-z0-9][a-z0-9-]{0,79}')
 CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+WORK_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
+NATIVE_TIMEOUT = 'Error: --max-time reached before the run ended; any running jobs were cancelled.'
+IDLE_CHECK = 1
 
 
 def bounded(path, limit):
@@ -182,10 +186,19 @@ def batch_name(rows):
     return f"{rows[0]['kind']}-{rows[0]['seq']}-{rows[-1]['seq']}"
 
 
-def run_batch(rows):
+def batch_attempt(batch):
+    attempt = batch
+    revision = 0
+    while (DEFAULT / 'attempts' / attempt / 'cancelled-timeout.json').is_file():
+        revision += 1
+        attempt = f'{batch}-r{revision}'
+    return attempt
+
+
+def run_batch(rows, attempt_id):
     kind = rows[0]['kind']
     batch = batch_name(rows)
-    attempt = DEFAULT / 'attempts' / batch
+    attempt = DEFAULT / 'attempts' / attempt_id
     if (attempt / 'complete.json').is_file():
         completed = json.loads(bounded(attempt / 'complete.json', 2048))
         return (json.loads(bounded(attempt / 'parent-update.json', 8192)) if completed['push'] else None)
@@ -212,16 +225,30 @@ def run_batch(rows):
         'checks, not proof verdicts or solved obligations. A research-note file or a hub record is published '
         'context, not an accepted theorem. Do not treat lexical shapes as theorems or unreviewed PRs as accepted. '
         'If mathematical evidence is absent, retain that uncertainty. Stop after these exact observation IDs. '
+        'Select the most relevant lead. Make at most three frontier_lookup calls and one frontier_grant '
+        'call for it. Do not spawn specialists during automatic triage; name the independent check instead. '
+        'Return needs-evidence if the assigned data does not support a useful conclusion. '
         'Cite at least one assigned observation in any push. An extra accepted observation is allowed only '
         'to corroborate a cited assigned PR with the exact same path and blob. '
         + source + encode(observations)
     )
-    return analyze(batch, batch, capsule, scope=rows)
+    return analyze(batch, attempt_id, capsule, scope=rows)
 
 
 def emit(report):
     if report is not None:
         print('frontier significant ' + encode(report), flush=True)
+
+
+def activity_details(kind, pending):
+    first, last = pending['first'], pending['last']
+    if type(first) is not int or type(last) is not int or not 0 < first <= last:
+        raise ValueError('invalid interrupted analysis range')
+    batch = f'{kind}-{first}-{last}'
+    attempt = pending['attempt']
+    if not re.fullmatch(batch + r'(?:-r[1-9][0-9]*)?', attempt):
+        raise ValueError('invalid interrupted analysis attempt')
+    return batch, attempt
 
 
 def reconcile_activity(root, state, cursors):
@@ -232,25 +259,44 @@ def reconcile_activity(root, state, cursors):
         if not saved:
             continue
         pending = saved[0]
+        batch, attempt = activity_details(kind, pending)
         first, last = pending['first'], pending['last']
-        name = f'{kind}-{first}-{last}'
-        if type(first) is not int or type(last) is not int or not 0 < first <= last:
-            raise ValueError('invalid interrupted analysis range')
-        path = root / 'attempts' / name
+        path = root / 'attempts' / attempt
+        luna = path.with_name(batch + '-luna')
         if last <= cursors[kind] or (path / 'complete.json').is_file():
             cursors[kind] = max(last, cursors[kind])
             save(state, cursors)
-        elif path.exists() or (
-            (luna := path.with_name(name + '-luna')).exists() and not (luna / 'reports.json').is_file()
-        ):
-            # An ambiguous native call must not be replayed even if new evidence
-            # has since changed the next batch range.
+        elif (path / 'cancelled-timeout.json').is_file():
+            pass  # Operator confirmed cancellation; select a fresh attempt without advancing.
+        elif path.exists() or (luna.exists() and not (luna / 'reports.json').is_file()):
             blocked.add(kind)
             save(activity, {**pending, 'phase': 'needs-reconciliation'})
-            print(f'frontier analyst fault {kind} {first} {last}', flush=True)
+            print(f'frontier analyst fault {kind} {first} {last}: retained attempt {attempt}', flush=True)
             continue
         activity.unlink()
     return blocked
+
+
+def _retry_timeout(root, attempt):
+    kind, _, _ = attempt.partition('-')
+    if kind not in LANES:
+        raise ValueError('expected a lane attempt ID')
+    activity = root / f'analysis-{kind}.json'
+    saved = small_json(activity, 2048)
+    if not saved or saved[0]['phase'] != 'needs-reconciliation':
+        raise ValueError('lane is not paused for reconciliation')
+    batch, recorded = activity_details(kind, saved[0])
+    if recorded != attempt:
+        raise ValueError('not the exact paused attempt')
+    path = root / 'attempts' / attempt
+    intent = json.loads(bounded(path / 'intent.json', 16384))
+    if (intent['batch'], intent['attempt']) != (batch, attempt):
+        raise ValueError('attempt intent does not match the paused batch')
+    if ((path / 'complete.json').exists() or any(path.glob(f'*/{AGENT}.json'))
+            or bounded(path / 'stderr.log', 65536).splitlines()[-1:] != [NATIVE_TIMEOUT]):
+        raise ValueError('no confirmed native cancellation without a result')
+    save(path / 'cancelled-timeout.json', {'batch': batch, 'attempt': attempt})
+    activity.unlink()
 
 
 def watch():
@@ -258,32 +304,52 @@ def watch():
     with (DEFAULT / 'analyst.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = DEFAULT / 'analysis-cursor.json'
-        cursors = json.loads(bounded(state, 2048)) if state.exists() else {'accepted': 0, 'advisory': 0}
+        cursors = json.loads(bounded(state, 2048)) if state.exists() else dict.fromkeys(LANES, 0)
         blocked = reconcile_activity(DEFAULT, state, cursors)
         print('frontier analyst ready', flush=True)
+        _drain(state, cursors, blocked)
+
+
+def _drain(state, cursors, blocked):
+    # Only the coordinator writes cursor and activity files. A slow Luna or
+    # Sol request must not prevent the other lane from reading new work.
+    active = {}
+    with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
         while True:
             for kind in LANES:
-                if kind in blocked:
+                if kind in blocked or kind in active:
                     continue
                 rows = next_batch(DEFAULT, cursors[kind], kind)
                 if not rows:
                     continue
                 activity = DEFAULT / f'analysis-{kind}.json'
-                pending = {'attempt': batch_name(rows), 'first': rows[0]['seq'], 'last': rows[-1]['seq']}
+                pending = {'attempt': batch_attempt(batch_name(rows)), 'first': rows[0]['seq'],
+                           'last': rows[-1]['seq']}
                 save(activity, {**pending, 'phase': 'in-flight'})
+                active[kind] = (pool.submit(run_batch, rows, pending['attempt']), activity, pending)
+            if not active:
+                time.sleep(IDLE_CHECK)
+                continue
+            idle_lanes = len(active) + len(blocked) < len(LANES)
+            done, _ = wait([job[0] for job in active.values()],
+                           timeout=IDLE_CHECK if idle_lanes else None, return_when=FIRST_COMPLETED)
+            for kind in tuple(active):
+                job, activity, pending = active[kind]
+                if job not in done:
+                    continue
+                del active[kind]
                 try:
-                    report = run_batch(rows)
-                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
-                    # Preserve the interrupted attempt without blocking the other source.
+                    report = job.result()
+                except WORK_ERRORS as exc:
                     blocked.add(kind)
                     save(activity, {**pending, 'phase': 'needs-reconciliation'})
-                    print(f"frontier analyst fault {kind} {rows[0]['seq']} {rows[-1]['seq']}", flush=True)
+                    print(f"frontier analyst fault {kind} {pending['first']} {pending['last']}: "
+                          f"{pending['attempt']} ({type(exc).__name__})", flush=True)
                     continue
-                cursors[kind] = rows[-1]['seq']
+                cursors[kind] = pending['last']
                 save(state, cursors)
                 activity.unlink()
                 emit(report)
-            time.sleep(180)
 
 
 def main():
@@ -294,6 +360,8 @@ def main():
     run.add_argument('batch')
     run.add_argument('attempt')
     run.add_argument('capsule', type=Path, help='operator-reviewed question and bounded evidence')
+    retry = commands.add_parser('retry-timeout', help='after native cancellation, reopen the paused lane')
+    retry.add_argument('attempt')
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -302,8 +370,12 @@ def main():
         else:
             with (DEFAULT / 'analyst.lock').open('ab') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                emit(analyze(args.batch, args.attempt, bounded(args.capsule, 8192)))
-    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                if args.command == 'retry-timeout':
+                    _retry_timeout(DEFAULT, args.attempt)
+                    print(f'frontier analyst retry prepared {args.attempt}', flush=True)
+                else:
+                    emit(analyze(args.batch, args.attempt, bounded(args.capsule, 8192)))
+    except WORK_ERRORS as exc:
         # CalledProcessError/TimeoutExpired include the full capsule in their argv.
         detail = str(exc) if not isinstance(exc, subprocess.SubprocessError) else type(exc).__name__
         parser.exit(1, f'frontier analysis: {detail}; reconcile the private attempt before retrying\n')

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from threading import Event
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -396,6 +397,83 @@ class FrontierReplay(unittest.TestCase):
         self.scan()
         with self.assertRaisesRegex(ValueError, 'does not corroborate'):
             frontier_analyze._check_scope(self.root, report['evidence'], scope)
+
+    def test_ready_accepted_backlog_drains_while_advisory_is_blocked(self):
+        files = {f'{OUTSIDE}L_meta_{i}.lean': f'theorem example_{i} : True := by trivial\n'.encode()
+                 for i in range(101, 110)}
+        pin, blobs = self.commit(files)
+        self.set_pr(77, ALPHA, HEAD_A, blobs[ALPHA], merged=True)
+        self.listed = [77]
+        inbox = self.scan()
+        self.command('bootstrap')
+        note = self.root / 'reviewed.txt'
+        note.write_text('A fixture showing a reusable proof method.', encoding='utf-8')
+        self.command('record', 'Fixture method', note, '--core', '--source', f'{pin}:{ALPHA}')
+        self.command('bootstrap', '--caught-up')
+        accepted = self.rows(inbox, 'accepted')
+        advisory, = self.rows(inbox, 'advisory')
+        self.assertEqual(len(accepted), 9)
+        advisory_started, next_accepted = Event(), Event()
+        processed = []
+
+        def run(rows, attempt):
+            if rows[0]['kind'] == 'advisory':
+                advisory_started.set()
+                if not next_accepted.wait(5):
+                    raise AssertionError('advisory prevented the next accepted batch')
+                raise ValueError('advisory needs reconciliation')
+            self.assertTrue(advisory_started.wait(5))
+            processed.extend(row['seq'] for row in rows)
+            if len(processed) == len(accepted):
+                next_accepted.set()
+
+        state = self.root / 'analysis-cursor.json'
+        with (patch.object(frontier_analyze, 'DEFAULT', self.root),
+              patch.object(frontier_analyze, 'run_batch', run),
+              patch.object(frontier_analyze.time, 'sleep', side_effect=StopIteration),
+              redirect_stdout(io.StringIO())):
+            with self.assertRaises(StopIteration):
+                frontier_analyze._drain(state, {'accepted': 0, 'advisory': 0}, set())
+        self.assertEqual(processed, sorted(row['seq'] for row in accepted))
+        self.assertEqual(json.loads(state.read_text()), {'accepted': max(processed), 'advisory': 0})
+        self.assertFalse((self.root / 'analysis-accepted.json').exists())
+        paused = json.loads((self.root / 'analysis-advisory.json').read_text())
+        self.assertEqual((paused['phase'], paused['first']), ('needs-reconciliation', advisory['seq']))
+
+    def test_timeout_retry_preserves_failed_evidence_and_reconciles_the_new_attempt(self):
+        name = 'accepted-832-839'
+        blocked = self.root / 'analysis-accepted.json'
+        state = self.root / 'analysis-cursor.json'
+        cursors = {'accepted': 831, 'advisory': 0}
+        frontier_analyze.save(state, cursors)
+        marker = {'attempt': name, 'first': 832, 'last': 839, 'phase': 'needs-reconciliation'}
+        frontier_analyze.save(blocked, marker)
+        previous = self.root / 'attempts' / name
+        previous.mkdir(parents=True)
+        frontier_analyze.save(previous / 'intent.json', {'batch': name, 'attempt': name})
+        stderr = previous / 'stderr.log'
+        stderr.write_text('unknown error\n')
+        with self.assertRaisesRegex(ValueError, 'no confirmed native cancellation'):
+            frontier_analyze._retry_timeout(self.root, name)
+        self.assertTrue(blocked.is_file())
+        stderr.write_text(frontier_analyze.NATIVE_TIMEOUT + '\n')
+        frontier_analyze._retry_timeout(self.root, name)
+        self.assertEqual(json.loads(state.read_text()), cursors)
+        self.assertTrue((previous / 'cancelled-timeout.json').is_file())
+        self.assertEqual(stderr.read_text(), frontier_analyze.NATIVE_TIMEOUT + '\n')
+        self.assertFalse(blocked.exists())
+        with patch.object(frontier_analyze, 'DEFAULT', self.root):
+            retry = frontier_analyze.batch_attempt(name)
+        self.assertEqual(retry, name + '-r1')
+        fresh = previous.with_name(retry)
+        fresh.mkdir()
+        frontier_analyze.save(blocked, {**marker, 'attempt': retry, 'phase': 'in-flight'})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(frontier_analyze.reconcile_activity(self.root, state, cursors), {'accepted'})
+        self.assertEqual(json.loads(state.read_text())['accepted'], 831)
+        frontier_analyze.save(fresh / 'complete.json', {'push': False})
+        self.assertEqual(frontier_analyze.reconcile_activity(self.root, state, cursors), set())
+        self.assertEqual(json.loads(state.read_text())['accepted'], 839)
 
     def test_card_handoff_checks_exact_statement_and_current_revision(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'
