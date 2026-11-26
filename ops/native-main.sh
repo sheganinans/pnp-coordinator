@@ -47,6 +47,12 @@ case ${1:-} in
         ln -s pi-coding-agent "$stage/node_modules/@oh-my-pi/coding-agent"
         [[ -f $relay/extension/messages.ts && -f $stage/node_modules/@oh-my-pi/coding-agent/src/tools/browser/relay/protocol.ts ]] ||
             fail 'pinned SDK sibling source is incomplete'
+        # The source frontend must not ask the matching compiled daemon to
+        # upgrade merely because the package was installed more recently.
+        shopt -s nullglob
+        touch -d @0 -- "$stage/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts" \
+            "$stage/node_modules/@oh-my-pi/pi-natives"/{src,dist,}/*.node
+        shopt -u nullglob
         (
             cd -- "$stage"
             BUN_BE_BUN=1 "$engine" -e 'await import("@oh-my-pi/pi-coding-agent/main")'

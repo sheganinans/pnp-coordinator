@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentSession, CreateAgentSessionOptions, ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
@@ -14,6 +15,15 @@ if (!root || !runtime || !python || !sessions || !sessionFile || (profile !== 'p
 const moduleAt = (name: string) => import(Bun.resolveSync(name, runtime));
 const { setProfile } = await moduleAt('@oh-my-pi/pi-utils');
 setProfile(profile || undefined);
+// Daemon negotiation orders builds by executable/source mtimes. Do not
+// let this frontend replace the compiled supervisor and its live services.
+const { daemonBuildId } = await moduleAt('@oh-my-pi/pi-coding-agent/daemon/build');
+const engine = statSync(process.execPath);
+const stockStamp = Math.floor(engine.mtimeMs) * 1000 + engine.size % 1000;
+const [sdkVersion, sdkStamp] = daemonBuildId().split('+');
+if (sdkVersion !== '19.1.0' || !Number.isSafeInteger(Number(sdkStamp)) || Number(sdkStamp) > stockStamp) {
+  throw new Error('Native SDK build timestamps must not supersede the pinned Omp supervisor.');
+}
 const { createAgentSession } = await moduleAt('@oh-my-pi/pi-coding-agent');
 const { runRootCommand } = await moduleAt('@oh-my-pi/pi-coding-agent/main');
 const { parseArgs } = await moduleAt('@oh-my-pi/pi-coding-agent/cli/args');
