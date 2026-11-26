@@ -335,10 +335,25 @@ def brief(args):
     if gap.get("kind") == "refute":
         sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
     if "search_assignment" in gap:
-        sections.append("Search only the assigned range below. A negative result is not a proof; return the program and its SHA-256.\n" +
+        sections.append("Search only the assigned range below. A witness needs a complete Lean candidate. "
+                        "If the range was fully exhausted, return the program and its SHA-256 to Main; "
+                        "a timeout or UNKNOWN is not exhaustion.\n" +
                         fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
     if present:
         sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
+    else:
+        sections.extend([
+            "## Submission goal",
+            "Produce a complete Lean candidate for the exact assigned statement, mode and canonical file, "
+            "suitable for an upstream checker-accepted PR. Start with an applicable checked method or a concrete "
+            "route to the whole target. Test the first changed hypothesis or bound early. Use a partial lemma, "
+            "search result or near-witness only to advance that route; name the remaining bridge before investing "
+            "further. If the first route fails and a viable alternative is evident, pursue it. On a reoffer, "
+            "use the prior result instead of repeating the same attempt.",
+            "If you cannot reach a complete candidate, report the honest reason and the exact blocker, what "
+            "was checked, and what remains open. A bounded exclusion or a search with no verdict does not prove "
+            "the statement false. Stop on lease loss or confirmed settlement.",
+        ])
     sections.append("## Desk notes (advisory, not additional hypotheses)")
     for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
         value = gap.get(key)
@@ -369,14 +384,10 @@ def brief(args):
                      "limits by default, not the lookup tool."])
     if not present and gap.get("level") in ("hard", "open"):
         sections.extend([
-            "## Hard/open proof effort",
-            "Work the exact posted theorem. Identify the first unproved premise and carry out a concrete proof attempt "
-            "or discriminating check: a pinned Lean lemma, an exact witness replay, or a bounded counterexample test. "
-            "If the result exposes a feasible distinct branch, pursue it. Neighboring proofs and a search with no verdict "
-            "do not settle this claim. On a reoffer, start from the first untested case.",
-            "After scoping, consider specialists for independent questions and integrate their evidence yourself. Record "
-            "what you tried, its limits and the next exact check in `work.md`. Report the disposition supported by the evidence. "
-            "Stop on lease loss or confirmed settlement.",
+            "## Hard/open delegation",
+            "Identify the premise that controls whether the whole proof can close. Consider specialists "
+            "for independent checks of that premise or a distinct route to a complete candidate; "
+            "integrate their results yourself.",
         ])
     sections.extend(["## Return condition",
                      "The proof lead owns this run's private `work.md` after dispatch: record your actual omp job ID, "
@@ -385,10 +396,11 @@ def brief(args):
                      "scratch. Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. From the proof "
                      "tree's `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the supplied environment and "
                      "absolute path. A successful build is not submission acceptance.",
-                     "If Main mounts and authorizes an exact-run completion tool, the proof lead uses it to submit a frozen "
-                     "candidate or record an unresolved decision before nonessential notes. The lead owns routine checker repairs. Never give the tool "
-                     "to a specialist. Without the tool, return the candidate and actual check result or the precise failed "
-                     "claim, bounds and next discriminating check to Main. No raw desk or GitHub actions."])
+                     "Use the exact-run completion tool as soon as you have a complete candidate for the full "
+                     "checker; own routine checker repairs. If unresolved, record the supported disposition before "
+                     "nonessential notes. Never give the tool to a specialist. Without it, return the complete candidate "
+                     "and actual check result, or the exact blocker and applicable bounds, to Main. "
+                     "No raw desk or GitHub actions."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
