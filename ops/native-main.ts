@@ -7,17 +7,19 @@ import { attachNativeDispatch } from './native_dispatch';
 // owner lock. This uses the stock CLI's existing TUI factory, not a second UI
 // or a second writer on the same transcript.
 const [root, runtime, python, sessions, sessionFile] = process.argv.slice(2);
-if (!root || !runtime || !python || !sessions || !sessionFile || process.env.OMP_PROFILE !== 'pnp-live') {
-  throw new Error('Use ops/native-main.sh run with the installed pnp-live profile.');
+const profile = process.env.OMP_PROFILE;
+if (!root || !runtime || !python || !sessions || !sessionFile || (profile !== 'pnp-live' && profile !== '')) {
+  throw new Error('Use ops/native-main.sh with an exact saved Main session.');
 }
 const moduleAt = (name: string) => import(Bun.resolveSync(name, runtime));
 const { setProfile } = await moduleAt('@oh-my-pi/pi-utils');
-setProfile('pnp-live');
+setProfile(profile || undefined);
 const { createAgentSession } = await moduleAt('@oh-my-pi/pi-coding-agent');
 const { runRootCommand } = await moduleAt('@oh-my-pi/pi-coding-agent/main');
 const { parseArgs } = await moduleAt('@oh-my-pi/pi-coding-agent/cli/args');
 
-const argv = ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions',
+const isolated = profile === 'pnp-live';
+const argv = [...(isolated ? ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions'] : []),
   '--session-dir', sessions, '--resume', sessionFile];
 await runRootCommand(parseArgs(argv), argv, {
   async createAgentSession(options: CreateAgentSessionOptions) {
@@ -26,7 +28,7 @@ await runRootCommand(parseArgs(argv), argv, {
     let active: { stop(): Promise<void> } | undefined;
     const report = (event: object, failed: () => void) => {
       void appendFile(join(root, '.workdir/native-dispatch-events.jsonl'),
-        JSON.stringify({ at: new Date().toISOString(), event }) + '\n', { mode: 0o600 }).catch(failed);
+        JSON.stringify({ at: new Date().toISOString(), pid: process.pid, event }) + '\n', { mode: 0o600 }).catch(failed);
     };
     const owner = (pi: ExtensionAPI) => {
       const refuse = (_event: unknown, ctx: { ui: { notify(message: string, level: 'warning'): void } }) => {
@@ -58,7 +60,8 @@ await runRootCommand(parseArgs(argv), argv, {
       });
       pi.on('session_shutdown', async () => { await active?.stop(); });
     };
-    const built = await createAgentSession({ ...options, enableMCP: false, disableExtensionDiscovery: true,
+    const built = await createAgentSession({ ...options,
+      ...(isolated ? { enableMCP: false, disableExtensionDiscovery: true } : {}),
       topLevelExtensions: [...(options.topLevelExtensions ?? []), owner] });
     session = built.session;
     routeChanged = Boolean(built.modelFallbackMessage);

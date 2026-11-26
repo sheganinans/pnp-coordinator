@@ -75,6 +75,8 @@ The native host observes the sweep's local status, mounts the exact completion t
 
 Manual launch and this native host are mutually exclusive. Stop the native terminal and reconcile outstanding claims and leads before starting a stock Main fallback; do not use the manual waiter merely because a native event is delayed. Keep the same one scheduler, one preparation sweep and one lifecycle runner.
 
+On the laptop, use `bash ops/native-main.sh run-local "$SESSION_FILE"` after closing stock Main. This keeps the default Omp profile and loads the transcript in place from its original project session directory. It does not use the EC2 profile or move auth, history, or desk state. Disarm first and let active leads and uncertain writes drain; leave the supervised scheduler, sweep and lifecycle runner in place. Verify the native attachment before rearming. If startup fails, keep intake paused until either the native owner or the exclusive stock fallback is restored.
+
 ## Proof environment
 
 - `.workdir/proofs` is the trusted upstream snapshot. `bash proof.sh prepare` seeds a missing checkout from public upstream or a specified local source and ref. The one-time migration commands are `python3 runtime.py plan DONOR` and `python3 runtime.py import DONOR`. Once installed, the donor is not consulted. Preserve both `.workdir/runtime` and its `runtime-install.*` target, including the registered Nix GC roots. Re-register Nix roots if restoring to a different path/machine.

@@ -195,9 +195,10 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
     retained = { sessionId, sessionFile: options.sessionFile, active: false, pending: new Map(), uncertain: new Set() };
   }
   const host = new DispatchHost(session, root, options.python, mode, retained, options.report);
+  const attached = host.attach();
   retained.active = true;
   retainedBySession.set(session, retained);
-  return host.attach();
+  return attached;
 }
 
 class DispatchHost {
@@ -224,6 +225,7 @@ class DispatchHost {
   }
 
   attach(): NativeDispatchAttachment {
+    if (!this.#tools()) throw new Error('Main does not have retained eval and native background task mode');
     const unregister = this.#session.registerSessionChangeCallback(() => this.#stop.abort());
     const finished = this.#loop().finally(() => {
       unregister();

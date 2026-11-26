@@ -10,6 +10,11 @@ engine=$state/runtime/omp/lib/omp/omp
 runtime=$work/native-runtime
 pin=a7135b8f31826c878734388b648f52bed8da436e
 
+if [[ ${1:-} == run-local ]]; then
+    omp=$(realpath -e "$(command -v omp)") || exit 1
+    engine=${omp%/bin/omp}/lib/omp/omp
+fi
+
 fail() { printf 'pnp native main: %s\n' "$*" >&2; exit 1; }
 engine=$(realpath -e "$engine") || fail 'pinned Omp engine is not installed'
 [[ $engine == /nix/store/*/lib/omp/omp && -x $engine ]] || fail 'expected the pinned Nix Omp engine'
@@ -51,17 +56,23 @@ case ${1:-} in
         trap - EXIT
         printf 'Pinned native main SDK prepared: %s\n' "$runtime"
         ;;
-    run)
+    run|run-local)
         [[ $# == 2 ]] || fail 'run needs the exact saved Main session file'
         [[ -f $work/authority.json && ! -L $work/authority.json ]] || fail 'no live desk authority; do not start the live owner'
         [[ -d $runtime/node_modules/@oh-my-pi/pi-coding-agent ]] || fail 'prepare the pinned SDK first'
-        sessions=$(realpath -e "$state/sessions-live") || fail 'live session directory not installed'
+        profile=pnp-live
+        if [[ $1 == run-local ]]; then
+            profile=
+            sessions=$(realpath -e "$HOME/.omp/agent/sessions/${root//\//-}") || fail 'stock project session directory not found'
+        else
+            sessions=$(realpath -e "$state/sessions-live") || fail 'live session directory not installed'
+        fi
         session=$(realpath -e "$2") || fail 'saved Main session is missing'
         [[ $session == "$sessions/"*.jsonl && ${session%/*} == "$sessions" && -f $session && -O $session && ! -L $2 ]] ||
-            fail 'expected an owner-held JSONL directly inside sessions-live'
+            fail 'expected an owner-held JSONL directly inside the selected session directory'
         cd -- "$root"
-        exec flock --nonblock "$work/native-dispatch.owner.lock" env OMP_PROFILE=pnp-live BUN_BE_BUN=1 \
+        exec flock --nonblock --close "$work/native-dispatch.owner.lock" env "OMP_PROFILE=$profile" BUN_BE_BUN=1 \
             "$engine" run "$root/ops/native-main.ts" "$root" "$runtime" "$python" "$sessions" "$session"
         ;;
-    *) fail 'expected prepare or run SESSION_FILE' ;;
+    *) fail 'expected prepare, run SESSION_FILE, or run-local SESSION_FILE' ;;
 esac
