@@ -231,7 +231,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('run', help='process queued completions under current authority')
-    sub.add_parser('status', help='inspect recent redacted exact-run state')
+    sub.add_parser('status', help='inspect recent redacted runs and phase timings')
+    retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
+    retry.add_argument('run', type=Path)
+    retry.add_argument('--revision', required=True, type=int)
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -239,6 +242,9 @@ def main():
     try:
         if args.command == 'status':
             print(json.dumps(lifecycle.inventory(desk.WORK)))
+            return
+        if args.command == 'retry-check':
+            print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

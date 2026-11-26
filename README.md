@@ -23,7 +23,7 @@
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
 | `python3 race.py --help` | Checks the exact assignment or cut path on accepted main. Dispatch can also collect bounded competing PR evidence. Ordinary `--ready` submission checks compatibility without querying competing PRs. Read-only; no desk or PR actions. |
 | `python3 check.py --help` | Verifies a candidate on its own trusted pin with a compatible pinned verifier; records both SHAs and the checked blob in `ready.json`. |
-| `python3 lifecycle_runner.py --help` | Runs, inspects and reconciles the trusted worker for lead decisions. Candidate verification uses credential-free Bubblewrap isolation. The worker can push, perform the final exact desk beat, open/confirm the PR and queue `submitted`. |
+| `python3 lifecycle_runner.py --help` | Runs, inspects and reconciles the trusted worker for lead decisions. `status` shows per-revision phase timings; `retry-check` handles local checker faults before publication. The worker uses credential-free Bubblewrap for verification, then can push, perform the final exact beat, open/confirm the PR and queue `submitted`. |
 | `python3 verdict.py PR "$RUN/ready.json"` | Read-only comparison of the upstream PR with the submitted readiness record. Does not open, retry, or release anything. |
 | `python3 frontier.py --help` | Collects public evidence separately from the desk. `resume` recovers compact state and unread pushes; `alert-review` records Main's review. `core`, `notes`, `catalog`, `commits`, and `history` retrieve local evidence. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
@@ -145,6 +145,16 @@ Do not pass the binding or this tool to specialists. After an eval-host restart,
 Only the publisher adds the upstream-required `Lease:` line for the exact verified generation. It checks that line before treating a PR as submitted; no other receipt data enters the PR.
 
 The runner fetches/race-checks before push and again before PR creation. It must confirm a final beat for the exact lease generation before opening a new PR. That beat uses serialized desk transport and the ordinary beat floor (`turn_at`); publication does not reserve an intake turn or pause unrelated intake. The runner never holds the desk lock while talking to GitHub. A fork write or PR POST is journaled before its external attempt and fences release of the affected generation, not unrelated leases. On interruption only read back the exact fork ref or upstream head; absence is not permission to resend. A moved ref, closed-unmerged PR, failed checker setup, incompatible checker, or accepted assigned path requires Main's reconciliation. A lost lease cannot trigger a new push, PR or release; if the network call had already begun, inspect the exact head and preserve any matching PR independently of the lost slot.
+
+For a checker infrastructure `blocked`, inspect `.workdir/verify/lifecycle/<run-name>/<revision>/check.log` and fix the cause first. For verifier drift, warm a trusted verifier compatible with the run's exact pin before retrying. Then Main runs:
+
+```sh
+python3 lifecycle_runner.py retry-check "$RUN" --revision N
+```
+
+This queues the same frozen bytes and base as a new revision, preserving the old check log. It is local, needs no lead resubmission or runner restart, and refuses release/loss, an unresolved request for the generation, a changed revision, or any recorded readiness, commit, or PR. Do not use it for a proof rejection (`repair`) or for a publication operation that needs reconciliation.
+
+`python3 lifecycle_runner.py status` reports `timings_s` for each run's current revision: `queue` from candidate acceptance or retry to checker claim, `checker` from claim to verdict or local fault, and `pass_to_pr` from readiness to recorded confirmation of the exact PR. An in-progress phase shows elapsed time so far; missing measurements are `null`, including stages not observed before deployment. These are wall-clock stage durations: checker time includes staging and can include downtime if the runner resumes the same revision. PR confirmation is not acceptance or merge.
 
 If the exact head/ref lookup returns absent after interruption, keep the reservation until Main has independent evidence that the write did not occur. Stop the lifecycle runner after reconciling its active work and run `python3 lifecycle_runner.py resolve-no-effect "$RUN" --evidence 'OBSERVED INDICATION'` for that exact run. It checks the exact remote state again and moves the reservation to `blocked` for operator disposition. It does not requeue the candidate, create a PR, or release the lease.
 

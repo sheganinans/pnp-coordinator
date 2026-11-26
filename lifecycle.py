@@ -16,7 +16,8 @@ MAX_SOURCE = 512 * 1024
 MAX_EVIDENCE = 2048
 MAX_MESSAGE = 4096
 UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
-OPERATIONAL = ("queued", "checking", "ready", "push_pending", "pushed", "pr_wait", "pr_pending")
+PUBLICATION_PHASES = ("ready", "push_pending", "pushed", "pr_wait", "pr_pending")
+OPERATIONAL = ("queued", "checking", *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
 WORKER_FIELDS = frozenset({"ready", "commit_sha", "pr", "message"})
 BASE_SHA = re.compile(r"[a-f0-9]{40}")
@@ -33,6 +34,37 @@ CREATE TABLE IF NOT EXISTS lead_job (
     submitted_at REAL, source BLOB, source_sha TEXT, ready TEXT,
     commit_sha TEXT, pr INTEGER, message TEXT)
 """
+
+TIMING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_timing (
+    lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
+    check_started_at REAL, check_finished_at REAL, pr_confirmed_at REAL,
+    PRIMARY KEY(lease,revision)) WITHOUT ROWID
+"""
+
+
+def _mark_timing(db, row, field, now):
+    db.execute(TIMING_SCHEMA)
+    db.execute(f"""INSERT INTO lead_timing(lease,revision,{field}) VALUES(?,?,?)
+                ON CONFLICT(lease,revision) DO UPDATE SET {field}=excluded.{field}
+                WHERE lead_timing.{field} IS NULL""", (row["lease"], row["revision"], now))
+
+
+def _elapsed(start, end):
+    return round(end - start, 3) if start is not None and end is not None and end >= start else None
+
+
+def _timings(row, now, active, tracked):
+    phase = row["phase"]
+    started, finished, confirmed = (row["check_started_at"], row["check_finished_at"],
+                                     row["pr_confirmed_at"]) if tracked else (None, None, None)
+    return {
+        "queue": _elapsed(row["submitted_at"], now if started is None and active and phase == "queued" else started),
+        "checker": _elapsed(started, now if finished is None and active and phase == "checking" else finished),
+        "pass_to_pr": _elapsed(finished, now if confirmed is None and active and phase in PUBLICATION_PHASES else confirmed)
+        if row["ready"] is not None else None,
+    }
+
 
 JOB_FIELDS = """
 j.lease, j.cap_hash, j.run, j.base, j.phase, j.revision, j.reason, j.evidence, j.submitted_at,
@@ -284,16 +316,24 @@ def inspect(work, capability, now=None):
 
 
 def inventory(work, now=None):
-    """List recent relevant runs with the same redacted status as a lead."""
+    """List recent redacted runs and the lifecycle timings recorded by Main."""
     with _reader(work) as db:
         if db is None or not _has_table(db):
             return []
         now = _now(now)
-        rows = db.execute(SELECT_JOB + """
+        tracked = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_timing'").fetchone() is not None
+        timings = ",t.check_started_at,t.check_finished_at,t.pr_confirmed_at" if tracked else ""
+        join = " LEFT JOIN lead_timing t ON t.lease=j.lease AND t.revision=j.revision" if tracked else ""
+        rows = db.execute("SELECT " + JOB_FIELDS + timings + JOB_FROM + join + """
             ORDER BY (l.closed IS NULL AND l.expiry>?) DESC, coalesce(j.submitted_at,d.at,l.expiry) DESC,l.gap
             LIMIT 30
             """, (now,))
-        return [{"run": row["run"], **_status(row, now)} for row in rows]
+        result = []
+        for row in rows:
+            status = _status(row, now)
+            active = not status["stale"] and status["release"] is None
+            result.append({"run": row["run"], **status, "timings_s": _timings(row, now, active, tracked)})
+        return result
 
 
 def finish(work, capability, reason, evidence, now=None):
@@ -375,6 +415,32 @@ def submit(work, capability, filename, sha256, now=None):
         return _status(row, current)
 
 
+def retry_check(work, run, revision, now=None):
+    """Main may enqueue the frozen bytes again after a pre-publication checker fault."""
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute(SELECT_JOB + " WHERE j.run=?", (str(run),)).fetchone()
+               if _has_table(db) else None)
+        desk.require(row is not None and _live_worker(row, now, _authorization(work)),
+                     "expected a live dispatched run without a release decision")
+        desk.require(row["phase"] == "blocked" and row["revision"] == revision,
+                     "expected the exact blocked revision")
+        # Every publication path keeps readiness, and a push is reserved with a
+        # commit before transport. A blocked row with any of these is not a checker retry.
+        desk.require(all(row[key] is None for key in ("ready", "commit_sha", "pr")),
+                     "publication state exists; reconcile it without retrying the checker")
+        desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
+                                   (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
+        source = db.execute("SELECT source FROM lead_job WHERE lease=?", (row["lease"],)).fetchone()[0]
+        desk.require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == row["source_sha"],
+                     "frozen candidate bytes are missing or do not match their digest")
+        db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL
+                      WHERE lease=?""", (now, row["lease"]))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
+
+
 def jobs(work, now=None):
     """List live operational jobs in candidate acceptance order (Main only)."""
     with _reader(work) as db:
@@ -422,13 +488,18 @@ def transition(work, job, next_phase, *, now=None, **fields):
     if "message" in fields:
         desk.require(fields["message"] is None or isinstance(fields["message"], str), "expected a diagnostic message")
     with desk._local_writer(work) as db:
-        row = _current_job(db, work, job, _now(now))
+        now = _now(now)
+        row = _current_job(db, work, job, now)
         if row is None:
             return False
         if fields.get("message"):
             fields["message"] = _diagnostic(row, fields["message"])
         assignments = ",".join(["phase=?", *(f"{key}=?" for key in fields)])
         db.execute(f"UPDATE lead_job SET {assignments} WHERE lease=?", (next_phase, *fields.values(), row["lease"]))
+        if row["phase"] == "queued" and next_phase == "checking":
+            _mark_timing(db, row, "check_started_at", now)
+        elif row["phase"] == "checking" and next_phase in ("ready", "repair", "blocked"):
+            _mark_timing(db, row, "check_finished_at", now)
         return True
 
 
@@ -445,4 +516,5 @@ def submitted(work, job, number, now=None):
         db.execute("UPDATE lead_job SET phase='submitted',pr=?,reason='submitted',message=NULL WHERE lease=?",
                    (number, row["lease"]))
         desk._queue_release(db, row["gap"], "submitted", None, now)
+        _mark_timing(db, row, "pr_confirmed_at", now)
         return True

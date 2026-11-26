@@ -158,6 +158,9 @@ class Lifecycle(unittest.TestCase):
         calls.beat.assert_called_once_with("beat", {"lease": lease})
         status = self.inspect(cap)
         self.assertEqual((status["phase"], status["pr"], status["release"]), ("submitted", 12345, "queued"))
+        self.now += 30
+        timings = lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]
+        self.assertEqual(timings, {"queue": 0, "checker": 0, "pass_to_pr": 5})
 
     def test_runner_restarts_after_uncertain_pr_without_reposting(self):
         runner, calls, _, cap = self.ready_runner()
@@ -197,6 +200,60 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.inspect(cap)["phase"], "blocked")
         self.assertIsNone(self.inspect(cap)["release"])
         calls.create_pr.assert_called_once()
+        with self.assertRaisesRegex(desk.DeskError, "publication state exists"):
+            lifecycle.retry_check(self.work, run, 1, now=self.now)
+        self.assertEqual(self.inspect(cap)["revision"], 1)
+
+    def test_checker_retry_replays_frozen_bytes_and_measures_new_attempt(self):
+        _, _, run, cap = self.issue()
+        candidate = self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        calls.verify.side_effect = publisher.PublishError("verifier is incompatible")
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        runner.verify(self.job())
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        candidate.unlink()  # Recovery needs only the exact frozen snapshot, not scratch.
+        with self.assertRaisesRegex(desk.DeskError, "exact blocked revision"):
+            lifecycle.retry_check(self.work, run, 2, now=self.now)
+
+        self.now += 30
+        queued = lifecycle.retry_check(self.work, run, 1, now=self.now)
+        self.assertEqual((queued["phase"], queued["revision"]), ("queued", 2))
+        with self.assertRaisesRegex(desk.DeskError, "exact blocked revision"):
+            lifecycle.retry_check(self.work, run, 1, now=self.now)
+        self.now += 4
+
+        def timings():
+            return lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]
+
+        self.assertEqual(timings(), {"queue": 4, "checker": None, "pass_to_pr": None})
+
+        def verify(work, job, stage):
+            self.assertEqual((job["source"], job["base"], stage.name), (SOURCE, BASE, "2"))
+            self.now += 7
+            self.assertEqual(timings(), {"queue": 4, "checker": 7, "pass_to_pr": None})
+            return {"git_blob": "f" * 40}
+
+        calls.verify.side_effect = verify
+        runner.verify(self.job())
+        calls.push.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "ready")
+        self.now += 13
+        self.assertEqual(timings(), {"queue": 4, "checker": 7, "pass_to_pr": 13})
+
+    def test_checker_retry_cannot_revive_a_run_with_a_release_decision(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertTrue(self.transition(self.job(), "checking"))
+        self.assertTrue(self.transition(self.job(), "blocked"))
+        with desk._local_writer(self.work) as db:
+            desk._queue_release(db, GAP, "other", None, self.now)
+        with self.assertRaisesRegex(desk.DeskError, "without a release decision"):
+            lifecycle.retry_check(self.work, run, 1, now=self.now)
+        self.assertEqual((self.inspect(cap)["revision"], self.inspect(cap)["release"]), (1, "queued"))
 
     def test_issue_requires_exact_undispatched_generation_and_safe_run(self):
         lease, _ = self.grant()
