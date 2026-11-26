@@ -1,7 +1,9 @@
 """Archive desk observations locally, without importing lease state or board prose."""
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
+from heapq import nsmallest
 import json
 from math import isfinite
 from pathlib import Path
@@ -147,14 +149,39 @@ def sync_leases(work, root) -> int:
         return _record(db, observations)
 
 
+def _strict_json(raw: bytes):
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError('duplicate JSON member')
+        return value
+
+    def invalid_constant(_value):
+        raise ValueError('non-JSON number')
+
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
 def import_board(root, path) -> dict:
     """Import a complete saved board and return capture provenance and observation counts."""
     try:
         raw = Path(path).read_bytes()
     except OSError:
         raise ValueError('cannot read saved desk board') from None
+    return import_board_bytes(root, raw)
+
+
+def import_board_bytes(root, raw: bytes, *, limit: int | None = None,
+                       preserve: Callable[[str], None] | None = None) -> dict:
+    """Validate a complete board, then optionally preserve its digest before recording.
+
+    The bounded automatic import retains only priced, typed, offerable ordinary rows.
+    An explicit import of the same raw board can still archive omitted rows.
+    """
+    if limit is not None:
+        limit = _limit(limit)
     try:
-        board = json.loads(raw)
+        board = json.loads(raw) if limit is None else _strict_json(raw)
     except (ValueError, RecursionError):
         raise ValueError('expected saved desk board JSON') from None
     if not isinstance(board, dict):
@@ -177,15 +204,21 @@ def import_board(root, path) -> dict:
         if points is None:
             continue
         kind, level, offerable = item.get('kind'), item.get('level'), item.get('offerable')
+        if limit is not None and (kind not in ('prove', 'refute') or level not in LEVELS or offerable is not True):
+            continue
         observations.append({'version': _revision('public_board', f'{digest}\0{gap}'), 'gap': gap,
                              'source': 'public_board', 'points': points, 'observed_at': observed_at,
                              'kind': kind if kind in KINDS else None, 'level': level if level in LEVELS else None,
                              'offerable': offerable if type(offerable) is bool else None, 'board_sha256': digest})
 
+    if limit is not None:
+        observations = nsmallest(limit, observations, key=lambda row: (-row['points'], row['gap']))
+    if preserve is not None:
+        preserve(digest)
     with _writer(root) as db:
-        new = db.execute('INSERT INTO desk_board_capture VALUES (?,?,?) ON CONFLICT(board_sha256) DO NOTHING',
-                         (digest, observed_at, count)).rowcount
-        inserted = _record(db, observations) if new else 0
+        db.execute('INSERT INTO desk_board_capture VALUES (?,?,?) ON CONFLICT(board_sha256) DO NOTHING',
+                   (digest, observed_at, count))
+        inserted = _record(db, observations)
     return {'board_sha256': digest, 'observed_at': observed_at, 'open_gaps': count,
             'recorded': len(observations), 'inserted': inserted}
 

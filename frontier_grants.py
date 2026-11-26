@@ -20,9 +20,10 @@ def valid_gap(gap):
     return isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap) is not None
 
 
-def project(posted, pin, when, *, secret=''):
+def project_target(posted, *, secret=''):
+    """Project exact posted contents without asserting preparation or a proof pin."""
     gap = posted.get('id')
-    if not valid_gap(gap) or not isinstance(pin, str) or not PIN.fullmatch(pin) or pin == '0' * 40:
+    if not valid_gap(gap):
         return None
     stem = gap.replace('-', '_')
     path = f'lean/PEqualNP/Outside/{stem}.lean'
@@ -31,7 +32,7 @@ def project(posted, pin, when, *, secret=''):
     imports = posted.get('imports')
     mode = posted.get('kind', 'check')
     if (posted.get('file') != path or posted.get('module') != module
-            or mode not in ('check', 'refute') or type(when) is not int or when <= 0
+            or mode not in ('check', 'refute')
             or not isinstance(statement, str) or not statement.strip() or len(statement.encode()) > 6000
             or '--' in statement or '/-' in statement or CONTROL.search(statement) or UUID.search(statement)
             or (secret and secret in statement) or not isinstance(imports, list) or len(imports) > 64
@@ -40,8 +41,17 @@ def project(posted, pin, when, *, secret=''):
         return None
     level = posted.get('level')
     return {'id': gap, 'statement': statement, 'kind': mode, 'module': module, 'file': path,
-            'imports': imports, 'level': level if level in LEVELS else None,
-            'proof_pin': pin, 'prepared_at': when, 'source': 'prepared-posted-target-not-lease-status'}
+            'imports': imports, 'level': level if level in LEVELS else None}
+
+
+def project(posted, pin, when, *, secret=''):
+    if (not isinstance(pin, str) or not PIN.fullmatch(pin) or pin == '0' * 40
+            or type(when) is not int or when <= 0):
+        return None
+    target = project_target(posted, secret=secret)
+    if target is None:
+        return None
+    return {**target, 'proof_pin': pin, 'prepared_at': when, 'source': 'prepared-posted-target-not-lease-status'}
 
 
 def publish(root: Path, posted, pin, secret):

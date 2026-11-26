@@ -245,10 +245,18 @@ def _fresh_named(intent, now):
     return 0 <= now - intent["queued_at"] < NAMED_REVIEW_MAX_AGE
 
 
+def target_binding(posted):
+    """Stable identity of the proof context, independent of grant price and time."""
+    return {"statement_sha256": sha256(posted["statement"].encode()).hexdigest(),
+            "imports_sha256": sha256(json.dumps(posted["imports"], separators=(",", ":")).encode()).hexdigest(),
+            "mode": posted.get("kind", "check")}
+
+
 def queue_named(work: Path, gap: str, review: dict, now: float) -> int:
     """Record Main's exact sanitized review, after its Git and official step preflight."""
     require(valid_gap(gap) and number(now), "invalid named intake gap or time")
-    require(isinstance(review, dict) and review.keys() == {"desk_version", "note", "premise", "proof_pin"},
+    core = {"desk_version", "note", "premise", "proof_pin"}
+    require(isinstance(review, dict) and review.keys() in (core, core | {"target"}),
             "invalid named intake review fields")
     premise = review["premise"]
     require(isinstance(review["desk_version"], str) and re.fullmatch(r"[0-9a-f]{64}", review["desk_version"])
@@ -257,6 +265,13 @@ def queue_named(work: Path, gap: str, review: dict, now: float) -> int:
             and not re.search(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", premise, re.I)
             and isinstance(review["proof_pin"], str) and re.fullmatch(r"[0-9a-f]{40}", review["proof_pin"]),
             "invalid named intake review")
+    if "target" in review:
+        binding = review["target"]
+        require(isinstance(binding, dict) and binding.keys() == {"statement_sha256", "imports_sha256", "mode"}
+                and binding["mode"] == "check"
+                and all(isinstance(binding[field], str) and re.fullmatch(r"[0-9a-f]{64}", binding[field])
+                        for field in ("statement_sha256", "imports_sha256")),
+                "invalid named intake target binding")
     authority(work)
     review_json = json.dumps(review, sort_keys=True)
     with _local_writer(work, create=True) as db:

@@ -100,6 +100,18 @@ class DispatchSweep(unittest.TestCase):
             self.assertEqual(native_dispatch.main(list(map(str, args)), work=self.work, clock=lambda: now), 0)
         return json.loads(output.getvalue())
 
+    def test_changed_named_opportunity_context_is_not_forwarded_to_live_grant(self):
+        lease = self.grant(1)
+        self.arm()
+        old = desk.target_binding({'statement': 'False', 'imports': [], 'kind': 'check'})
+        with patch.object(desk, 'named_review_for_lease', return_value={
+                'target': old, 'note': 23, 'premise': 'stale premise'}):
+            result = prepare_grant.prepare(GAP, None, None, expected_lease=lease,
+                                           work=self.work, clock=lambda: NOW)
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(self.calls, [(GAP, lease)])
+        self.assertEqual(self.status()['held'][0]['state'], 'ready')
+
     def test_native_claim_fences_manual_ack_and_ready_until_cancel(self):
         lease = self.grant(1)
         self.arm()

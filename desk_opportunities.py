@@ -58,7 +58,7 @@ def _note_anchors(root, note_id):
     return anchors
 
 
-def _nominate(work, root, version, note, premise, clock):
+def _nominate(work, root, version, note, premise, clock, *, binding=None, expected_path=None, expected_blob=None):
     # Do not read raw authorities, receipts or board descriptions into the review.
     desk.authority(work)
     if (not re.fullmatch(r'[0-9a-f]{64}', version) or note <= 0 or not premise.strip()
@@ -85,10 +85,14 @@ def _nominate(work, root, version, note, premise, clock):
         _record_settlement(root, gap, 'desk-terminal', pin, '', clock())
         return {'gap': gap, 'state': 'settled', 'source': 'desk-terminal', 'proof_pin': pin}
     anchors = _note_anchors(root, note)
+    if binding is not None and (expected_path not in anchors or anchors[expected_path] != expected_blob):
+        raise ValueError('the reviewed transfer source no longer matches its checked blob')
     if upstream.pinned_proof_blobs(work, pin, anchors) != anchors:
         raise ValueError('one or more reviewed proof anchors are changed or absent at fresh main')
-    intent = desk.queue_named(work, gap, {'desk_version': version, 'note': note,
-                                         'premise': premise, 'proof_pin': pin}, clock())
+    review = {'desk_version': version, 'note': note, 'premise': premise, 'proof_pin': pin}
+    if binding is not None:
+        review['target'] = binding
+    intent = desk.queue_named(work, gap, review, clock())
     return {'gap': gap, 'state': 'queued', 'intent': intent}
 
 

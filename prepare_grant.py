@@ -161,6 +161,9 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
             review = desk.named_review_for_lease(work, token)
+            if review is not None and "target" in review and (
+                    "search_assignment" in posted or review["target"] != desk.target_binding(posted)):
+                review = None  # The current receipt is authoritative; unrelated work still dispatches.
             if review is not None:
                 frontier_notes = tuple(dict.fromkeys((review['note'], *frontier_notes)))[:3]
                 ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, named_review=review)
