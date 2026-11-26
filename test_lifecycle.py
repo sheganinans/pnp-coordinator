@@ -1,0 +1,461 @@
+"""Offline tests using real lease journals, scratch files and injected desk replies."""
+from argparse import Namespace
+from base64 import urlsafe_b64decode
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import tempfile
+import unittest
+from unittest.mock import Mock
+from uuid import UUID
+
+import desk
+import lifecycle
+from lifecycle_runner import Runner, publisher
+
+
+BASE = "a" * 40
+GAP = "L-meta-42"
+NOW = 1_700_000_000.0
+SOURCE = "-- fixture π\r\ntheorem fixture : True := trivial\n".encode()
+
+
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        scratch = desk.WORK / "verify"
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(dir=scratch, prefix="lifecycle-test.")
+        self.addCleanup(fixture.cleanup)
+        self.work = Path(fixture.name)
+        self.auth = dict(handle=desk.HANDLE, not_before=0, retired=[], handoff="offline lifecycle fixture")
+        authority = self.work / "authority.json"
+        authority.write_text(json.dumps(self.auth))
+        authority.chmod(0o600)
+        self.now = NOW
+
+    def grant(self, n=1, gap=GAP, level="solid", kind="check", search=False):
+        lease = str(UUID(int=n))
+        stem = gap.replace("-", "_")
+        expiry = datetime.fromtimestamp(self.now + 3600, timezone.utc).isoformat()
+        receipt = {"gap": {"id": gap, "file": f"lean/PEqualNP/Outside/{stem}.lean", "kind": kind,
+                           "module": f"PEqualNP.Outside.{stem}", "statement": "True", "imports": [],
+                           "level": level}, "lease": {"id": lease, "expires_at": expiry}}
+        if search:
+            receipt["gap"]["shard_spec"] = "bounded enumeration"
+            receipt.update(shard=0, shards=2)
+        body = json.dumps(receipt).encode()
+        with desk.writer(self.work) as db, db:
+            result = desk.apply_reply(db, {"action": "next"}, desk.Reply(200, None, body), self.now,
+                                      self.auth, self.now)
+        self.assertEqual(result, (f"grant {gap}", 0))
+        return lease, body
+
+    def run_dir(self, name="prepared"):
+        run = self.work / "runs" / name
+        (run / "scratch").mkdir(parents=True)
+        return run
+
+    def issue(self, *, level="solid", kind="check", search=False, dispatch=True):
+        lease, body = self.grant(level=level, kind=kind, search=search)
+        run = self.run_dir()
+        cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now)
+        if dispatch:
+            self.ack()
+        return lease, body, run, cap
+
+    def ack(self, gap=GAP):
+        with desk._local_writer(self.work) as db:
+            desk._ack_dispatch(db, gap, self.now)
+
+    def dispatch(self, command, transport, *, gap=GAP, **kwargs):
+        with desk.writer(self.work) as db:
+            return desk.dispatch(db, Namespace(command=command, gap=gap, **kwargs), self.auth,
+                                 lambda: self.now, transport)
+
+    def inspect(self, cap):
+        return lifecycle.inspect(self.work, cap, now=self.now)
+
+    def finish(self, cap, reason="missing_lemma", evidence="first unresolved premise"):
+        return lifecycle.finish(self.work, cap, reason, evidence, now=self.now)
+
+    def submit(self, cap, name="proof.lean", data=SOURCE):
+        return lifecycle.submit(self.work, cap, name, sha256(data).hexdigest(), now=self.now)
+
+    def write_candidate(self, run, data=SOURCE, name="proof.lean"):
+        path = run / "scratch" / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def jobs(self):
+        return lifecycle.jobs(self.work, now=self.now)
+
+    def job(self):
+        jobs = self.jobs()
+        self.assertEqual(len(jobs), 1)
+        return jobs[0]
+
+    def transition(self, job, phase, **fields):
+        return lifecycle.transition(self.work, job, phase, now=self.now, **fields)
+
+    def query(self, statement, *args):
+        with desk._journal(self.work / "desk") as db:
+            return db.execute(statement, args).fetchall()
+
+    def ready_runner(self):
+        lease, _, run, cap = self.issue()
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        calls.verify.return_value = {"git_blob": "f" * 40}
+        calls.make_commit.return_value = "b" * 40
+        calls.find_push.return_value = True
+        calls.find_pr.return_value = None
+        calls.create_pr.return_value = 12345
+        calls.beat = Mock()
+        expiry = datetime.fromtimestamp(self.now + 1200, timezone.utc).isoformat()
+        calls.beat.return_value = desk.Reply(
+            200, None, json.dumps({"lease": {"id": lease, "expires_at": expiry}}).encode())
+        runner = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
+        runner.verify(self.job())
+        runner.advance(self.job())
+        runner.advance(self.job())
+        self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
+        return runner, calls, lease, cap
+
+    def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):
+        runner, calls, lease, cap = self.ready_runner()
+        self.assertIsNone(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker)
+        with desk._desk_lock(self.work, "lifecycle.lock", "runner active"):
+            self.assertEqual(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker, "publication")
+        with self.assertRaises(desk.DeskError):
+            with desk._local_writer(self.work) as db:
+                desk._queue_release(db, GAP, "missing_lemma", None, self.now)
+        runner.advance(self.job())
+        self.assertEqual([call[0] for call in calls.mock_calls], [
+            "verify", "preflight", "make_commit", "push", "preflight", "find_pr",
+            "find_push", "confirm_actor", "beat", "create_pr", "confirm_pr",
+        ])
+        calls.beat.assert_called_once_with("beat", {"lease": lease})
+        status = self.inspect(cap)
+        self.assertEqual((status["phase"], status["pr"], status["release"]), ("submitted", 12345, "queued"))
+
+    def test_runner_restarts_after_uncertain_pr_without_reposting(self):
+        runner, calls, _, cap = self.ready_runner()
+        calls.create_pr.side_effect = OSError("reply lost")
+        runner.advance(self.job())
+        self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
+        restarted = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
+        restarted.advance(self.job())
+        self.assertIsNone(self.inspect(cap)["release"])
+        calls.find_pr.return_value = 12345
+        restarted.advance(self.job())
+        calls.create_pr.assert_called_once()
+        calls.beat.assert_called_once()
+        self.assertEqual(self.inspect(cap)["release"], "queued")
+
+    def test_runner_never_creates_after_the_exact_grant_is_lost(self):
+        runner, calls, _, cap = self.ready_runner()
+        calls.beat.return_value = desk.Reply(410, None, b"{}")
+        runner.advance(self.job())
+        self.assertTrue(self.inspect(cap)["stale"])
+        self.assertEqual(self.jobs(), [])
+        calls.create_pr.assert_not_called()
+        calls.confirm_pr.assert_not_called()
+
+    def test_runner_operator_reconciliation_requires_exact_absence_and_never_replays(self):
+        runner, calls, _, cap = self.ready_runner()
+        calls.create_pr.side_effect = OSError("reply lost")
+        runner.advance(self.job())
+        run = Path(self.job()["run"])
+        with self.assertRaises(desk.DeskError):
+            runner.resolve_no_effect(run.with_name("different-run"), "independent evidence")
+        calls.find_pr.return_value = 12345
+        with self.assertRaises(desk.DeskError):
+            runner.resolve_no_effect(run, "independent evidence")
+        calls.find_pr.return_value = None
+        runner.resolve_no_effect(run, "independent evidence")
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        self.assertIsNone(self.inspect(cap)["release"])
+        calls.create_pr.assert_called_once()
+
+    def test_issue_requires_exact_undispatched_generation_and_safe_run(self):
+        lease, _ = self.grant()
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name='lead_job'"), [])
+        run = self.run_dir()
+        alias = run.with_name("alias")
+        alias.symlink_to(run, target_is_directory=True)
+        for gap, token, path, base in (("L-meta-43", lease, run, BASE), (GAP, str(UUID(int=2)), run, BASE),
+                                       (GAP, lease, self.work, BASE), (GAP, lease, alias, BASE),
+                                       (GAP, lease, run, BASE[:7])):
+            with self.subTest(gap=gap, path=path, base=base), self.assertRaises(desk.DeskError):
+                lifecycle.issue(self.work, gap, token, path, base, now=self.now)
+        self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name='lead_job'"), [])
+        cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now)
+        self.assertEqual(lifecycle.inventory(self.work, now=self.now)[0]["run"], str(run))
+        self.assertEqual(len(urlsafe_b64decode(cap + "=")), 32)
+        self.assertEqual(self.query("SELECT cap_hash FROM lead_job")[0][0], sha256(cap.encode()).digest())
+        modes = self.work / "desk" / "completions"
+        self.assertEqual(stat.S_IMODE(modes.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((modes / run.name).stat().st_mode), 0o600)
+        self.assertEqual(lifecycle.mount_token(self.work, run), cap)
+        self.assertEqual(lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now), cap)
+        with self.assertRaisesRegex(desk.DeskError, "base"):
+            lifecycle.issue(self.work, GAP, lease, run, "b" * 40, now=self.now)
+        with self.assertRaisesRegex(desk.DeskError, "dispatched"):
+            self.finish(cap)
+        newer = self.run_dir("reprepared")
+        rotated = lifecycle.issue(self.work, GAP, lease, newer, BASE, now=self.now)
+        self.assertNotEqual(cap, rotated)
+        self.assertEqual(lifecycle.mount_token(self.work, newer), rotated)
+        with self.assertRaisesRegex(desk.DeskError, "unknown completion"):
+            self.inspect(cap)
+        with self.assertRaisesRegex(desk.DeskError, "no operator completion"):
+            lifecycle.mount_token(self.work, run)
+        self.ack()
+        with self.assertRaisesRegex(desk.DeskError, "undispatched"):
+            lifecycle.issue(self.work, GAP, lease, newer, BASE, now=self.now)
+
+    def test_remount_fails_closed_for_mismatched_or_unsafe_token(self):
+        _, _, run, cap = self.issue()
+        path = self.work / "desk" / "completions" / run.name
+        path.write_text("a" * len(cap))
+        with self.assertRaisesRegex(desk.DeskError, "does not match"):
+            lifecycle.mount_token(self.work, run)
+        path.write_text(cap)
+        path.chmod(0o644)
+        with self.assertRaisesRegex(desk.DeskError, "unsafe operator completion file"):
+            lifecycle.mount_token(self.work, run)
+        private = path.with_name("unbound")
+        path.rename(private)
+        private.chmod(0o600)
+        path.symlink_to(private)
+        with self.assertRaisesRegex(desk.DeskError, "private operator completion binding"):
+            lifecycle.mount_token(self.work, run)
+
+    def test_hard_and_open_hold_use_dispatch_time_and_accept_retry(self):
+        for n, level in enumerate(("hard", "open"), 1):
+            with self.subTest(level=level):
+                gap = f"L-meta-{42+n}"
+                lease, _ = self.grant(n, gap, level)
+                run = self.run_dir(level)
+                cap = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
+                self.now += 100
+                self.ack(gap)
+                boundary = self.now + 1200
+                self.now = boundary - 1
+                result = self.finish(cap)
+                self.assertEqual((result["phase"], result["release"], result["eligible_at"]),
+                                 ("release", "deferred", boundary))
+                self.assertEqual(tuple(self.query("SELECT lease,eligible FROM release_queue WHERE lease=?", lease)[0]),
+                                 (lease, boundary))
+                with self.assertRaisesRegex(desk.DeskError, "hold has not elapsed"):
+                    self.dispatch("release", lambda *_: self.fail("release sent before deadline"),
+                                  gap=gap, reason="missing_lemma", program=None)
+                self.assertEqual(self.inspect(cap)["release"], "deferred")
+                self.now = boundary
+                result = self.finish(cap)
+                self.assertEqual((result["release"], result["eligible_at"]), ("queued", boundary))
+                self.assertEqual(self.query("SELECT evidence FROM lead_job WHERE lease=?", lease)[0][0],
+                                 "first unresolved premise")
+
+    def test_finish_while_beat_in_flight_then_release_and_reoffer(self):
+        lease, _, run, cap = self.issue()
+        for reason, evidence in (("submitted", "evidence"), ("reduced", "evidence"), ("exhausted", "evidence"),
+                                 ("other", "\n "), ("other", "π" * 2048)):
+            with self.subTest(reason=reason), self.assertRaises(desk.DeskError):
+                self.finish(cap, reason, evidence)
+
+        def beat(action, params):
+            self.assertEqual((action, params["lease"]), ("beat", lease))
+            self.assertEqual(self.finish(cap)["release"], "queued")
+            self.assertEqual(len(self.query("SELECT 1 FROM request WHERE action='beat' AND outcome IS NULL")), 1)
+            expiry = datetime.fromtimestamp(self.now + 3600, timezone.utc).isoformat()
+            return desk.Reply(200, None, json.dumps({"lease": {"id": lease, "expires_at": expiry}}).encode())
+
+        self.assertEqual(self.dispatch("beat", beat)[0], 0)
+        self.assertEqual(self.finish(cap)["release"], "queued")
+        with self.assertRaisesRegex(desk.DeskError, "different release"):
+            self.finish(cap, evidence="conflicting evidence")
+        self.now += desk.SPACING
+
+        def release(action, params):
+            self.assertEqual((action, params["lease"], params["reason"]), ("release", lease, "missing_lemma"))
+            self.assertEqual(self.finish(cap)["release"], "pending")
+            self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+            return desk.Reply(200, None, json.dumps({"released": GAP, "reason": "missing_lemma"}).encode())
+
+        self.assertEqual(self.dispatch("release", release, reason="missing_lemma", program=None), (0, "released"))
+        self.assertEqual(lifecycle.mount_token(self.work, run), cap)
+        self.assertEqual(self.finish(cap)["release"], "confirmed")
+        replacement, _ = self.grant(2)
+        new_run = self.run_dir("reoffer")
+        with self.assertRaisesRegex(desk.DeskError, "another lease generation"):
+            lifecycle.issue(self.work, GAP, replacement, run, BASE, now=self.now)
+        new_cap = lifecycle.issue(self.work, GAP, replacement, new_run, BASE, now=self.now)
+        self.ack()
+        self.assertEqual(self.finish(cap)["release"], "confirmed")
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual(self.inspect(new_cap)["phase"], "working")
+        self.assertEqual(self.finish(new_cap, "other")["release"], "queued")
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (replacement, "other"))
+        inventory = lifecycle.inventory(self.work, now=self.now)
+        self.assertEqual([(row["run"], row["release"]) for row in inventory],
+                         [(str(new_run), "queued"), (str(run), "confirmed")])
+
+    def test_beat_loss_clears_queue_but_keeps_terminal_evidence(self):
+        lease, _, _, cap = self.issue()
+
+        def lost(action, params):
+            self.assertEqual((action, params["lease"]), ("beat", lease))
+            self.assertEqual(self.finish(cap)["release"], "queued")
+            return desk.Reply(410, None, None)
+
+        self.assertEqual(self.dispatch("beat", lost), (1, "gone"))
+        result = self.finish(cap)
+        self.assertTrue(result["stale"])
+        self.assertEqual(result["release"], "not_queued")
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual(self.query("SELECT evidence FROM lead_job WHERE lease=?", lease)[0][0],
+                         "first unresolved premise")
+
+    def test_candidate_is_snapshot_and_repair_advances_revision(self):
+        lease, body, run, cap = self.issue(kind="refute")
+        candidate = self.write_candidate(run)
+        self.assertEqual(self.submit(cap)["revision"], 1)
+        snapshot = self.job()
+        self.assertEqual((snapshot["lease"], snapshot["receipt"], snapshot["source"], snapshot["base"]),
+                         (lease, body, SOURCE, BASE))
+        self.assertEqual(snapshot["submitted_at"], self.now)
+        candidate.write_bytes(b"changed after handoff")
+        self.assertEqual(self.submit(cap)["revision"], 1)
+        self.assertEqual(self.job()["source"], SOURCE)
+        for action in (lambda: self.submit(cap, data=candidate.read_bytes()), lambda: self.finish(cap)):
+            with self.assertRaises(desk.DeskError):
+                action()
+        self.assertTrue(self.transition(snapshot, "checking"))
+        self.assertFalse(self.transition(snapshot, "ready"))
+        checked = self.job()
+        secret_hash = sha256(cap.encode()).hexdigest()
+        self.assertTrue(self.transition(checked, "repair", message=f"Obstruction {lease} {cap} {secret_hash}"))
+        self.assertEqual(self.jobs(), [])
+        diagnostic = self.inspect(cap)
+        self.assertEqual(diagnostic["message"], "Obstruction [redacted] [redacted] [redacted]")
+        self.assertFalse({"receipt", "lease", "cap_hash", "source", "evidence"} & diagnostic.keys())
+        self.now += 1
+        self.assertEqual(self.submit(cap, data=candidate.read_bytes())["revision"], 2)
+        self.assertFalse(self.transition(snapshot, "checking"))  # phase matched, revision did not
+        revision = self.job()
+        self.assertEqual(revision["source"], b"changed after handoff")
+        self.assertIsNone(revision["message"])
+        self.now += 3600
+        self.assertEqual(self.jobs(), [])
+        self.assertFalse(self.transition(revision, "checking"))
+        self.assertTrue(self.inspect(cap)["stale"])
+
+    def test_candidate_refuses_unsafe_paths_files_and_manual_release(self):
+        _, _, run, cap = self.issue()
+        candidate = self.write_candidate(run)
+        alias = candidate.with_name("alias.lean")
+        alias.symlink_to(candidate)
+        fifo = candidate.with_name("fifo.lean")
+        os.mkfifo(fifo)
+        executable = self.write_candidate(run, name="exec.lean")
+        executable.chmod(0o700)
+        self.write_candidate(run, b"x" * (512 * 1024 + 1), "large.lean")
+        for name, data in (("../proof.lean", SOURCE), (str(candidate), SOURCE), (alias.name, SOURCE),
+                           (fifo.name, SOURCE), (executable.name, SOURCE), ("large.lean", SOURCE),
+                           (candidate.name, b"not the same file")):
+            with self.subTest(name=name), self.assertRaises(desk.DeskError):
+                self.submit(cap, name, data)
+        original = run / "scratch"
+        moved = run / "outside-scratch"
+        original.rename(moved)
+        original.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(desk.DeskError):
+            self.submit(cap)
+        original.unlink()
+        moved.rename(original)
+        self.assertEqual(self.inspect(cap)["revision"], 0)
+        with desk._local_writer(self.work) as db:
+            desk._queue_release(db, GAP, "out_of_time", None, self.now)
+        with self.assertRaisesRegex(desk.DeskError, "release decision"):
+            self.submit(cap)
+        with self.assertRaisesRegex(desk.DeskError, "different release decision"):
+            self.finish(cap)
+        self.assertEqual(self.inspect(cap)["phase"], "working")
+
+    def test_search_is_not_eligible_for_candidate_pipeline(self):
+        _, _, run, cap = self.issue(search=True)
+        self.write_candidate(run)
+        with self.assertRaisesRegex(desk.DeskError, "ordinary check/refute"):
+            self.submit(cap)
+        self.assertEqual(self.finish(cap)["release"], "queued")
+
+    def test_snapshot_accepted_while_own_beat_holds_network_lock(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+
+        def beat(action, params):
+            self.assertEqual((action, params["lease"]), ("beat", lease))
+            self.assertEqual(self.submit(cap)["phase"], "queued")
+            self.assertEqual(self.job()["source"], SOURCE)
+            expiry = datetime.fromtimestamp(self.now + 3600, timezone.utc).isoformat()
+            return desk.Reply(200, None, json.dumps({"lease": {"id": lease, "expires_at": expiry}}).encode())
+
+        self.assertEqual(self.dispatch("beat", beat)[0], 0)
+        self.assertEqual(self.submit(cap)["revision"], 1)
+
+    def test_pending_manual_release_fences_worker_cas(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        job = self.job()
+
+        def release(action, params):
+            self.assertEqual((action, params["lease"]), ("release", lease))
+            self.assertEqual(self.inspect(cap)["release"], "pending")
+            self.assertEqual(self.jobs(), [])
+            self.assertFalse(self.transition(job, "checking"))
+            return desk.Reply(200, None, json.dumps({"released": GAP, "reason": "other"}).encode())
+
+        self.assertEqual(self.dispatch("release", release, reason="other", program=None), (0, "released"))
+
+    def test_submitted_is_live_cas_and_atomic_with_exact_release(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        queued = self.job()
+        self.assertFalse(lifecycle.submitted(self.work, queued, 3, now=self.now))
+        self.assertTrue(self.transition(queued, "checking"))
+        ready = {"base": BASE, "git_blob": "b" * 40}
+        self.assertTrue(self.transition(self.job(), "ready", ready=ready))
+        self.assertEqual(self.job()["ready"], ready)
+        self.assertTrue(self.transition(self.job(), "push_pending", commit_sha="c" * 40))
+        self.assertTrue(self.transition(self.job(), "pushed"))
+        self.assertTrue(self.transition(self.job(), "pr_wait"))
+        self.assertTrue(self.transition(self.job(), "pr_pending", pr=3))
+        pending = self.job()
+        self.assertFalse(lifecycle.submitted(self.work, pending, 4, now=self.now))
+        with desk._local_writer(self.work) as db:
+            db.execute("""CREATE TRIGGER fail_release BEFORE INSERT ON release_queue
+                        BEGIN SELECT RAISE(ABORT, 'offline transaction fault'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "offline transaction fault"):
+            lifecycle.submitted(self.work, pending, 3, now=self.now)
+        self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        with desk._local_writer(self.work) as db:
+            db.execute("DROP TRIGGER fail_release")
+        self.assertTrue(lifecycle.submitted(self.work, pending, 3, now=self.now))
+        self.assertFalse(lifecycle.submitted(self.work, pending, 3, now=self.now))
+        result = self.inspect(cap)
+        self.assertEqual((result["phase"], result["pr"], result["release"]), ("submitted", 3, "queued"))
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "submitted"))
+        self.assertEqual(self.jobs(), [])

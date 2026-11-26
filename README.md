@@ -7,6 +7,7 @@
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. Neither a saved job ID nor the intake flag proves a process is alive; a scheduler starts disarmed.
 2. Reconcile scheduler alerts and pending operations before starting or resuming the affected work. Match every held grant, including those in `status`'s `undispatched` list, to its private run record, last confirmed renewal and actual proof lead. Use the gap ID and grant time to distinguish reoffers. A dispatch marker is not proof of liveness, and a missing marker is not permission to start a second lead; legacy registered grants also start out unmarked. Confirm the lease again before restarting proof work if continuity is uncertain. Use `desk.py recover --help` to reconcile recorded desk requests from evidence, and look up an uncertain PR by its upstream head. Do not replay either action blindly or target a guessed gap ID.
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Keep the one live scheduler if it is still authorized; start a replacement only after confirming that the old process is gone and reconciling interrupted requests. Before arming a new scheduler, resolve unknown grants against actual jobs: adopt matching leads, dispatch leads for live grants with none, and record dispatch as described below. Reconcile expired grants rather than dispatching them. Disarm for an intake-only pause; the scheduler still renews held leases. A pause of all desk activity also means stopping the scheduler and reconciling any interrupted request. Do not start replacements or rearm just because the ledger still says `authorized`.
+   Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
 4. If the frontier is in use, run `python3 frontier.py resume` after proof turnover. It gives the reviewed core pin, independent source freshness, Sol's processed cursors, recorded in-flight or interrupted attempts, and a small page of unread saved pushes. Compare recorded attempts with `proc://`; they do not prove liveness. Review each saved alert against the evidence, then mark its exact attempt and revision with `frontier.py alert-review`. Check `more_alerts` and the evidence `inbox` even when the notification stream is quiet. Do not request a replacement summary after compaction.
    For an affected proof, reload `frontier.py structure GAP --pin SHA` at the run's indexed pin. Verify the statement digest, source versions and first failed premise from disk rather than reconstructing the argument from chat.
 
@@ -16,10 +17,11 @@
 |---|---|
 | `python3 desk.py --help` | `status` reports live lease records, undispatched grants, queued releases and pending requests. `dispatched GAP` acknowledges a lead; `receipt` exports a private grant; `recover` reconciles a request. The single `schedule` process owns renewal, queued releases and intake. `queue-release GAP REASON` records an operator decision without contacting the desk. `beat` and `release` are one-shot operations; `next [--hard]` requires the scheduler to be stopped. |
 | `bash proof.sh help` | `fetch` refreshes accepted `upstream/main` and prints its SHA without moving the verifier checkout. `verifier SHA` rotates and warms the trusted verifier between checks. `attach` connects the pinned runtime; `PNP_TREE="$RUN/tree" bash proof.sh build MODULE` is a queued diagnostic, not a verdict. |
-| `python3 prepare_grant.py GAP` | Prepares one live, undispatched lease and emits its ready run, or reports an already-settled path. No network desk calls, lease actions, or worker launch. Run one job per grant. |
+| `python3 prepare_grant.py GAP` | Prepares one live, undispatched lease, including a private exact-run completion binding, or reports an already-settled path. No network desk calls, lease actions, or worker launch. Run one job per grant. |
 | `python3 brief.py --help` | Turns the private receipt, trusted Git ref, and selected prior evidence into the worker brief. The worker gets the brief, never the receipt. |
 | `python3 race.py --help` | Checks the exact assignment or cut path at the accepted SHA and looks for exact one-file PRs. With `--ready`, also checks whether the build inputs still match current upstream. Read-only; no desk or PR actions. |
 | `python3 check.py --help` | Verifies a candidate on its own trusted pin with a compatible pinned verifier; records both SHAs and the checked blob in `ready.json`. |
+| `python3 lifecycle_runner.py --help` | Runs, inspects and reconciles the trusted worker for lead decisions. Candidate verification uses credential-free Bubblewrap isolation. The worker can push, perform the final exact desk beat, open/confirm the PR and queue `submitted`. |
 | `python3 verdict.py PR "$RUN/ready.json"` | Read-only comparison of the upstream PR with the submitted readiness record. Does not open, retry, or release anything. |
 | `python3 frontier.py --help` | Collects public evidence separately from the desk. `resume` recovers compact state and unread pushes; `alert-review` records Main's review. `core`, `notes`, `catalog`, `commits`, and `history` retrieve local evidence. |
 | `python3 handoff.py --help`, `python3 runtime.py --help` | Predecessor archive/activation and private Lean runtime migration. Not normal intake or compaction steps. |
@@ -65,15 +67,48 @@ Readiness means the process is running, not that a lease has renewed. Inspect th
 
 Successful renewals remain in the service log and ledger; they do not send notifications. If omp reports that it disabled notifications after too many matches, sweep `status` for undispatched grants and unresolved requests, then restore alerts with a supervised restart after disarming and reconciling in-flight requests.
 
-`desk.py status` reports the intake policy's `intake.blocker` (`standby`, `pending_request`, `expired_lease`, `disarmed`, `at_capacity`, `retry_floor`, `release_queued`, `renewal_due`, `renewal_early`, `renewal_reserve`, or `null` when eligible). `intake.gap` names the affected gap when known. `intake.reconsider_at` is a Unix timestamp for a later timed check, or `null` when there is no such check. For `renewal_early`, it is `null` because the scheduler can renew the named gap now to clear the reserve. Neither `reconsider_at` nor `wait_seconds` promises a grant. Status does not attest that the scheduler is live.
+`desk.py status` reports the intake policy's `intake.blocker` (`standby`, `pending_request`, `expired_lease`, `disarmed`, `publication`, `at_capacity`, `retry_floor`, `release_queued`, `renewal_due`, `renewal_early`, `renewal_reserve`, or `null` when eligible). `publication` reserves the next eligible desk turn for a final submission beat; due renewals and eligible releases still run. `intake.gap` names the affected gap when known. `intake.reconsider_at` is a Unix timestamp for a later timed check, or `null` when there is no such check. For `renewal_early`, it is `null` because the scheduler can renew the named gap now to clear the reserve. Neither `reconsider_at` nor `wait_seconds` promises a grant. Status does not attest that the scheduler is live.
+The publication fence applies only while the lifecycle process holds its local runner lock. An interrupted runner does not stall otherwise eligible intake; its remote-write reservations still require reconciliation.
 
 The top-level `undispatched` list contains gap IDs of registered leases without a dispatch marker, including expired-but-registered leases that still need reconciliation. Markers survive restart and apply to a specific lease identity; a regrant with a new UUID is undispatched again.
 
 ## Lease turnover
 
-A lease counts toward five until the desk confirms release or loss, even when the lead is idle. When a lead returns, submit a verified proof, start the next concrete check with an owner, or decide the terminal reason. Once decided, `python3 desk.py queue-release "$GAP" REASON` is the next desk action: don't wait for a work-note update, cleanup, unrelated proof, or another release. For `exhausted`, supply `--program SHA256`. A finished job, a checker timeout or a competing PR is not by itself a release decision. Respect the hard-step hold.
+A lease counts toward five until the desk confirms release or loss, even when the lead is idle. A lead with a completion tool calls `finish` as soon as it decides no proof can be submitted. A hard/open unresolved decision is recorded immediately and remains `deferred` until 20 minutes after acknowledged dispatch; the scheduler continues renewals before then. For legacy leads and owner exceptions, use `python3 desk.py queue-release "$GAP" REASON` immediately after deciding; preserve the same hard/open minimum. Only Main may report `exhausted` with a verified program SHA-256. A finished job, checker timeout, or competing PR is not itself a release decision.
 
 Leave intake armed for ordinary turnover. `queue-release` and `dispatched` commit locally without waiting for the HTTP lock. An in-flight or uncertain beat for the same lease fences sending its release, not recording the decision; a confirmed loss clears the queue entry. The scheduler handles due renewals for other leases first, then queued releases before asking for more work. It wakes at the eligible retry floor even at capacity. `queued_releases` lists unsent decisions; `release released GAP` or `release gone GAP` confirms that the slot cleared. A release timeout moves the decision to `pending` and is never resent automatically. On a confirmed throttle the lease remains held; inspect before requeuing. After restart, reconcile queued and pending items before dispatching or resuming a lead for that gap.
+
+## Lead-owned completion
+
+Start one `pnp-lifecycle` omp service only under the current owner's live mandate:
+
+```json
+{
+  "name": "pnp-lifecycle",
+  "command": "exec python3 -u lifecycle_runner.py run",
+  "pty": true,
+  "ready": {"log": "^lifecycle ready", "timeout": 15},
+  "notify": "^lifecycle (submitted |confirmed |blocked |reconcile |final_beat_)"
+}
+```
+
+The runner and desk scheduler are separate; checking or pushing does not take the desk transport lock. Automated remote writes require armed, authorized intake. For a full owner pause, disarm and stop both services after reconciling any in-flight request or external mutation. Restarting the lifecycle runner does not arm intake.
+
+The checker requires trusted Bubblewrap at `.workdir/lifecycle-bwrap/bin/bwrap` (a pinned Nix output; `PNP_BWRAP` may name another trusted absolute executable), an already warmed verifier, and the registered pinned Lean runtime. Root the installed Nix output with `nix-store --add-root \"$PWD/.workdir/lifecycle-bwrap\" --indirect -r /nix/store/EXACT-BUBBLEWRAP-OUTPUT`. The isolated process sees only trusted code, frozen candidate bytes and the minimum posted target, with no host home, desk ledger, receipt, credentials, or network. Its verifier and source mounts are read-only; temporary build output is stage-owned. Omp proof agents themselves are same-user collaborators, **not** OS-isolated sandboxes.
+
+In Main's Python eval load `%load lead_tools.py` once. For a `ready` run call `print(mount_lead(RUN))`, mount only that returned name on the corresponding native proof lead, and describe its three actions:
+
+| Action | Lead input and meaning |
+|---|---|
+| `status` | No additional arguments. Read only this generation; `stale` means stop and preserve evidence. |
+| `finish` | `reason` and short `evidence` (exact obstruction, bounds, and retained replay if any). `deferred`, `queued`, `pending`, and `confirmed` are distinct. The lead may end after recording its decision; it does not wait for the desk. |
+| `submit` | A plain `.lean` `filename` under its scratch and `sha256` of the exact bytes. The tool freezes the candidate before returning. `repair` means fix the same theorem, hash the changed bytes and submit again. `blocked` means Main must resolve infrastructure/eligibility. `submitted` means the precise PR was confirmed and release was queued, not that it merged. |
+
+Do not pass the binding or this tool to specialists. After an eval-host restart, recover the same name from the exact private run; after an ambiguous dispatch adopt the existing lead rather than starting another. A legacy lead without a mount still returns the candidate or evidence to Main. While checking/publishing, the lead can finish its proof notes or use bounded local waits between checks of `status`; it owns routine repairs. Search exhaustion, cuts/reductions and value submissions are outside this tool.
+
+The runner fetches/race-checks before push and again before PR creation. It briefly reserves a desk turn for a final exact-generation confirmed beat; release and normal intake still honor the shared floor. The runner never holds the desk lock while talking to GitHub. A fork write or PR POST is journaled before its external attempt. On interruption only read back the exact fork ref or upstream head; absence is not permission to resend. A moved ref, closed-unmerged PR, failed checker setup, incompatible checker, or accepted assigned path requires Main's reconciliation. A lost lease cannot trigger a new push, PR or release; if the network call had already begun, inspect the exact head and preserve any matching PR independently of the lost slot.
+
+If the exact head/ref lookup returns absent after interruption, keep the reservation until Main has independent evidence that the write did not occur. Stop the lifecycle runner after reconciling its active work and run `python3 lifecycle_runner.py resolve-no-effect "$RUN" --evidence 'OBSERVED INDICATION'` for that exact run. It checks the exact remote state again and moves the reservation to `blocked` for operator disposition. It does not requeue the candidate, create a PR, or release the lease.
 
 ## Intake cadence
 
@@ -105,7 +140,7 @@ Other empty replies keep their full wait, including any wait with an HTTP `Retry
    python3 prepare_grant.py "$GAP"
    ```
 
-   A sweep with several grants can fetch once (`REV=$(bash proof.sh fetch)`) and pass `--ref "$REV"` separately to each job. Start each `ready` lead as its own result arrives; do not wait for other preflight jobs or retry them as a group. The JSON identifies the exact gap, run path and accepted SHA. `settled` (exit 3) means the canonical path is already on accepted upstream: reconcile before dispatch. A preparation error affects only that gap. Reconcile incomplete runs before retrying.
+   A sweep with several grants can fetch once (`REV=$(bash proof.sh fetch)`) and pass `--ref "$REV"` separately to each job. Start each `ready` lead as its own result arrives; do not wait for other preflight jobs or retry them as a group. The JSON identifies the exact gap, run path, accepted SHA and whether [the lead completion binding](#lead-owned-completion) is available. `settled` (exit 3) means the canonical path is already on accepted upstream: reconcile before dispatch. A preparation error affects only that gap. Reconcile incomplete runs before retrying.
 
    An open PR, even with a positive comment, is not cause to auto-release. Search is bounded by title, time and count; absent results do not prove there's no competition. `head-prefix-only` is not a verified full-head verdict. Pass only relevant public diagnostics and their limits to the lead. If GitHub search is unavailable but the accepted pin and lease are confirmed, proceed and record the evidence gap.
 
@@ -117,9 +152,10 @@ Other empty replies keep their full wait, including any wait with an HTTP `Retry
 
    For a posted **hard** grant, explicitly encourage the lead to use its own specialists for substantially independent lines after scoping. Name plausible questions and bounds rather than a required number of workers. The lead chooses whether to split and integrates the results; specialists do not spawn a further layer.
 
-   A prepared run is not a running lead. Recheck that the grant remains live and that no matching lead already exists, then dispatch. Record the lead ID in `$RUN/work.md` and call `python3 desk.py dispatched "$GAP"` once the actual job is confirmed. If recovering after preparation or after dispatch but before acknowledgement, adopt the existing run or lead rather than starting a duplicate.
+   A prepared run is not a running lead. Recheck that the grant remains live and that no matching lead already exists, then dispatch and call `python3 desk.py dispatched "$GAP"` once the actual job is confirmed. Tell the lead it owns `$RUN/work.md`, including recording its actual job ID. If recovering after preparation or after dispatch but before acknowledgement, adopt the existing run or lead rather than starting a duplicate.
+   Mount the exact-run completion tool as described above and tell the lead to use it rather than delegate its lifecycle decision. Acknowledge dispatch promptly: the binding only accepts changes after the actual lead has been acknowledged.
 
-3. **Verify.** Integrate only the worker's returned candidate at the assigned path. Review code before compiling it; Lean elaboration can execute code. For untrusted source use an isolated environment. Run the pinned upstream text/import guards, dependency-closure check, and kernel checker as one gate:
+3. **Verify.** For a delegated ordinary candidate, the lifecycle runner integrates and checks only the frozen bytes at the assigned path. For a legacy/manual exception, review and integrate only the returned candidate; Lean elaboration can execute code, so isolate untrusted source. The gate consists of the pinned upstream text/import guards, dependency-closure check and kernel checker:
 
    ```sh
    python3 check.py --tree "$RUN/tree" --receipt "$RECEIPT" \
@@ -129,7 +165,7 @@ Other empty replies keep their full wait, including any wait with an HTTP `Retry
    Only exit 0 emits a readiness record. The gate uses the run's unchanged accepted pin for its one-file diff and dependencies; it rejects an incompatible verifier. Refresh the record/log after any edit or re-pin. A checker infrastructure fault is not a mathematical rejection. Prefer a full proof to a new reduction. If the live step is the last open child of a recorded reduction, prioritize closing it. For a permitted cut, use `--cut K` with `check.py` and `race.py`; a local pass establishes neither eligibility nor credit.
 
    Preserve the [archived cut inventory](.workdir/retirement/checkouts/pequalnp5/files/.workdir/coordinator/queue.tsv) and referenced commits. If retry is authorized, dispatch **at most one queued cut** before returning to ordinary assignment handling; this does not pause scheduler intake. First verify a current lease for that step, `reductions: true` on its desk row, the open global reduction switch, contributor capacity, and parent eligibility and capacity. A sketch requesting a cut cannot override these conditions. Never withdraw a reduction without explicit owner approval.
-4. **Submit only when live participation is authorized.** Before pushing, preflight the checked bytes:
+4. **Submit only when live participation is authorized.** The lifecycle runner handles ordinary delegated candidates. The following manual procedure is for legacy leads and operator exceptions, not a second publisher for an outstanding delegated operation. Before pushing, preflight the checked bytes:
 
    ```sh
    REV=$(bash proof.sh fetch)
@@ -145,7 +181,7 @@ Other empty replies keep their full wait, including any wait with an HTTP `Retry
 
 5. **Account for the outcome.** `python3 verdict.py PR "$RUN/ready.json"` reads GitHub and compares author, base, changed path and Git blob to local evidence; for a merge it checks the blob at the merge commit. An open or closed-unmerged PR is **not** counted as a proof. Inspect authoritative comments to distinguish lost race, withdrawn step, checker rejection and infrastructure fault. Record the comment URL rather than guessing why. A merged reduction is not a closed proof; site credit is a separate observation.
 
-Keep a private `$RUN/work.md` outside the proof worktree. Key it by gap ID and grant time so reoffers can be found without opening receipts. Record the trusted SHA, assigned tree, task family, model/version/effort if known, actual omp proof lead ID, and the current phase and next action. Link the matching brief, prior evidence used or ruled out, checker log/readiness record, and any branch, PR or unresolved operation. Update it at dispatch, candidate handoff, submission, and loss or release; renewals and request IDs remain authoritative in the desk ledger, not in copied notes. Never put private lease UUIDs or credentials in the run note or worker brief.
+The proof lead is the sole writer of private `$RUN/work.md` after dispatch; preparation creates the initial file. The lead records its actual omp job ID, trusted SHA, assigned tree, current phase and next discriminating check. It links the brief, reused or failed evidence, check/readiness, PR or observed release/loss, and updates the note at material transitions. Call `finish` before nonessential notes or cleanup. Specialists write only their own scratch and report back; they do not edit the run note. Main reads the note for resumption, handles exceptions and public verdicts separately, and only takes over writing if ownership is explicitly transferred. The ledger remains authoritative for renewals, release and PR phase. Never put credentials, binding tokens, or private lease UUIDs in the note.
 
 Record grant, checker-ready, submission and verdict times to measure **grant → ready**, **ready → PR**, and **PR → merge** separately. Preserve exact failed claims or bounded negative results for reoffers. To compare models, use matched offline tasks under the same harness, not the leaderboard's merge timestamps.
 

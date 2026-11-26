@@ -65,6 +65,9 @@ case ${1:-help} in
     printf 'Local proof checkout prepared at %s (%s)\n' "$base" "$sha";;
   fetch)
     [[ $# == 1 ]] || fail 'fetch takes no arguments'
+    # Preparation and publication share the same accepted ref. Serialize only fetch/ref updates.
+    exec 8>>"$work/upstream-fetch.lock"
+    flock -x 8
     git -C "$base" fetch --no-write-fetch-head --no-tags upstream refs/heads/main:refs/remotes/upstream/main
     git -C "$base" rev-parse --verify refs/remotes/upstream/main;;
   compatible)

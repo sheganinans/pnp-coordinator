@@ -3,12 +3,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
 import desk
+import lifecycle
 from brief import add_frontier_note_argument, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
@@ -71,15 +73,18 @@ def prepare(gap, ref, evidence, frontier_notes=()):
                         '[Race preflight](race-dispatch.json).\n\n' + (
                             'Exact assigned path is already present; reconcile, do not dispatch.\n' if present else
                             '[Exact brief](brief.md), `tree/`, `scratch/`. Prepared; lead not yet dispatched.\n'))
+        result = {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
         if not present:
             try:
                 prepare_frontier_grant(WORK / 'frontier', posted, ref, token)
             except (OSError, ValueError):
                 print('prepare: optional frontier grant context unavailable', file=sys.stderr)
-    except (OSError, ValueError, desk.DeskError, subprocess.SubprocessError):
+            lifecycle.issue(WORK, gap, current_token, run, ref)
+            result['completion'] = True
+    except (OSError, ValueError, desk.DeskError, sqlite3.Error, subprocess.SubprocessError):
         print(f'prepare: incomplete run retained at {run}', file=sys.stderr)
         raise
-    return {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
+    return result
 
 
 def main():
@@ -96,6 +101,8 @@ def main():
         result = prepare(args.gap, args.ref, args.evidence, args.frontier_note)
     except subprocess.CalledProcessError as exc:
         parser.exit(1, f'prepare: prerequisite command failed (exit {exc.returncode})\n')
+    except sqlite3.Error:
+        parser.exit(1, 'prepare: invalid private journal or state I/O failure\n')
     except (desk.DeskError, OSError, ValueError, KeyError) as exc:
         parser.exit(1, f'prepare: {exc}\n')
     print(json.dumps(result))

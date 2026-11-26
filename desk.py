@@ -213,11 +213,19 @@ def status(work, now):
                 out["pending"] = [dict(r) for r in db.execute(
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
+                eligible = "q.eligible" if _has_release_deadline(db) else "0"
                 out["queued_releases"] = [dict(r) for r in db.execute(
-                    "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
+                    f"SELECT l.gap,q.reason,q.program,{eligible} AS eligible FROM release_queue q JOIN lease l ON l.id=q.lease "
                     "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
+            if _has_lead_jobs(db):
+                out["publication"] = [r[0] for r in db.execute(
+                    "SELECT l.gap FROM lease l JOIN lead_job j ON j.lease=l.id "
+                    "WHERE l.closed IS NULL AND l.expiry>? AND j.phase='pr_wait' ORDER BY l.gap",
+                    (now,))]
+                if out["publication"] and not _lifecycle_running(work):
+                    out["publication"] = []
     out["wait_seconds"] = math.ceil(max(0, out["not_before"] - now))
     return out
 
@@ -289,11 +297,38 @@ def _release_program(reason, program):
     return None
 
 
+def _has_lead_jobs(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone() is not None
+
+def _lifecycle_running(work):
+    try:
+        with os.fdopen(os.open(work / "desk" / "lifecycle.lock", os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+
+def _has_release_deadline(db):
+    return any(row[1] == "eligible" for row in db.execute("PRAGMA table_info(release_queue)"))
+
+
+def _publication_busy(db, token):
+    return _has_lead_jobs(db) and db.execute(
+        "SELECT 1 FROM lead_job WHERE lease=? AND phase IN ('push_pending','pr_wait','pr_pending')", (token,)
+    ).fetchone() is not None
+
+
 def _queue_release(db, gap, reason, program, now):
     program = _release_program(reason, program)
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone()
     require(row is not None, "gap is not held")
     token = row["id"]
+    require(not _publication_busy(db, token), "target has a publication in progress")
     # A beat in flight (or uncertain) still fences the release itself. Let the
     # operator record intent now; a confirmed loss will clear it with the lease.
     require(not db.execute(
@@ -447,6 +482,10 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == "release":
+            require(not _publication_busy(db, target), "target has a publication in progress")
+            if _has_release_deadline(db):
+                earliest = db.execute("SELECT eligible FROM release_queue WHERE lease=?", (target,)).fetchone()
+                require(earliest is None or earliest[0] <= now, "delegated hard/open hold has not elapsed")
             # Validate and consume together; a local decision may have been
             # queued since the network command acquired its lock.
             queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
@@ -578,8 +617,9 @@ def _schedule_plan(state, now):
     floor = state["not_before"]
     pending = {req["gap"] for req in state["pending"]}
     active = state["active"]
-    releases = state.get("queued_releases", ())
+    releases = [row for row in state.get("queued_releases", ()) if row.get("eligible", 0) <= now]
     finishing = {row["gap"] for row in releases}
+    publication = state.get("publication", ())
     expired = None
     deadlines = []
     for lease in active:
@@ -599,13 +639,16 @@ def _schedule_plan(state, now):
                 continue
             if now < floor:
                 return _SchedulePlan(blocker="retry_floor", reconsider_at=floor, gap=gap)
-            return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=gap)
+            return _SchedulePlan(argparse.Namespace(command="release", gap=gap, reason=row["reason"],
+                                                    program=row.get("program")), "release_queued", gap=gap)
     if pending:
         return _SchedulePlan(beat, "pending_request")
     if expired:
         return _SchedulePlan(beat, "expired_lease", gap=expired)
     if not state["intake_armed"]:
         return _SchedulePlan(beat, "disarmed")
+    if publication:
+        return _SchedulePlan(beat, "publication", floor if now < floor else None, publication[0])
     if len(active) >= CAPACITY:
         return _SchedulePlan(beat, "at_capacity")
     if now < floor:
@@ -723,7 +766,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             plan = _schedule_plan(state, now)
             state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
             state["queued_releases"] = [
-                {"gap": row["gap"], "reason": row["reason"]} for row in state.get("queued_releases", ())
+                {"gap": row["gap"], "reason": row["reason"],
+                 **({"eligible_at": row["eligible"]} if row["eligible"] > now else {})}
+                for row in state.get("queued_releases", ())
             ]
             print(json.dumps(state))
             return 0

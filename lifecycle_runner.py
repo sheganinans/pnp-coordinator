@@ -1,0 +1,252 @@
+"""Run the trusted side of lead completion; no proof lead receives network credentials."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+
+import desk
+import lifecycle
+import lifecycle_publish as publisher
+
+# More than one GitHub create timeout plus time to journal its result.
+CREATE_RESERVE = 45
+RECOVERY_INTERVAL = 60
+LOCAL_FAILURE = (desk.DeskError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
+
+
+class Runner:
+    def __init__(self, work, *, clock=time.time, transport=desk.send, publish=publisher):
+        self.work = work
+        self.clock = clock
+        self.transport = transport
+        self.publish = publish
+
+    def stage(self, job):
+        return self.work / 'verify' / 'lifecycle' / Path(job['run']).name / str(job['revision'])
+
+    def change(self, job, phase, **fields):
+        changed = lifecycle.transition(self.work, job, phase, now=self.clock(), **fields)
+        if changed and phase in ('repair', 'blocked'):
+            print(f'lifecycle {phase} {job["gap"]}', flush=True)
+        return changed
+
+    def verify(self, job):
+        try:
+            if job['phase'] == 'queued':
+                if not self.change(job, 'checking'):
+                    return
+                job = {**job, 'phase': 'checking'}
+            ready = self.publish.verify(self.work, job, self.stage(job))
+            self.change(job, 'ready', ready=ready, message=None)
+        except publisher.Rejected as exc:
+            self.change(job, 'repair', message=str(exc)[-2000:])
+        except publisher.PublishError as exc:
+            self.change(job, 'blocked', message=str(exc))
+        except LOCAL_FAILURE:
+            self.change(job, 'blocked', message='Verifier infrastructure or local state failed; inspect the stage check log.')
+
+    def _can_write_remote(self, db, job, reserve=0):
+        a = desk.authority(self.work)
+        if not db.execute('SELECT armed FROM intake').fetchone()[0]:
+            return None
+        current = db.execute(
+            'SELECT l.expiry FROM lease l JOIN lead_job j ON j.lease=l.id '
+            'WHERE l.id=? AND l.gap=? AND l.closed IS NULL AND l.expiry>? '
+            'AND j.revision=? AND j.phase=? AND NOT EXISTS '
+            '(SELECT 1 FROM release_queue WHERE lease=l.id) AND NOT EXISTS '
+            '(SELECT 1 FROM request WHERE lease=l.id AND outcome IS NULL)',
+            (job['lease'], job['gap'], self.clock() + reserve, job['revision'], job['phase']),
+        ).fetchone()
+        if current is None or job['lease'] in a['retired']:
+            return None
+        return a
+
+    def _final_beat(self, job):
+        # Do not hold the desk lock during GitHub IO. pr_pending fences release,
+        # not routine renewal or unrelated intake. The normal scheduler still owns their cadence.
+        try:
+            with desk.writer(self.work) as db:
+                a = self._can_write_remote(db, job)
+                if a is None or self.clock() < max(a['not_before'], db.execute(
+                    'SELECT coalesce(max(floor),0) FROM request').fetchone()[0]):
+                    return False
+                code, message = desk.dispatch(db, argparse.Namespace(command='beat', gap=job['gap']),
+                                              a, self.clock, self.transport)
+                if code or not message.startswith(f'renewed {job["gap"]} until '):
+                    if message != 'rate_limited':
+                        print(f'lifecycle final_beat_failed {job["gap"]}', flush=True)
+                    return False
+                if self._can_write_remote(db, job, reserve=CREATE_RESERVE) is None:
+                    return False
+                return self.change(job, 'pr_pending', message=None)
+        except desk._UncertainRequest as exc:
+            # Safe request ID/disposition; the captured reply belongs to desk recovery.
+            print(f'lifecycle final_beat_uncertain {job["gap"]}: {exc}', flush=True)
+        except desk.DeskError as exc:
+            if str(exc) != 'another desk command is in progress':
+                raise
+        return False
+
+    def _mark_pending(self, job, message):
+        if message != job['message'] and self.change(job, job['phase'], message=message):
+            print(f'lifecycle reconcile {job["gap"]} {job["phase"]}: {message}', flush=True)
+
+    def _confirm(self, job, number, *, checked=False):
+        if not checked:
+            self.publish.confirm_pr(self.work, job, job['ready'], job['commit_sha'], number)
+        if lifecycle.submitted(self.work, job, number, now=self.clock()):
+            print(f'lifecycle submitted {job["gap"]} PR #{number}; release queued', flush=True)
+        else:
+            print(f'lifecycle confirmed {job["gap"]} PR #{number}; release not queued (inspect lease)', flush=True)
+
+    def _push(self, job):
+        stage = self.stage(job)
+        self.publish.preflight(self.work, job, job['ready'], stage)
+        commit = self.publish.make_commit(self.work, job, job['ready'], stage)
+        # Journal before a potentially ambiguous remote write. A restart only looks up the ref.
+        with desk._journal(desk._desk_directory(self.work)) as db:
+            if self._can_write_remote(db, job) is None or not self.change(job, 'push_pending', commit_sha=commit):
+                return
+        pending = {**job, 'phase': 'push_pending', 'commit_sha': commit}
+        try:
+            self.publish.push(self.work, pending, commit)
+        except LOCAL_FAILURE:
+            self._mark_pending(pending, 'Push outcome uncertain; checking only the exact fork ref.')
+        else:
+            self.change(pending, 'pushed', message=None)
+
+    def _create(self, job, state):
+        if state['not_before'] > self.clock() or any(row['gap'] == job['gap'] for row in state['pending']):
+            return
+        self.publish.preflight(self.work, job, job['ready'], self.stage(job))
+        commit = job['commit_sha']
+        existing = self.publish.find_pr(self.work, job, commit)
+        if existing is not None:
+            self.publish.confirm_pr(self.work, job, job['ready'], commit, existing)
+            if self.change(job, 'pr_pending', pr=existing):
+                self._confirm({**job, 'phase': 'pr_pending'}, existing, checked=True)
+            return
+        if not self.publish.find_push(self.work, job, commit):
+            raise ValueError('verified ref no longer present on the fork')
+        self.publish.confirm_actor()
+        if not self._final_beat(job):
+            return
+        pending = {**job, 'phase': 'pr_pending'}
+        try:
+            number = self.publish.create_pr(self.work, pending, pending['commit_sha'])
+            if self.change(pending, 'pr_pending', pr=number):
+                self._confirm(pending, number)
+        except LOCAL_FAILURE:
+            self._mark_pending(pending, 'PR operation not verified; finding its exact head without another POST.')
+
+    def advance(self, job):
+        state = desk.status(self.work, self.clock())
+        if state['authority'] != 'authorized' or not state['intake_armed']:
+            return
+        phase = job['phase']
+        try:
+            if phase == 'ready':
+                self._push(job)
+            elif phase == 'pushed':
+                self.change(job, 'pr_wait')
+            elif phase == 'pr_wait':
+                self._create(job, state)
+            elif phase == 'push_pending':
+                if self.publish.find_push(self.work, job, job['commit_sha']):
+                    self.change(job, 'pushed', message=None)
+                else:
+                    self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
+            elif phase == 'pr_pending':
+                number = job['pr'] or self.publish.find_pr(self.work, job, job['commit_sha'])
+                if number is not None:
+                    self._confirm(job, number)
+                else:
+                    self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
+        except LOCAL_FAILURE as exc:
+            if phase in ('pr_pending', 'push_pending'):
+                self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
+            else:
+                cause = str(exc) if isinstance(exc, publisher.PublishError) else 'Publication infrastructure or local state failed.'
+                self.change(job, 'blocked', message=cause)
+
+    def resolve_no_effect(self, run, evidence):
+        """Record Main's independently established absence; never replay a remote write."""
+        desk.require(evidence.strip() and len(evidence.encode()) <= 2048,
+                     'provide short independent evidence that the write did not occur')
+        desk.authority(self.work)
+        with desk._desk_lock(self.work, 'lifecycle.lock', 'stop and reconcile the lifecycle runner first'):
+            job = next((job for job in lifecycle.jobs(self.work, now=self.clock())
+                        if Path(job['run']) == run and job['phase'] in ('push_pending', 'pr_pending')), None)
+            desk.require(job is not None, 'expected one live exact run with a pending external write')
+            commit = job['commit_sha']
+            if job['phase'] == 'push_pending':
+                effect = self.publish.find_push(self.work, job, commit)
+            else:
+                effect = job['pr'] or self.publish.find_pr(self.work, job, commit)
+            desk.require(not effect, 'an exact remote result is recorded or present; reconcile it, do not discard it')
+            desk.require(self.change(job, 'blocked', message='Operator confirmed no effect: ' + evidence),
+                         'exact run changed during reconciliation')
+
+    def run(self):
+        with desk._desk_lock(self.work, 'lifecycle.lock', 'another lifecycle runner is active'):
+            with ThreadPoolExecutor(2) as pool:
+                checking = publication = None
+                recovery = {}
+                decoder = ('queued', 'checking')
+                uncertain = ('push_pending', 'pr_pending')
+                print('lifecycle ready', flush=True)
+                while True:
+                    now = self.clock()
+                    jobs = lifecycle.jobs(self.work, now=now)
+                    active = {job['lease'] for job in jobs if job['phase'] in uncertain}
+                    recovery = {key: until for key, until in recovery.items() if key in active}
+                    if checking is not None and checking.done():
+                        checking.result()
+                        checking = None
+                    if publication is not None and publication.done():
+                        publication.result()
+                        publication = None
+                    if checking is None:
+                        job = next((job for job in jobs if job['phase'] in decoder), None)
+                        if job is not None:
+                            checking = pool.submit(self.verify, job)
+                    if publication is None:
+                        job = next((job for job in jobs if job['phase'] not in (*decoder, *uncertain)), None)
+                        if job is None:
+                            job = next((job for job in jobs if job['phase'] in uncertain and
+                                        recovery.get(job['lease'], 0) <= now), None)
+                        if job is not None:
+                            if job['phase'] in uncertain:
+                                recovery[job['lease']] = now + RECOVERY_INTERVAL
+                            publication = pool.submit(self.advance, job)
+                    time.sleep(1)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='command', required=True)
+    sub.add_parser('run', help='process queued completions under current authority')
+    sub.add_parser('status', help='inspect recent redacted exact-run state')
+    resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
+    resolve.add_argument('run', type=Path)
+    resolve.add_argument('--evidence', required=True)
+    args = p.parse_args()
+    try:
+        if args.command == 'status':
+            print(json.dumps(lifecycle.inventory(desk.WORK)))
+            return
+        runner = Runner(desk.WORK)
+        if args.command == 'resolve-no-effect':
+            runner.resolve_no_effect(args.run.absolute(), args.evidence)
+            return
+        desk.authority(desk.WORK)
+        runner.run()
+    except LOCAL_FAILURE as exc:
+        p.exit(1, f'lifecycle stopped: {exc}\n')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,176 @@
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import call, patch
+
+import lifecycle_publish as publish
+
+GAP = 'L-meta-999999999'
+PATH = 'lean/PEqualNP/Outside/L_meta_999999999.lean'
+MODULE = 'PEqualNP.Outside.L_meta_999999999'
+SOURCE = b'theorem PEqualNP.Outside.L_meta_999999999 : True := by trivial\n'
+PIN = 'a' * 40
+COMMIT = 'b' * 40
+MERGE = 'c' * 40
+STATEMENT = 'True'
+BRANCH = f'{GAP}-{hashlib.sha256(SOURCE).hexdigest()[:16]}'
+URL = f'https://github.com/{publish.REPO}/pull/17'
+
+
+def candidate(pin=PIN):
+    receipt = {'gap': {'id': GAP, 'module': MODULE, 'file': PATH, 'kind': 'check',
+                       'statement': STATEMENT, 'imports': [], 'reductions': True, 'private_internal': 'secret'},
+               'lease': {'id': 'real private lease', 'internal': 'secret'}}
+    return {'gap': GAP, 'base': pin, 'source': SOURCE, 'source_sha': hashlib.sha256(SOURCE).hexdigest(),
+            'lease': 'real private lease', 'receipt': json.dumps(receipt).encode(), 'submitted_at': 1_790_000_000.2}
+
+
+def readiness(pin=PIN):
+    return {'ready_at': '2026-11-26T05:00:00+00:00', 'base': pin, 'gap': GAP, 'mode': 'check',
+            'verifier': pin, 'path': PATH, 'git_blob': hashlib.sha1(b'blob %d\0' % len(SOURCE) + SOURCE).hexdigest(),
+            'statement_sha256': hashlib.sha256(STATEMENT.encode()).hexdigest()}
+
+
+def pull_request(**fields):
+    return {'number': 17, 'user': {'login': publish.OWNER}, 'html_url': URL,
+            'base': {'ref': 'main', 'repo': {'full_name': publish.REPO}, 'sha': PIN},
+            'head': {'ref': BRANCH, 'repo': {'full_name': publish.FORK}, 'sha': COMMIT},
+            'changed_files': 1, 'state': 'open', 'merged': False, **fields}
+
+
+class PublicationBoundaries(unittest.TestCase):
+    def test_receipt_projection_drops_all_nonchecker_metadata(self):
+        self.assertEqual(publish._gap(candidate()), {'id': GAP, 'module': MODULE, 'file': PATH, 'kind': 'check',
+                                                     'statement': STATEMENT, 'imports': []})
+        with self.assertRaises(publish.PublishError):
+            publish._ready(candidate(), {**readiness(), 'git_blob': COMMIT})
+        with self.assertRaises(publish.PublishError):
+            publish._ready(candidate(), {**readiness(), 'unexpected': 'not part of the checker result'})
+
+    def test_rejection_requires_pinned_checker_verdict_and_status(self):
+        verdict = 'REJECTED (does-not-compile): thought the theorem was True'
+        self.assertEqual(publish._rejection(1, f'error: source\n{verdict}\noptional trailing stderr\n'), verdict)
+        self.assertEqual(publish._rejection(1, 'REFUSED: wrong imports\nREFUSED: ... and 3 more\n'),
+                         'REFUSED: wrong imports')
+        self.assertIsNone(publish._rejection(1, 'bwrap: failed to set up namespace\n'))
+        self.assertIsNone(publish._rejection(3, f'CHECKER FAULT: build crashed\n{verdict}\n'))
+
+    @patch.object(publish, '_gh_request')
+    def test_actor_is_checked_with_authenticated_user_route(self, gh):
+        gh.return_value = {'login': publish.OWNER}
+        publish.confirm_actor()
+        gh.assert_called_once_with('GET', 'user')
+        gh.return_value = {'login': 'unrelated'}
+        with self.assertRaisesRegex(publish.PublishError, 'fixed publication owner'):
+            publish.confirm_actor()
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git')
+    def test_unconfirmed_push_reads_only_exact_ref_and_never_retries(self, ssh, _assert_commit):
+        ref = f'refs/heads/{BRANCH}'
+        absent = (2, b'', b'')
+        ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
+        with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
+            publish.push(None, candidate(), COMMIT)
+        self.assertNotIn('private transport diagnostic', str(exc.exception))
+        read = call(None, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
+        write = call(None, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
+                     f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH)
+        self.assertEqual(ssh.call_args_list, [read, write, read])
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git')
+    def test_push_timeout_can_be_reconciled_but_wrong_existing_ref_blocks(self, ssh, _assert_commit):
+        ref = f'refs/heads/{BRANCH}'
+        ssh.side_effect = [(2, b'', b''), (124, b'', b''), (0, f'{COMMIT}\t{ref}\n'.encode(), b'')]
+        publish.push(None, candidate(), COMMIT)
+        self.assertEqual(ssh.call_count, 3)
+        ssh.reset_mock(side_effect=True)
+        ssh.return_value = (0, f'{MERGE}\t{ref}\n'.encode(), b'')
+        with self.assertRaisesRegex(publish.PublishError, 'ref differs'):
+            publish.push(None, candidate(), COMMIT)
+        ssh.assert_called_once_with(None, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
+                                    ref, deadline=publish.GH_TIMEOUT)
+
+    @patch.object(publish, '_gh')
+    def test_ambiguous_creation_is_one_fixed_post(self, gh):
+        gh.side_effect = publish.PublishError('response lost')
+        with self.assertRaises(publish.PublishError):
+            publish.create_pr(None, candidate(), COMMIT)
+        gh.assert_called_once_with('POST', 'pulls', ('title', GAP), ('head', f'{publish.OWNER}:{BRANCH}'),
+                                   ('base', 'main'), ('body', ''))
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_gh')
+    def test_find_and_confirm_require_exact_pr_and_blob(self, gh, _assert_commit):
+        gh.return_value = [pull_request()]
+        self.assertEqual(publish.find_pr(None, candidate(), COMMIT), 17)
+        gh.assert_called_once_with('GET', 'pulls', ('state', 'all'), ('head', f'{publish.OWNER}:{BRANCH}'),
+                                   ('base', 'main'), ('per_page', '2'))
+        gh.return_value = [pull_request(user={'login': 'unrelated'})]
+        with self.assertRaisesRegex(publish.PublishError, 'identity differs'):
+            publish.find_pr(None, candidate(), COMMIT)
+        gh.return_value = [pull_request(), pull_request(number=18)]
+        with self.assertRaisesRegex(publish.PublishError, 'ambiguous'):
+            publish.find_pr(None, candidate(), COMMIT)
+        gh.side_effect = [pull_request(state='closed')]
+        with self.assertRaisesRegex(publish.PublishError, 'open or merged'):
+            publish.confirm_pr(None, candidate(), readiness(), COMMIT, 17)
+        gh.side_effect = [pull_request(), [{'filename': PATH, 'status': 'added', 'sha': MERGE}]]
+        with self.assertRaisesRegex(publish.PublishError, 'checked blob'):
+            publish.confirm_pr(None, candidate(), readiness(), COMMIT, 17)
+        blob = readiness()['git_blob']
+        gh.side_effect = [pull_request(state='closed', merged=True, merge_commit_sha=MERGE),
+                          [{'filename': PATH, 'status': 'added', 'sha': blob}], {'sha': blob}]
+        self.assertEqual(publish.confirm_pr(None, candidate(), readiness(), COMMIT, 17), URL)
+        self.assertEqual(gh.call_args, call('GET', f'contents/{PATH}', ('ref', MERGE)))
+
+
+@unittest.skipUnless(shutil.which('git'), 'local Git required')
+class LocalCommit(unittest.TestCase):
+    def test_commit_uses_staged_pin_and_exact_bytes_and_is_deterministic(self):
+        # No fetch, push or PR request: both repositories are fixtures on the local filesystem.
+        git_path = shutil.which('git')
+        assert git_path is not None
+        git = Path(git_path).resolve()
+        real_tool = publish._tool
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                publish, '_tool', side_effect=lambda name: git if name == 'git' else real_tool(name)):
+            work = Path(tmp) / '.workdir'
+            base = work / 'proofs'
+            base.mkdir(parents=True)
+            subprocess.run([git, '-C', base, 'init', '-q', '--object-format=sha1'], check=True)
+            pubgit = publish._git
+            pubgit(base, 'config', 'user.name', 'Fixture')
+            pubgit(base, 'config', 'user.email', 'fixture@example.net')
+            (base / '.gitattributes').write_text('*.lean text eol=lf\n')
+            pubgit(base, 'add', '.gitattributes')
+            pubgit(base, 'commit', '-qm', 'base')
+            pin = publish._digest(pubgit(base, 'rev-parse', 'HEAD'))
+            job = candidate(pin)
+            job['source'] = SOURCE.replace(b'\n', b'\r\n')
+            job['source_sha'] = hashlib.sha256(job['source']).hexdigest()
+            ready = {**readiness(pin), 'git_blob': hashlib.sha1(b"blob %d\0" % len(job['source']) + job['source']).hexdigest()}
+            stage = publish._stage(work, work / 'verify' / 'stage', create=True)
+            tree = stage / 'attempt.local' / 'tree'
+            tree.parent.mkdir()
+            subprocess.run([git, 'clone', '-q', '--local', base, tree], check=True)
+            source = tree / PATH
+            source.parent.mkdir(parents=True)
+            source.write_bytes(job['source'])
+            publish._save_json(stage / 'publisher-ready.json', {'attempt': tree.parent.name, 'ready': ready})
+            commit = publish.make_commit(work, job, ready, stage)
+            self.assertEqual(publish.make_commit(work, job, ready, stage), commit)
+            self.assertEqual(pubgit(base, 'show', f'{commit}:{PATH}'), job['source'])
+            self.assertEqual(pubgit(base, 'rev-parse', 'HEAD').decode().strip(), pin)
+            (tree / 'extra').write_text('not the assigned file')
+            with self.assertRaisesRegex(publish.PublishError, 'plus one file'):
+                publish.make_commit(work, job, ready, stage)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -368,8 +368,16 @@ def brief(args):
                      "specialists only the relevant reviewed excerpt with its provenance, first premise and scope "
                      "limits by default, not the lookup tool.",
                      "## Return condition",
-                     "Work in assigned scratch only. Keep the posted statement unchanged and follow the pinned `CONTRIBUTING.md`. From the proof tree’s `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the coordinator-supplied environment and absolute candidate path. A successful build is not submission acceptance.",
-                     "Return the candidate file, command and actual result, or the precise failed claim, evidence limits and next discriminating check. Do not take desk or submission actions."])
+                     "The proof lead owns this run's private `work.md` after dispatch: record your actual omp job ID, "
+                     "current phase, evidence links, next check, and actual completion or loss. Specialists do not edit it. "
+                     "Do not put credentials, binding tokens, or lease UUIDs in the note. All other work belongs in assigned "
+                     "scratch. Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. From the proof "
+                     "tree's `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the supplied environment and "
+                     "absolute path. A successful build is not submission acceptance.",
+                     "If Main mounts and authorizes an exact-run completion tool, the proof lead uses it to submit a frozen "
+                     "candidate or record an unresolved decision before nonessential notes. The lead owns routine checker repairs. Never give the tool "
+                     "to a specialist. Without the tool, return the candidate and actual check result or the precise failed "
+                     "claim, bounds and next discriminating check to Main. No raw desk or GitHub actions."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")

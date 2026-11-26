@@ -1,0 +1,456 @@
+"""Private lease-generation completion journal. Only Main consumes publication jobs."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
+
+import desk
+
+
+MAX_SOURCE = 512 * 1024
+MAX_EVIDENCE = 2048
+MAX_MESSAGE = 4096
+HARD_HOLD = 1200
+UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
+OPERATIONAL = ("queued", "checking", "ready", "push_pending", "pushed", "pr_wait", "pr_pending")
+LEAD_PHASES = ("working", "repair")
+WORKER_FIELDS = frozenset({"ready", "commit_sha", "pr", "message"})
+BASE_SHA = re.compile(r"[a-f0-9]{40}")
+SOURCE_SHA = re.compile(r"[a-fA-F0-9]{64}")
+CAPABILITY = re.compile(r"[a-zA-Z0-9_-]{43}")
+CAPABILITY_IN_MESSAGE = re.compile(rf"(?=({CAPABILITY.pattern}))")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_job (
+    lease TEXT PRIMARY KEY REFERENCES lease(id), cap_hash BLOB NOT NULL UNIQUE,
+    run TEXT NOT NULL UNIQUE, base TEXT NOT NULL, phase TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0, reason TEXT, evidence TEXT,
+    submitted_at REAL, source BLOB, source_sha TEXT, ready TEXT,
+    commit_sha TEXT, pr INTEGER, message TEXT)
+"""
+
+JOB_FIELDS = """
+j.lease, j.cap_hash, j.run, j.base, j.phase, j.revision, j.reason, j.evidence, j.submitted_at,
+j.source_sha, j.ready, j.commit_sha, j.pr, j.message,
+l.gap, l.receipt, l.expiry, l.closed, d.at AS dispatched, q.reason AS queued_reason, q.eligible AS eligible_at,
+EXISTS(SELECT 1 FROM retired t WHERE t.id=j.lease) AS retired,
+EXISTS(SELECT 1 FROM request r WHERE r.lease=j.lease AND r.outcome IS NULL AND r.action='release') AS pending_release
+"""
+JOB_FROM = """
+ FROM lead_job j JOIN lease l ON l.id=j.lease
+ LEFT JOIN dispatched d ON d.lease=j.lease LEFT JOIN release_queue q ON q.lease=j.lease
+"""
+SELECT_JOB = "SELECT " + JOB_FIELDS + JOB_FROM
+
+
+def _now(now):
+    return time.time() if now is None else now
+
+
+def _has_table(db):
+    return db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone() is not None
+
+
+@contextmanager
+def _reader(work):
+    if not (work / "desk" / "state.sqlite3").exists():
+        yield None
+        return
+    with desk._journal(desk._desk_directory(work)) as db:
+        db.execute("BEGIN")
+        yield db
+
+
+def _cap_hash(capability):
+    desk.require(isinstance(capability, str) and CAPABILITY.fullmatch(capability),
+                 "unknown completion capability")
+    return hashlib.sha256(capability.encode("ascii")).digest()
+
+
+def _known(db, cap_hash):
+    row = (db.execute(SELECT_JOB + " WHERE j.cap_hash=?", (cap_hash,)).fetchone()
+           if db is not None and _has_table(db) else None)
+    if row is None:
+        raise desk.DeskError("unknown completion capability")
+    return row
+
+
+def _authorization(work):
+    try:
+        return set(desk.authority(work)["retired"])
+    except desk.DeskError:
+        return None
+
+
+def _live(row, now, retired):
+    return (row["closed"] is None and row["expiry"] > now and not row["retired"]
+            and row["dispatched"] is not None and retired is not None and row["lease"] not in retired)
+
+
+def _live_worker(row, now, retired):
+    return _live(row, now, retired) and row["queued_reason"] is None and not row["pending_release"]
+
+
+def _posted(row):
+    receipt = desk.response_object(row["receipt"])
+    if receipt is None:
+        raise desk.DeskError("invalid prepared lease receipt")
+    gap, lease, _ = desk.grant(receipt)
+    desk.require(gap == row["gap"] and lease == row["lease"], "prepared lease receipt does not match its grant")
+    return receipt
+
+
+@contextmanager
+def _directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _run_paths(work, run):
+    work = work.resolve(strict=True)
+    run = Path(run).absolute()
+    desk.require(run.parent == work / "runs" and run.name not in ("", ".", ".."),
+                 "expected a prepared run directly under work/runs")
+    return work, run
+
+
+@contextmanager
+def _scratch(work, run):
+    # Walk relative to opened directories. Resolving names and then opening
+    # by absolute path would let a directory be swapped for a symlink.
+    work, run = _run_paths(work, run)
+    with (_directory(work) as root, _directory("runs", root) as runs,
+          _directory(run.name, runs) as own_run, _directory("scratch", own_run) as scratch):
+        yield run, scratch
+
+
+@contextmanager
+def _completion_files(work, *, create=False):
+    try:
+        with _directory(desk._desk_directory(work)) as private:
+            if create:
+                try:
+                    os.mkdir("completions", 0o700, dir_fd=private)
+                except FileExistsError:
+                    pass
+            with _directory("completions", private) as directory:
+                info = os.fstat(directory)
+                desk.require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                             "unsafe operator completion directory")
+                yield directory
+    except OSError:
+        raise desk.DeskError("could not access the private operator completion binding") from None
+
+
+def _read_token(directory, name, expected_hash):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as f:
+        info = os.fstat(f.fileno())
+        desk.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                     and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 43,
+                     "unsafe operator completion file")
+        try:
+            capability = f.read(44).decode("ascii")
+        except UnicodeDecodeError:
+            raise desk.DeskError("invalid operator completion file") from None
+    desk.require(secrets.compare_digest(_cap_hash(capability), expected_hash),
+                 "operator completion file does not match its run binding")
+    return capability
+
+
+def _write_token(directory, name, capability):
+    # Create exclusively and write before committing the SQLite binding.
+    # A crash can leave an orphan file, but mounting cannot see it without
+    # a committed matching hash; never overwrite or adopt an orphan.
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(capability.encode("ascii"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.fsync(directory)
+
+
+def mount_token(work, run):
+    """Recover the private capability for an exact issued run (Main only)."""
+    _, run = _run_paths(work, run)
+    with _reader(work) as db:
+        row = (db.execute("SELECT cap_hash FROM lead_job WHERE run=?", (str(run),)).fetchone()
+               if db is not None and _has_table(db) else None)
+        if row is None:
+            raise desk.DeskError("no operator completion binding for this run")
+        with _completion_files(work) as directory:
+            return _read_token(directory, run.name, row["cap_hash"])
+
+
+def issue(work, gap, lease, run, base, now=None):
+    """Bind a prepared, undispatched generation; keep its secret operator-only."""
+    desk.require(desk.valid_gap(gap) and desk.uuid_ok(lease), "expected an exact prepared lease identity")
+    desk.require(isinstance(base, str) and BASE_SHA.fullmatch(base), "expected a full accepted base SHA")
+    try:
+        with _scratch(work, run) as (prepared, _):
+            run = str(prepared)
+    except OSError:
+        raise desk.DeskError("expected a safe prepared run and scratch directory") from None
+    retired = set(desk.authority(work)["retired"])
+    previous_run = None
+    with desk._local_writer(work) as db:
+        row = db.execute("""
+            SELECT l.id AS lease,l.gap,l.receipt FROM lease l
+            WHERE l.id=? AND l.gap=? AND l.closed IS NULL AND l.expiry>?
+              AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
+              AND NOT EXISTS(SELECT 1 FROM dispatched d WHERE d.lease=l.id)
+              AND NOT EXISTS(SELECT 1 FROM release_queue q WHERE q.lease=l.id)
+              AND NOT EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
+            """, (lease, gap, _now(now))).fetchone()
+        if row is None or lease in retired:
+            raise desk.DeskError("expected a live undispatched prepared lease")
+        _posted(row)
+        db.execute(SCHEMA)
+        # Existing ledgers predate deferred release eligibility. Initialize
+        # the added field with the job schema, before any reader can use it.
+        if all(col["name"] != "eligible" for col in db.execute("PRAGMA table_info(release_queue)")):
+            db.execute("ALTER TABLE release_queue ADD COLUMN eligible REAL NOT NULL DEFAULT 0")
+        other_run = db.execute("SELECT 1 FROM lead_job WHERE run=? AND lease!=?", (run, lease)).fetchone()
+        desk.require(other_run is None, "prepared run belongs to another lease generation")
+        previous = db.execute("SELECT * FROM lead_job WHERE lease=?", (lease,)).fetchone()
+        if previous is not None:
+            desk.require(previous["phase"] == "working" and previous["revision"] == 0 and previous["reason"] is None,
+                         "completion generation already has an accepted decision")
+            previous_run = Path(previous["run"])
+        with _completion_files(work, create=True) as directory:
+            if previous is not None and previous["run"] == run:
+                desk.require(previous["base"] == base, "cannot change the accepted base of an existing prepared run")
+                return _read_token(directory, prepared.name, previous["cap_hash"])
+            capability = secrets.token_urlsafe(32)
+            _write_token(directory, prepared.name, capability)
+            db.execute("""
+                INSERT INTO lead_job(lease,cap_hash,run,base,phase) VALUES(?,?,?,?,'working')
+                ON CONFLICT(lease) DO UPDATE SET cap_hash=excluded.cap_hash,run=excluded.run,base=excluded.base
+                """, (lease, _cap_hash(capability), run, base))
+    if previous_run is not None:
+        # Once the replacement is committed this name has no binding. Old
+        # secrets are unusable even if a crash interrupts removal.
+        try:
+            with _completion_files(work) as directory:
+                os.unlink(previous_run.name, dir_fd=directory)
+        except desk.DeskError:
+            pass
+    return capability
+
+
+def _diagnostic(row, message):
+    if not message:
+        return message
+    # Diagnostics are not transcripts. Strip any exact private values before
+    # storage or projection, without reopening the operator's token file.
+    receipt = row["receipt"].decode("utf-8", errors="replace")
+    message = UUID.sub("[redacted]", message.replace(receipt, "[redacted]"))
+    message = re.sub(row["cap_hash"].hex(), "[redacted]", message, flags=re.IGNORECASE)
+    for match in CAPABILITY_IN_MESSAGE.finditer(message[:MAX_MESSAGE + 42]):
+        if _cap_hash(match[1]) == row["cap_hash"]:
+            message = message.replace(match[1], "[redacted]")
+    return message[:MAX_MESSAGE]
+
+
+def _status(row, now):
+    closed = row["closed"]
+    matching_confirmation = closed in desk.REASONS and (row["reason"] is None or row["reason"] == closed)
+    if matching_confirmation:
+        release = "confirmed"
+    elif row["pending_release"]:
+        release = "pending"
+    elif row["queued_reason"] is not None:
+        release = "deferred" if row["eligible_at"] > now else "queued"
+    elif row["reason"] is not None:
+        release = "not_queued"
+    else:
+        release = None
+    return {"gap": row["gap"], "phase": row["phase"], "revision": row["revision"],
+            "reason": row["reason"], "release": release, "eligible_at": row["eligible_at"] or None,
+            "message": _diagnostic(row, row["message"]), "pr": row["pr"],
+            "stale": not matching_confirmation and (closed is not None or bool(row["retired"])
+                                                      or row["expiry"] <= now)}
+
+
+def inspect(work, capability, now=None):
+    """Read a safe projection of this exact generation, including closed rows."""
+    cap_hash = _cap_hash(capability)
+    with _reader(work) as db:
+        return _status(_known(db, cap_hash), _now(now))
+
+
+def inventory(work, now=None):
+    """List recent relevant runs with the same redacted status as a lead."""
+    with _reader(work) as db:
+        if db is None or not _has_table(db):
+            return []
+        now = _now(now)
+        rows = db.execute(SELECT_JOB + """
+            ORDER BY (l.closed IS NULL AND l.expiry>?) DESC, coalesce(j.submitted_at,d.at,l.expiry) DESC,l.gap
+            LIMIT 30
+            """, (now,))
+        return [{"run": row["run"], **_status(row, now)} for row in rows]
+
+
+def finish(work, capability, reason, evidence, now=None):
+    """Record an unresolved disposition and queue it without a network lock."""
+    cap_hash = _cap_hash(capability)
+    desk.require(isinstance(reason, str) and reason in UNRESOLVED, "expected an unresolved release reason")
+    desk.require(isinstance(evidence, str) and len(evidence) <= MAX_EVIDENCE and evidence.strip()
+                 and "\0" not in evidence and len(evidence.encode("utf-8")) <= MAX_EVIDENCE,
+                 "expected short nonempty release evidence")
+    with desk._local_writer(work) as db:
+        row = _known(db, cap_hash)
+        now = _now(now)
+        if row["phase"] == "release":
+            desk.require((row["reason"], row["evidence"]) == (reason, evidence),
+                         "different release decision already accepted")
+            return _status(row, now)
+        desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
+        desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
+        eligible = row["dispatched"] + HARD_HOLD if _posted(row)["gap"].get("level") in ("hard", "open") else 0
+        # _queue_release looks up by gap. The exact, live generation was
+        # verified above in this same write transaction, so it cannot rebind.
+        desk._queue_release(db, row["gap"], reason, None, now)
+        if eligible:
+            db.execute("UPDATE release_queue SET eligible=max(eligible,?) WHERE lease=?", (eligible, row["lease"]))
+        db.execute("UPDATE lead_job SET phase='release',reason=?,evidence=? WHERE lease=?",
+                   (reason, evidence, row["lease"]))
+        return _status(_known(db, cap_hash), now)
+
+
+def _candidate_row(work, db, cap_hash, digest, now):
+    row = _known(db, cap_hash)
+    desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
+    receipt = _posted(row)
+    gap = receipt["gap"]
+    desk.require(gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
+                 and receipt.get("shard") is None and receipt.get("shards") is None,
+                 "candidate submission is only for ordinary check/refute grants")
+    accepted = row["source_sha"] == digest and row["phase"] != "release"
+    desk.require(accepted or row["phase"] in LEAD_PHASES, "completion is not accepting a new candidate revision")
+    return row, accepted
+
+
+def _snapshot(work, run, filename):
+    try:
+        with _scratch(work, run) as (_, scratch), os.fdopen(os.open(
+                filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=scratch), "rb") as f:
+            info = os.fstat(f.fileno())
+            desk.require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o111 and info.st_size <= MAX_SOURCE,
+                         "expected a non-executable regular candidate of at most 512 KiB")
+            source = f.read(MAX_SOURCE + 1)
+    except (OSError, UnicodeError):
+        raise desk.DeskError("could not open a regular candidate in the assigned scratch directory") from None
+    desk.require(len(source) <= MAX_SOURCE, "candidate exceeds 512 KiB")
+    return source
+
+
+def submit(work, capability, filename, sha256, now=None):
+    """Snapshot a scratch candidate, then commit exactly those bytes as a new revision."""
+    cap_hash = _cap_hash(capability)
+    desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
+                 and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected a candidate SHA-256")
+    digest = sha256.lower()
+    with _reader(work) as db:
+        current = _now(now)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        if accepted:
+            return _status(row, current)
+    # No write transaction across filesystem reads. Recheck capability,
+    # generation, phase and release state when installing the snapshot.
+    source = _snapshot(work, row["run"], filename)
+    desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
+    with desk._local_writer(work) as db:
+        current = _now(now)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        if not accepted:
+            db.execute("""
+                UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
+                    ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?
+                """, (current, source, digest, row["lease"]))
+            row = _known(db, cap_hash)
+        return _status(row, current)
+
+
+def jobs(work, now=None):
+    """List live operational jobs in candidate acceptance order (Main only)."""
+    with _reader(work) as db:
+        if db is None or not _has_table(db):
+            return []
+        retired = _authorization(work)
+        if retired is None:
+            return []
+        now = _now(now)
+        phases = ",".join("?" for _ in OPERATIONAL)
+        rows = db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                          + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
+                            " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
+        result = []
+        for row in rows:
+            if _live_worker(row, now, retired):
+                job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
+                                                 "reason", "evidence", "submitted_at", "source", "source_sha",
+                                                 "commit_sha", "pr", "message")}
+                job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
+                result.append(job)
+        return result
+
+
+def _current_job(db, work, job, now):
+    if job["phase"] not in OPERATIONAL or not _has_table(db):
+        return None
+    row = db.execute(SELECT_JOB + " WHERE j.lease=? AND j.phase=? AND j.revision=?",
+                     (job["lease"], job["phase"], job["revision"])).fetchone()
+    return row if row is not None and _live_worker(row, now, _authorization(work)) else None
+
+
+def transition(work, job, next_phase, *, now=None, **fields):
+    """Compare-and-swap a live worker phase/revision; terminal release has its own API."""
+    desk.require(next_phase in OPERATIONAL + ("repair", "blocked"), "invalid publication phase transition")
+    desk.require(fields.keys() <= WORKER_FIELDS, "invalid publication job field")
+    if "ready" in fields and fields["ready"] is not None:
+        desk.require(isinstance(fields["ready"], dict), "expected an object readiness record")
+        fields["ready"] = json.dumps(fields["ready"], allow_nan=False)
+    if "pr" in fields and fields["pr"] is not None:
+        desk.require(type(fields["pr"]) is int and fields["pr"] > 0, "expected a positive PR number")
+    if "commit_sha" in fields and fields["commit_sha"] is not None:
+        desk.require(isinstance(fields["commit_sha"], str) and BASE_SHA.fullmatch(fields["commit_sha"]),
+                     "expected a full publication commit SHA")
+    if "message" in fields:
+        desk.require(fields["message"] is None or isinstance(fields["message"], str), "expected a diagnostic message")
+    with desk._local_writer(work) as db:
+        row = _current_job(db, work, job, _now(now))
+        if row is None:
+            return False
+        if fields.get("message"):
+            fields["message"] = _diagnostic(row, fields["message"])
+        assignments = ",".join(["phase=?", *(f"{key}=?" for key in fields)])
+        db.execute(f"UPDATE lead_job SET {assignments} WHERE lease=?", (next_phase, *fields.values(), row["lease"]))
+        return True
+
+
+def submitted(work, job, number, now=None):
+    """After Main validates the PR bytes, queue submitted for this exact lease."""
+    desk.require(type(number) is int and number > 0, "expected a positive PR number")
+    if job["phase"] != "pr_pending":
+        return False
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = _current_job(db, work, job, now)
+        if row is None or row["pr"] not in (None, number):
+            return False
+        db.execute("UPDATE lead_job SET phase='submitted',pr=?,reason='submitted',message=NULL WHERE lease=?",
+                   (number, row["lease"]))
+        desk._queue_release(db, row["gap"], "submitted", None, now)
+        return True
