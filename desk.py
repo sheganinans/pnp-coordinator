@@ -138,13 +138,18 @@ INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
 """
 
 
-@contextmanager
-def _desk_lock(work, name, busy_message, *, blocking=False):
+def _desk_directory(work):
     directory = work / "desk"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
             "unsafe desk directory permissions")
+    return directory
+
+
+@contextmanager
+def _desk_lock(work, name, busy_message, *, blocking=False):
+    directory = _desk_directory(work)
     with os.fdopen(os.open(directory / name, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600), "rb+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -154,14 +159,31 @@ def _desk_lock(work, name, busy_message, *, blocking=False):
 
 
 @contextmanager
+def _journal(directory, *, create=False):
+    path = directory / "state.sqlite3"
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    os.close(os.open(path, flags, 0o600))
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        if create:
+            db.executescript(SCHEMA)
+        yield db
+
+
+@contextmanager
 def writer(work, *, blocking=False):
     with _desk_lock(work, "lock", "another desk command is in progress", blocking=blocking) as directory:
-        path = directory / "state.sqlite3"
-        os.close(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600))
-        with closing(sqlite3.connect(path)) as db:
-            db.row_factory = sqlite3.Row
-            db.executescript(SCHEMA)
+        with _journal(directory, create=True) as db:
             yield db
+
+
+@contextmanager
+def _local_writer(work):
+    # Local decisions only need a short SQLite transaction. The network lock
+    # can be held across transport, after the request transaction has committed.
+    with _journal(_desk_directory(work)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
 
 
 def status(work, now):
@@ -272,15 +294,17 @@ def _queue_release(db, gap, reason, program, now):
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone()
     require(row is not None, "gap is not held")
     token = row["id"]
-    require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND lease=?", (token,)).fetchone(),
-            "target has an unresolved request")
+    # A beat in flight (or uncertain) still fences the release itself. Let the
+    # operator record intent now; a confirmed loss will clear it with the lease.
+    require(not db.execute(
+        "SELECT 1 FROM request WHERE outcome IS NULL AND lease=? AND action!='beat'", (token,)
+    ).fetchone(), "target has an unresolved release")
     existing = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (token,)).fetchone()
     if existing is not None:
         require(tuple(existing) == (reason, program), "different release decision already queued for this lease")
         return
-    with db:
-        db.execute("INSERT INTO release_queue(lease,reason,program,queued) VALUES(?,?,?,?)",
-                   (token, reason, program, now))
+    db.execute("INSERT INTO release_queue(lease,reason,program,queued) VALUES(?,?,?,?)",
+               (token, reason, program, now))
 
 
 def held(db):
@@ -417,13 +441,17 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
             program = _release_program(reason, args.program)
             if program is not None:
                 params["program"] = program
-            queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
-            require(queued is None or tuple(queued) == (reason, program),
-                    "different release decision already queued for this lease")
     floor = max(a["not_before"], db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
     require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        if action == "release":
+            # Validate and consume together; a local decision may have been
+            # queued since the network command acquired its lock.
+            queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
+            require(queued is None or tuple(queued) == (reason, program),
+                    "different release decision already queued for this lease")
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now + BACKOFF))
         # Transfer intent to the pending request atomically; recovery, not the
@@ -533,8 +561,7 @@ def _ack_dispatch(db, gap, now):
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL AND expiry>?",
                      (gap, now)).fetchone()
     require(row is not None, "gap is not held and unexpired")
-    with db:
-        db.execute("INSERT OR IGNORE INTO dispatched(lease,at) VALUES(?,?)", (row["id"], now))
+    db.execute("INSERT OR IGNORE INTO dispatched(lease,at) VALUES(?,?)", (row["id"], now))
 
 
 @dataclass(frozen=True)
@@ -565,11 +592,14 @@ def _schedule_plan(state, now):
     next_beat = min(((expiry, due, gap) for due, expiry, gap in deadlines if due <= now), default=None)
     beat = (argparse.Namespace(command="beat", gap=next_beat[2])
             if now >= floor and next_beat else None)
-    if state["intake_armed"] and now >= floor and not beat:
+    if state["intake_armed"] and not beat:
         for row in releases:
-            if row["gap"] not in pending:
-                gap = row["gap"]
-                return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=gap)
+            gap = row["gap"]
+            if gap in pending:
+                continue
+            if now < floor:
+                return _SchedulePlan(blocker="retry_floor", reconsider_at=floor, gap=gap)
+            return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=gap)
     if pending:
         return _SchedulePlan(beat, "pending_request")
     if expired:
@@ -713,19 +743,22 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                             "reconcile pending requests first")
                 db.execute("UPDATE intake SET armed=?", (args.command == "arm",))
             code, message = 0, "intake armed" if args.command == "arm" else "intake disarmed"
-        else:
-            a = None if args.command == "receipt" else authority(work)
-            with writer(work, blocking=args.command in ("dispatched", "queue-release")) as db:
-                if args.command == "receipt":
-                    print(export_receipt(db, work, args.gap))
-                    return 0
+        elif args.command in ("dispatched", "queue-release"):
+            authority(work)
+            with _local_writer(work) as db:
                 if args.command == "dispatched":
                     _ack_dispatch(db, args.gap, clock())
                     code, message = 0, f"dispatched {args.gap}"
-                elif args.command == "queue-release":
+                else:
                     _queue_release(db, args.gap, args.reason, args.program, clock())
                     code, message = 0, f"queued release {args.gap}"
-                elif args.command == "recover":
+        else:
+            a = None if args.command == "receipt" else authority(work)
+            with writer(work) as db:
+                if args.command == "receipt":
+                    print(export_receipt(db, work, args.gap))
+                    return 0
+                if args.command == "recover":
                     code, message = recover(db, args, a, clock())
                 else:
                     code, message = dispatch(db, args, a, clock, transport)

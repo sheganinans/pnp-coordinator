@@ -5,6 +5,8 @@ from email.utils import formatdate
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -367,6 +369,47 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual((pending["action"], pending["gap"]), ("release", gap))
         self.cmd("queue-release", gap, "missing_lemma", code=2)
 
+    def test_release_decision_and_dispatch_commit_during_inflight_beat(self):
+        first, second = [self.acquire(n) for n in (1, 2)]
+        self.advance()
+
+        def local(*args):
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 "import sys; from pathlib import Path; from desk import main; "
+                 "raise SystemExit(main(sys.argv[3:], work=Path(sys.argv[1]), "
+                 "clock=lambda: float(sys.argv[2]), transport=lambda *_: sys.exit(99)))",
+                 str(self.work), str(self.now), *args],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            return result.stdout.strip()
+
+        def renew():
+            self.assertEqual(local("queue-release", first, "missing_lemma"), f"queued release {first}")
+            self.assertEqual(local("dispatched", second), f"dispatched {second}")
+            state = self.status()
+            self.assertEqual([(r["gap"], r["action"]) for r in state["pending"]], [(first, "beat")])
+            self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "missing_lemma"}])
+            self.assertEqual(state["undispatched"], [first])
+            return reply({"lease": receipt(1)["lease"]})
+
+        self.cmd("beat", first, response=renew)
+        self.advance()
+        self.cmd("release", first, "missing_lemma", response=reply({"released": first, "reason": "missing_lemma"}))
+        self.assertEqual([r["gap"] for r in self.status()["active"]], [second])
+
+    def test_queued_release_waits_for_same_lease_uncertain_beat(self):
+        gap = self.acquire(1)
+        self.advance()
+        self.cmd("beat", gap, response=TimeoutError(), code=2)
+        self.cmd("queue-release", gap, "missing_lemma")
+        self.advance()
+        state = self.status()
+        self.assertEqual(state["queued_releases"], [{"gap": gap, "reason": "missing_lemma"}])
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.cmd("release", gap, "missing_lemma", code=2)
+        self.assertEqual([action for action, _ in self.calls], ["next", "beat"])
+
     def test_queued_release_at_capacity_refills_without_operator_rearm(self):
         for n in range(1, 6):
             self.acquire(n)
@@ -374,6 +417,10 @@ class DeskCommands(unittest.TestCase):
         gap = "L-meta-5"
         self.cmd("queue-release", gap, "missing_lemma")
         self.assertEqual(self.status()["wait_seconds"], 5)
+        self.cmd("arm")
+        self.assertEqual(self.status()["intake"], {
+            "blocker": "retry_floor", "reconsider_at": start, "gap": gap,
+        })
         self.run_schedule(
             ordinary_only=False, jumps=[start - 1, start, start + 5, start + 10],
             requests=[
