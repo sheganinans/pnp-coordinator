@@ -1,0 +1,18 @@
+[Unit]
+Description=PNP standby operator terminal (no production authority)
+
+[Service]
+Type=forking
+RuntimeDirectory=pnp-standby
+RuntimeDirectoryMode=0700
+UMask=0077
+PIDFile=%t/pnp-standby/server.pid
+WorkingDirectory=%h/src/pnp
+ExecStart=%h/src/pnp/ops/standby.sh start %t/pnp-standby/tmux
+ExecStop=%h/src/pnp/ops/standby.sh stop %t/pnp-standby/tmux
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

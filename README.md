@@ -48,6 +48,21 @@ python3 handoff.py inspect
 
 The second `inspect` must say `archive: verified`. `.workdir/retirement/` contains the checked inventory, frozen queue, dirty and untracked files, Git objects/refs and a bundle of held reductions. Source scripts and Git config are inert evidence. Take a private backup before retiring the only original. If a source is missing or verification fails, stop; do not treat a partial snapshot as a backup. Retirement does not require live participation. Only when separately authorized, `python3 handoff.py activate --confirm-activate` verifies the **local** archive, installs its replay denylist and intake/beat time floor, and enables future desk commands. Activation itself does not call the desk or GitHub and does not override an owner pause.
 
+### EC2 standby terminal
+
+The EC2 standby has no desk or publication authority. Keep NixOS host configuration separate. Install the trusted Nix closures for Omp, tmux, Python and Git, with GC-root links named `omp`, `tmux`, `python`, and `git` in the dedicated account's `~/.local/state/pnp/runtime/`. Use a non-admin account with SSH key access and a lingering systemd user manager. Its checkout lives at `~/src/pnp`; deploy a pinned Git archive without `.workdir/`, profiles, transcripts, credentials or untracked files. Record the revision in `~/.local/state/pnp/revision`.
+
+Install `ops/pnp-standby.service` into `~/.config/systemd/user/`, reload the user manager, then `systemctl --user enable --now pnp-standby.service`. Inspect from SSH without opening a second Omp process:
+
+```sh
+cd ~/src/pnp
+ops/standby.sh status
+systemctl --user status pnp-standby.service
+~/.local/state/pnp/runtime/tmux/bin/tmux -S "$XDG_RUNTIME_DIR/pnp-standby/tmux" attach-session -r -t pnp-main
+```
+
+Omit `-r` only when taking the keyboard; detach with `Ctrl-b d`. After Omp persists its first session, pin its exact JSONL basename from `~/.local/state/pnp/sessions/` with `ops/standby.sh pin-session FILENAME`. On process restart the service uses `--resume`, not `--restore`. If no session is pinned and history already exists, it refuses to silently start a second session. `ops/standby.sh status` distinguishes a dead pane from a live one and inspects the redacted local desk state. This service refuses to launch with `.workdir/authority.json` present. Before any separate live cutover, stop the standby unit and reconcile the outgoing owner.
+
 ## Proof environment
 
 - `.workdir/proofs` is the trusted upstream snapshot. `bash proof.sh prepare` seeds a missing checkout from public upstream or a specified local source and ref. The one-time migration commands are `python3 runtime.py plan DONOR` and `python3 runtime.py import DONOR`. Once installed, the donor is not consulted. Preserve both `.workdir/runtime` and its `runtime-install.*` target, including the registered Nix GC roots. Re-register Nix roots if restoring to a different path/machine.
