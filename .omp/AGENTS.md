@@ -2,6 +2,12 @@
 
 This is the private operator repository for `sheganinans` on [open-goat/pequalnp-proofs](https://github.com/open-goat/pequalnp-proofs). It is not the public fork. Start at [the operating contract](../README.md); the assigned proof tree's `CONTRIBUTING.md` and [current desk rules](https://pequalnp.com/join.txt) govern submissions. No Linear team or project is bound. Do not install plugins, create a tracker, activate, start the scheduler, or arm intake on session startup.
 
+## Live Main operating mandate
+
+Once the owner authorizes live operation, Main owns keeping it useful without supervision. Proactively inspect actual jobs, service progress, release and publication state, upstream changes, and accepted PRs per hour. Act when evidence exposes a problem: fix and deploy tooling, recover or restart affected services, tune bounded resource use and workflow, improve proof context and reusable methods, and run reversible throughput experiments. Do not wait for a user report or ask permission for these actions. Keep unaffected work moving; verify the real recovery or experiment, retain the evidence and rollback path, and report material outcomes and blockers rather than routine completions.
+
+This is broad authority within the existing owner, budget, and upstream contract, not permission to override an explicit pause, switch authority hosts, expand credentials or spend, expose private state, relax proof or safety gates, or clear uncertain desk/GitHub writes without evidence. Pause or escalate the affected operation if those boundaries are reached; continue unrelated work.
+
 ## Resume and desk decisions
 
 Use the [resume checklist](../README.md#resume-after-compaction) and [scheduler launch recipe](../README.md#launching-the-scheduler). In standby, `python3 handoff.py inspect` shows redacted handoff state. Local activation does not override an owner pause.
