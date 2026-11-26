@@ -1,0 +1,14 @@
+# Install only in the dedicated EC2 pnp-live profile. Session overrides live in its transcript.
+compaction:
+  enabled: true
+  methodOrder: [remote, soft]
+contextPromotion:
+  enabled: false
+astGrep:
+  enabled: true
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:high
+  web: openai-codex/gpt-5.6-luna
+task:
+  enableLsp: true
+  maxRecursionDepth: 2
