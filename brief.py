@@ -372,11 +372,11 @@ def brief(args):
             "## Hard/open proof effort",
             "Work the exact posted theorem. Identify the first unproved premise and carry out a concrete proof attempt "
             "or discriminating check: a pinned Lean lemma, an exact witness replay, or a bounded counterexample test. "
-            "If the result exposes a feasible distinct branch, pursue it. Reading neighboring proofs or hitting a timeout "
-            "does not settle the claim. On a reoffer, start from the first untested case.",
+            "If the result exposes a feasible distinct branch, pursue it. Neighboring proofs and a search with no verdict "
+            "do not settle this claim. On a reoffer, start from the first untested case.",
             "After scoping, consider specialists for independent questions and integrate their evidence yourself. Record "
-            "what you tried, its limits and the next exact check in `work.md`. Finish promptly on a grounded decision; "
-            "there is no time quota. Stop on lease loss or confirmed settlement.",
+            "what you tried, its limits and the next exact check in `work.md`. Report the disposition supported by the evidence. "
+            "Stop on lease loss or confirmed settlement.",
         ])
     sections.extend(["## Return condition",
                      "The proof lead owns this run's private `work.md` after dispatch: record your actual omp job ID, "
