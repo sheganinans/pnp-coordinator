@@ -1,5 +1,6 @@
 """Turn typed PR observations into advisory reports in stable per-target Luna sessions."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -102,8 +103,11 @@ def summarize_target(state, account, batch, target, rows):
            '--no-context-files', '--no-tools', '--model', MODEL, '--system-prompt', str(RULES),
            '--session-dir', str(session_dir), '--mode', 'json', '-p', '--max-time', '90', *sessions, prompt]
     events = account / f'{target}.events.jsonl'
+    env = os.environ.copy()
+    env.pop('BUN_BE_BUN', None)
     with events.open('xb') as out, (account / f'{target}.stderr.log').open('xb') as err:
-        subprocess.run(cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=100, check=True)
+        subprocess.run(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                       timeout=100, check=True)
     actual = sorted(session_dir.glob('*.jsonl'))
     if len(actual) != 1 or (existing and actual != existing):
         raise ValueError('Luna did not retain the same canonical lemma session')

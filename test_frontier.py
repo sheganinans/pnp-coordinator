@@ -562,12 +562,12 @@ class FrontierReplay(unittest.TestCase):
         stderr = previous / 'stderr.log'
         stderr.write_text('unknown error\n')
         with self.assertRaisesRegex(ValueError, 'not the exact paused attempt'):
-            frontier_analyze._retry_timeout(self.root, name + '-r1')
+            frontier_analyze._retry(self.root, name + '-r1')
         with self.assertRaisesRegex(ValueError, 'no confirmed native cancellation'):
-            frontier_analyze._retry_timeout(self.root, name)
+            frontier_analyze._retry(self.root, name)
         self.assertTrue(activity.is_file())
         stderr.write_text(frontier_analyze.NATIVE_TIMEOUT + '\n')
-        frontier_analyze._retry_timeout(self.root, name)
+        frontier_analyze._retry(self.root, name)
         self.assertEqual(json.loads(state.read_text()), cursors)
         self.assertTrue((previous / 'cancelled-timeout.json').is_file())
         self.assertEqual(stderr.read_text(), frontier_analyze.NATIVE_TIMEOUT + '\n')
@@ -590,6 +590,84 @@ class FrontierReplay(unittest.TestCase):
                          {'accepted': 831, 'accepted-live': 847, 'advisory': 0, 'accepted_cutoff': 839})
         self.assertFalse(activity.exists())
         self.assertEqual(json.loads(backfill_activity.read_text()), backfill_marker)
+
+    def test_confirmed_shutdown_retries_only_without_retained_output(self):
+        pin, _ = self.commit({ALPHA: b'-- pending at shutdown\n'})
+        backlog, = (row['seq'] for row in self.rows(self.scan(), 'accepted'))
+        self.review_core(pin)
+        self.commit({ALPHA: b'-- pending at shutdown\n', BETA: b'-- live at shutdown\n'})
+        live, = (row['seq'] for row in self.rows(self.scan(), 'accepted') if row['path'] == BETA)
+        state = self.root / 'analysis-cursor.json'
+        cursors = {'accepted': 0, 'accepted-live': backlog, 'advisory': 0, 'accepted_cutoff': backlog}
+        frontier_analyze.save(state, cursors)
+        names = []
+        for lane, seq in (('accepted', backlog), ('accepted-live', live)):
+            name = f'accepted-{seq}-{seq}'
+            names.append(name)
+            path = self.root / 'attempts' / name
+            path.mkdir(parents=True)
+            frontier_analyze.save(self.root / f'analysis-{lane}.json',
+                                  {'attempt': name, 'first': seq, 'last': seq, 'phase': 'needs-reconciliation'})
+            frontier_analyze.save(path / 'intent.json', {'batch': name, 'attempt': name})
+            (path / 'stderr.log').write_text('\n[Stopped by SIGHUP]\n[Recovery]\n')
+            if lane == 'accepted-live':
+                frontier_analyze.save(path / 'parent-update.json', {'attempt': name})
+                with self.assertRaisesRegex(ValueError, 'retained analysis output'):
+                    frontier_analyze._retry(self.root, name, reason='shutdown')
+                (path / 'parent-update.json').unlink()
+            frontier_analyze._retry(self.root, name, reason='shutdown')
+            self.assertEqual(json.loads((path / 'cancelled-shutdown.json').read_text())['signal'], 'SIGHUP')
+        self.assertEqual(json.loads(state.read_text()), cursors)
+
+        calls = []
+
+        def analyze(batch, attempt, capsule, *, scope):
+            calls.append((batch, attempt, [row['seq'] for row in scope]))
+
+        with patch.object(frontier_analyze, 'analyze', analyze):
+            resumed = self.watch_until_idle()
+        self.assertCountEqual(calls, [(name, name + '-r1', [seq]) for name, seq in zip(names, (backlog, live))])
+        self.assertEqual(resumed['analysis_cursors'], {'accepted': backlog, 'accepted-live': live, 'advisory': 0})
+        self.assertEqual(resumed['analysis_activity'], {})
+
+    def test_no_start_recovery_requires_empty_native_streams(self):
+        name = 'accepted-18-18'
+        marker = self.root / 'analysis-accepted-live.json'
+        frontier_analyze.save(marker, {'attempt': name, 'first': 18, 'last': 18, 'phase': 'needs-reconciliation'})
+        path = self.root / 'attempts' / name
+        path.mkdir(parents=True)
+        frontier_analyze.save(path / 'intent.json', {'batch': name, 'attempt': name})
+        (path / 'stderr.log').touch()
+        (path / 'events.jsonl').write_text('{"type":"session_init"}\n')
+        with self.assertRaisesRegex(ValueError, 'native start left evidence'):
+            frontier_analyze._retry(self.root, name, reason='no-start')
+        self.assertTrue(marker.exists())
+        (path / 'events.jsonl').write_text('')
+        frontier_analyze._retry(self.root, name, reason='no-start')
+        self.assertFalse(marker.exists())
+        with patch.object(frontier_analyze, 'DEFAULT', self.root):
+            self.assertEqual(frontier_analyze.batch_attempt(name), name + '-r1')
+
+    def test_requested_stop_settles_started_batch_without_launching_another(self):
+        pin, _ = self.commit({ALPHA: b'-- accepted before stop\n'})
+        first, = (row['seq'] for row in self.rows(self.scan(), 'accepted'))
+        self.review_core(pin)
+        stopping = Event()
+        calls = []
+
+        def analyze(batch, attempt, capsule, *, scope):
+            calls.extend(row['seq'] for row in scope)
+            stopping.set()
+            self.commit({ALPHA: b'-- accepted before stop\n', BETA: b'-- accepted after stop\n'})
+            self.scan()
+
+        with (patch.object(frontier_analyze, 'DEFAULT', self.root),
+              patch.object(frontier_analyze, 'analyze', analyze), redirect_stdout(io.StringIO())):
+            frontier_analyze.watch(stopping.is_set)
+        self.assertEqual(calls, [first])
+        recovered = json.loads(self.command('resume'))
+        self.assertEqual(recovered['analysis_cursors'], {'accepted': first, 'accepted-live': first, 'advisory': 0})
+        self.assertEqual(recovered['analysis_activity'], {})
 
     def test_card_handoff_checks_exact_statement_and_current_revision(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'

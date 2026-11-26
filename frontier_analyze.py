@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import subprocess
 import time
@@ -23,6 +24,8 @@ ID = re.compile(r'[a-z0-9][a-z0-9-]{0,79}')
 CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 WORK_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 NATIVE_TIMEOUT = 'Error: --max-time reached before the run ended; any running jobs were cancelled.'
+NATIVE_SHUTDOWN = re.compile(r'\[Stopped by (SIGHUP|SIGTERM)\]')
+RETRY_MARKERS = ('cancelled-timeout.json', 'cancelled-shutdown.json', 'not-started.json')
 IDLE_CHECK = 1
 
 
@@ -155,8 +158,15 @@ def analyze(batch, attempt, capsule, *, scope=None):
     cmd = ['omp', '--config', '.omp/frontier-isolated.yml', '--no-extensions', '--no-skills', '--no-rules',
            '--no-context-files', '--tools', 'task,eval,wait', '--session-dir', str(root), '--mode', 'json',
            '-p', '--wait-async', '--max-time', '10m', prompt]
+    # The source Main runs its embedded engine as Bun. This is the stock Omp CLI.
+    env = os.environ.copy()
+    env.pop('BUN_BE_BUN', None)
     with (root / 'events.jsonl').open('wb') as out, (root / 'stderr.log').open('wb') as err:
-        subprocess.run(cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True, timeout=630)
+        native = subprocess.run(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=630)
+    if native.returncode in (128 + signal.SIGHUP, 128 + signal.SIGTERM):
+        signum = signal.Signals(native.returncode - 128).name
+        _record_retry(root, batch, attempt, reason='shutdown', signum=signum)
+    native.check_returncode()
     return _settle_result(DEFAULT, batch, attempt, scope)
 
 
@@ -226,10 +236,14 @@ def batch_name(rows):
     return f"{rows[0]['kind']}-{rows[0]['seq']}-{rows[-1]['seq']}"
 
 
+def retry_recorded(path):
+    return any((path / marker).is_file() for marker in RETRY_MARKERS)
+
+
 def batch_attempt(batch):
     attempt = batch
     revision = 0
-    while (DEFAULT / 'attempts' / attempt / 'cancelled-timeout.json').is_file():
+    while retry_recorded(DEFAULT / 'attempts' / attempt):
         revision += 1
         attempt = f'{batch}-r{revision}'
     return attempt
@@ -311,8 +325,8 @@ def reconcile_activity(root, state, cursors):
         elif (path / 'complete.json').is_file():
             cursors[lane] = last
             save(state, cursors, durable=True)
-        elif (path / 'cancelled-timeout.json').is_file():
-            pass  # Operator confirmed cancellation; select a fresh attempt without advancing.
+        elif retry_recorded(path):
+            pass  # Confirmed cancellation; select a fresh attempt without advancing.
         elif path.exists() or (lane == 'advisory' and luna.exists() and not (luna / 'reports.json').is_file()):
             blocked.add(lane)
             save(activity, {**pending, 'phase': 'needs-reconciliation'})
@@ -322,7 +336,31 @@ def reconcile_activity(root, state, cursors):
     return blocked
 
 
-def _retry_timeout(root, attempt):
+def _record_retry(path, batch, attempt, *, reason, signum=None):
+    if ((path / 'complete.json').exists() or (path / 'parent-update.json').exists()
+            or any(path.glob(f'*/{AGENT}.json'))):
+        raise ValueError('retained analysis output exists; reconcile it before retrying')
+    lines = bounded(path / 'stderr.log', 65536).splitlines()
+    record = {'batch': batch, 'attempt': attempt}
+    if reason == 'shutdown':
+        stopped = [match[1] for line in lines if (match := NATIVE_SHUTDOWN.fullmatch(line))]
+        if len(stopped) != 1 or (signum is not None and stopped[0] != signum):
+            raise ValueError('no confirmed native shutdown without a result')
+        record['signal'] = stopped[0]
+        marker = 'cancelled-shutdown.json'
+    elif reason == 'no-start':
+        if (lines or (path / 'events.jsonl').stat().st_size or
+                {entry.name for entry in path.iterdir()} != {'intent.json', 'stderr.log', 'events.jsonl'}):
+            raise ValueError('native start left evidence; reconcile it before retrying')
+        marker = 'not-started.json'
+    else:
+        if lines[-1:] != [NATIVE_TIMEOUT]:
+            raise ValueError('no confirmed native cancellation without a result')
+        marker = 'cancelled-timeout.json'
+    save(path / marker, record, durable=True)
+
+
+def _retry(root, attempt, *, reason='timeout'):
     kind = attempt.partition('-')[0]
     if not ID.fullmatch(attempt) or kind not in LANES.values():
         raise ValueError('expected a lane attempt ID')
@@ -343,14 +381,11 @@ def _retry_timeout(root, attempt):
     intent = json.loads(bounded(path / 'intent.json', 16384))
     if (intent['batch'], intent['attempt']) != (batch, attempt):
         raise ValueError('attempt intent does not match the paused batch')
-    if ((path / 'complete.json').exists() or any(path.glob(f'*/{AGENT}.json'))
-            or bounded(path / 'stderr.log', 65536).splitlines()[-1:] != [NATIVE_TIMEOUT]):
-        raise ValueError('no confirmed native cancellation without a result')
-    save(path / 'cancelled-timeout.json', {'batch': batch, 'attempt': attempt})
+    _record_retry(path, batch, attempt, reason=reason)
     activity.unlink()
 
 
-def watch():
+def watch(stopped=lambda: False):
     DEFAULT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (DEFAULT / 'analyst.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -358,20 +393,37 @@ def watch():
         cursors = _load_cursors(DEFAULT, state)
         blocked = reconcile_activity(DEFAULT, state, cursors)
         print('frontier analyst ready', flush=True)
-        _drain(state, cursors, blocked)
+        _drain(state, cursors, blocked, stopped)
 
 
-def _drain(state, cursors, blocked):
+def _watch_signals():
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    def stopped():
+        return stopping
+
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
+    return stopped
+
+
+def _drain(state, cursors, blocked, stopped):
     # Only the coordinator writes cursor and activity files. A slow Luna or
     # Sol request must not prevent another lane from reading new work.
     active = {}
     with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
-        while True:
+        while active or not stopped():
             for lane in LANES:
+                if stopped():
+                    break
                 if lane in blocked or lane in active:
                     continue
                 rows = next_batch(DEFAULT, lane, cursors)
-                if not rows:
+                if not rows or stopped():
                     continue
                 activity = DEFAULT / f'analysis-{lane}.json'
                 pending = {'attempt': batch_attempt(batch_name(rows)), 'first': rows[0]['seq'],
@@ -379,6 +431,8 @@ def _drain(state, cursors, blocked):
                 save(activity, {**pending, 'phase': 'in-flight'})
                 active[lane] = (pool.submit(run_batch, rows, pending['attempt']), activity, pending)
             if not active:
+                if stopped():
+                    break
                 time.sleep(IDLE_CHECK)
                 continue
             idle_lanes = len(active) + len(blocked) < len(LANES)
@@ -413,16 +467,21 @@ def main():
     run.add_argument('capsule', type=Path, help='operator-reviewed question and bounded evidence')
     retry = commands.add_parser('retry-timeout', help='after native cancellation, reopen the paused lane')
     retry.add_argument('attempt')
+    shutdown = commands.add_parser('retry-shutdown', help='after confirming native jobs stopped, reopen the exact paused attempt')
+    shutdown.add_argument('attempt')
+    no_start = commands.add_parser('retry-no-start',
+                                   help='after verifying a no-op launch, reopen the exact paused attempt')
+    no_start.add_argument('attempt')
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.command == 'watch':
-            watch()
+            watch(_watch_signals())
         else:
             with (DEFAULT / 'analyst.lock').open('ab') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if args.command == 'retry-timeout':
-                    _retry_timeout(DEFAULT, args.attempt)
+                if args.command.startswith('retry-'):
+                    _retry(DEFAULT, args.attempt, reason=args.command.removeprefix('retry-'))
                     print(f'frontier analyst retry prepared {args.attempt}', flush=True)
                 else:
                     emit(analyze(args.batch, args.attempt, bounded(args.capsule, 8192)))
