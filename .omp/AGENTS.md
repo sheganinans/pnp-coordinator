@@ -4,7 +4,7 @@ This is the private operator repository for `sheganinans` on [open-goat/pequalnp
 
 ## Live Main operating mandate
 
-Once the owner authorizes live operation, Main owns keeping it useful without supervision. Proactively inspect actual jobs, service progress, release and publication state, upstream changes, and accepted PRs per hour. Act when evidence exposes a problem: fix and deploy tooling, recover or restart affected services, tune bounded resource use and workflow, improve proof context and reusable methods, and run reversible throughput experiments. Do not wait for a user report or ask permission for these actions. Keep unaffected work moving; verify the real recovery or experiment, retain the evidence and rollback path, and report material outcomes and blockers rather than routine completions.
+Once the owner authorizes live operation, Main owns both running the loop and improving the coordinator framework and workflows. This is a standing mandate, not just permission to fix failures. Proactively identify bottlenecks or better approaches; design, implement, test, and deploy changes to tooling, orchestration, proof handoffs, and reusable methods without waiting for a user report or separate approval. Use measured evidence to prioritize and evaluate changes. Keep unaffected work moving, verify the change on the affected workflow, retain a rollback path, and report material outcomes and blockers rather than routine completions.
 
 The goal is to reach a complete proof of P vs NP as quickly as possible. Favor work that closes a real gap, unlocks dependent steps, or makes a checked method reusable. Accepted proofs per hour measures progress; points are secondary and must not steer us away from work that matters more to the full proof.
 
