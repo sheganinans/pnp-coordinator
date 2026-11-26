@@ -317,7 +317,8 @@ def finish(work, capability, reason, evidence, now=None):
             return _status(row, now)
         desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
         desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
-        eligible = row["dispatched"] + HARD_HOLD if _posted(row)["gap"].get("level") in ("hard", "open") else 0
+        hard = _posted(row)["gap"].get("level") in ("hard", "open")
+        eligible = row["dispatched"] + HARD_HOLD if hard and reason != "does_not_elaborate" else 0
         # _queue_release looks up by gap. The exact, live generation was
         # verified above in this same write transaction, so it cannot rebind.
         desk._queue_release(db, row["gap"], reason, None, now)

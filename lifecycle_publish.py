@@ -16,6 +16,7 @@ import tempfile
 import unicodedata
 
 from brief import receipt_fields
+from desk import uuid_ok
 from verdict import REPO
 
 ROOT = Path(__file__).resolve().parent
@@ -571,6 +572,18 @@ def _number(number):
     return number
 
 
+def _lease_line(job):
+    # The intake links credit to the public Lease line. Do not include any
+    # other field from the private receipt, or accept a token from the lead.
+    token = job.get('lease')
+    try:
+        recorded = json.loads(job['receipt'])['lease']['id']
+    except (KeyError, TypeError, ValueError):
+        raise PublishError('missing exact publication lease in the private journal') from None
+    _require(uuid_ok(token) and token == recorded, 'publication lease does not match the private journal')
+    return f'Lease: {token}'
+
+
 def _pr_identity(pr, job, commit):
     try:
         number = _number(pr['number'])
@@ -582,6 +595,9 @@ def _pr_identity(pr, job, commit):
     except (AttributeError, KeyError, TypeError):
         raise PublishError('GitHub did not return a complete PR identity') from None
     _require(matches, 'upstream PR identity differs from the fixed owner, base, head or commit')
+    body = pr.get('body')
+    _require(isinstance(body, str) and body.partition('\n')[0].rstrip('\r') == _lease_line(job),
+             'upstream PR does not identify this exact lease')
     return number
 
 
@@ -599,7 +615,8 @@ def create_pr(_work, job, commit):
     # and performed the last desk beat. Do not add any external interaction before the POST.
     _sha(commit)
     branch = _branch(job)
-    pr = _gh('POST', 'pulls', ('title', job['gap']), ('head', f'{OWNER}:{branch}'), ('base', 'main'), ('body', ''))
+    pr = _gh('POST', 'pulls', ('title', job['gap']), ('head', f'{OWNER}:{branch}'),
+             ('base', 'main'), ('body', _lease_line(job) + '\n'))
     return _pr_identity(pr, job, commit)
 
 

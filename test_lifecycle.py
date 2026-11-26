@@ -266,6 +266,15 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(self.query("SELECT evidence FROM lead_job WHERE lease=?", lease)[0][0],
                                  "first unresolved premise")
 
+    def test_posted_hard_statement_that_does_not_elaborate_releases_immediately(self):
+        _, _, _, cap = self.issue(level="hard")
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        result = self.finish(cap, "does_not_elaborate", "The exact posted statement has an unknown constant.")
+        self.assertEqual((result["release"], result["eligible_at"]), ("queued", None))
+        action = desk._schedule_plan(desk.status(self.work, self.now), self.now).action
+        self.assertEqual((action.command, action.gap, action.reason), ("release", GAP, "does_not_elaborate"))
+
     def test_finish_while_beat_in_flight_then_release_and_reoffer(self):
         lease, _, run, cap = self.issue()
         for reason, evidence in (("submitted", "evidence"), ("reduced", "evidence"), ("exhausted", "evidence"),

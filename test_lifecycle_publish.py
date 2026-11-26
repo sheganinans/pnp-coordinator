@@ -19,14 +19,15 @@ MERGE = 'c' * 40
 STATEMENT = 'True'
 BRANCH = f'{GAP}-{hashlib.sha256(SOURCE).hexdigest()[:16]}'
 URL = f'https://github.com/{publish.REPO}/pull/17'
+LEASE = '00000000-0000-0000-0000-000000000042'
 
 
 def candidate(pin=PIN):
     receipt = {'gap': {'id': GAP, 'module': MODULE, 'file': PATH, 'kind': 'check',
                        'statement': STATEMENT, 'imports': [], 'reductions': True, 'private_internal': 'secret'},
-               'lease': {'id': 'real private lease', 'internal': 'secret'}}
+               'lease': {'id': LEASE, 'internal': 'secret'}}
     return {'gap': GAP, 'base': pin, 'source': SOURCE, 'source_sha': hashlib.sha256(SOURCE).hexdigest(),
-            'lease': 'real private lease', 'receipt': json.dumps(receipt).encode(), 'submitted_at': 1_790_000_000.2}
+            'lease': LEASE, 'receipt': json.dumps(receipt).encode(), 'submitted_at': 1_790_000_000.2}
 
 
 def readiness(pin=PIN):
@@ -39,7 +40,7 @@ def pull_request(**fields):
     return {'number': 17, 'user': {'login': publish.OWNER}, 'html_url': URL,
             'base': {'ref': 'main', 'repo': {'full_name': publish.REPO}, 'sha': PIN},
             'head': {'ref': BRANCH, 'repo': {'full_name': publish.FORK}, 'sha': COMMIT},
-            'changed_files': 1, 'state': 'open', 'merged': False, **fields}
+            'changed_files': 1, 'state': 'open', 'merged': False, 'body': f'Lease: {LEASE}\n', **fields}
 
 
 class PublicationBoundaries(unittest.TestCase):
@@ -102,7 +103,13 @@ class PublicationBoundaries(unittest.TestCase):
         with self.assertRaises(publish.PublishError):
             publish.create_pr(None, candidate(), COMMIT)
         gh.assert_called_once_with('POST', 'pulls', ('title', GAP), ('head', f'{publish.OWNER}:{BRANCH}'),
-                                   ('base', 'main'), ('body', ''))
+                                   ('base', 'main'), ('body', f'Lease: {LEASE}\n'))
+
+    @patch.object(publish, '_gh')
+    def test_create_refuses_a_different_lease_before_mutation(self, gh):
+        with self.assertRaisesRegex(publish.PublishError, 'does not match the private journal'):
+            publish.create_pr(None, {**candidate(), 'lease': '00000000-0000-0000-0000-000000000043'}, COMMIT)
+        gh.assert_not_called()
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_gh')
@@ -113,6 +120,9 @@ class PublicationBoundaries(unittest.TestCase):
                                    ('base', 'main'), ('per_page', '2'))
         gh.return_value = [pull_request(user={'login': 'unrelated'})]
         with self.assertRaisesRegex(publish.PublishError, 'identity differs'):
+            publish.find_pr(None, candidate(), COMMIT)
+        gh.return_value = [pull_request(body='')]
+        with self.assertRaisesRegex(publish.PublishError, 'exact lease'):
             publish.find_pr(None, candidate(), COMMIT)
         gh.return_value = [pull_request(), pull_request(number=18)]
         with self.assertRaisesRegex(publish.PublishError, 'ambiguous'):

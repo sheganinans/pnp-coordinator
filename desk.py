@@ -56,7 +56,7 @@ FAST_EMPTY_WAIT = 15
 FAST_EMPTY = f"empty ({FAST_EMPTY_WAIT}-second retry)"
 BACKLOG_EMPTY_WAIT = 600
 BACKLOG_RETRY = 60
-BACKLOG_EMPTY = f"empty (checker backlog; {BACKLOG_RETRY}-second retry)"
+BACKLOG_EMPTY = f"empty ({BACKLOG_RETRY}-second retry)"
 # Observed empty intake backoff plus one request allowance.
 INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
@@ -415,23 +415,21 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def _empty_retry(reply, *, hard):
+def _empty_retry(reply):
     if reply.status != 200 or reply.retry_after is not None:
         return None
     body = response_object(reply.body)
     if not body:
         return None
     wait = body.get("retry_after_s")
-    if wait == STANDARD_EMPTY_WAIT and not hard:
+    if wait == STANDARD_EMPTY_WAIT:
         return FAST_EMPTY_WAIT, FAST_EMPTY
-    checker = body.get("checker")
-    if (wait == BACKLOG_EMPTY_WAIT and isinstance(checker, dict)
-            and number(checker.get("queued")) and checker["queued"] > 0):
+    if wait == BACKLOG_EMPTY_WAIT:
         return BACKLOG_RETRY, BACKLOG_EMPTY
     return None
 
 
-def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False, hard=False):
+def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
         floor = response_floor(reply, received, BACKOFF if outcome in ("empty", "rate_limited", "already_held") else SPACING)
@@ -439,7 +437,7 @@ def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False,
         recovering = evidence is not None or req["status"] is not None
         if recovering:
             floor = max(floor, req["floor"])
-        retry = _empty_retry(reply, hard=hard) if fast_empty and not recovering and outcome == "empty" else None
+        retry = _empty_retry(reply) if fast_empty and not recovering and outcome == "empty" else None
         if retry is not None:
             delay, message = retry
             floor = received + delay
@@ -511,8 +509,7 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
         db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
                    (received, reply.status, reply.body, response_floor(reply, received, BACKOFF), rid))
     try:
-        return finish(db, req, reply, received, a, clock(), fast_empty=fast_empty,
-                      hard=action == "next" and args.hard)
+        return finish(db, req, reply, received, a, clock(), fast_empty=fast_empty)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 

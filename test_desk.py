@@ -286,20 +286,20 @@ class DeskCommands(unittest.TestCase):
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["wait_seconds"], 15)
 
-    def test_paired_schedule_hard_empty_keeps_shared_floor_without_disabling_ordinary_fast_wait(self):
+    def test_paired_schedule_keeps_15_second_cadence_across_hard_empty_replies(self):
         base = self.now
         empty = reply({"gap": None, "retry_after_s": 300})
         params = {"handle": desk.HANDLE}
         log = self.run_schedule(
-            ordinary_only=False, jumps=[base + n for n in (14, 15, 314, 315, 329, 330)],
+            ordinary_only=False, jumps=[base + n for n in (14, 15, 29, 30, 44, 45)],
             requests=[
                 (base, "next", params, empty),
                 (base + 15, "next", params | {"hard": "1"}, empty),
-                (base + 315, "next", params, empty),
-                (base + 330, "next", params | {"hard": "1"}, reply(receipt(1))),
+                (base + 30, "next", params, empty),
+                (base + 45, "next", params | {"hard": "1"}, reply(receipt(1))),
             ],
         )
-        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 2)
+        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 3)
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
@@ -445,7 +445,6 @@ class DeskCommands(unittest.TestCase):
             ("long HTTP Retry-After", reply(body, retry="450"), 450),
             ("different HTTP success", reply(body, status=201), 300),
             ("different JSON wait", reply(body | {"retry_after_s": 240}), 240),
-            ("unclassified 600-second wait", reply(body | {"retry_after_s": 600}), 600),
             ("checker backlog with HTTP Retry-After",
              reply(body | {"retry_after_s": 600, "checker": {"queued": 424}}, retry="700"), 700),
             ("string instead of numeric JSON wait", reply(body | {"retry_after_s": "300"}), desk.BACKOFF),
@@ -468,24 +467,26 @@ class DeskCommands(unittest.TestCase):
                 self.assertEqual(log.splitlines().count("empty"), 1)
                 self.assertEqual(self.status()["wait_seconds"], 15)
 
-    def test_paired_schedule_rechecks_checker_backlog_then_recovers_ordinary_cadence(self):
+    def test_paired_schedule_polls_every_minute_for_repeated_600_then_returns_to_15(self):
         start = self.now
         params = {"handle": desk.HANDLE}
         hard = params | {"hard": "1"}
         backlog = reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 424}})
+        no_telemetry = reply({"gap": None, "retry_after_s": 600})
         standard = reply({"gap": None, "retry_after_s": 300})
         log = self.run_schedule(
-            ordinary_only=False, jumps=[start + n for n in (59, 60, 119, 120, 134, 135)],
+            ordinary_only=False, jumps=[start + n for n in (59, 60, 119, 120, 179, 180, 194, 195)],
             requests=[
                 (start, "next", params, backlog),
-                (start + 60, "next", hard, backlog),
-                (start + 120, "next", params, standard),
-                (start + 135, "next", hard, standard),
+                (start + 60, "next", hard, no_telemetry),
+                (start + 120, "next", params, backlog),
+                (start + 180, "next", hard, standard),
+                (start + 195, "next", params, standard),
             ],
         )
-        self.assertEqual(log.splitlines().count("empty (checker backlog; 60-second retry)"), 2)
-        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
-        self.assertEqual(self.status()["wait_seconds"], 300)
+        self.assertEqual(log.splitlines().count("empty (60-second retry)"), 3)
+        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 2)
+        self.assertEqual(self.status()["wait_seconds"], 15)
 
     def test_schedule_reverts_after_http_throttle_until_restart(self):
         start = self.now
