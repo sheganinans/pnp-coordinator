@@ -81,7 +81,10 @@ def fence(text, language=""):
 
 
 def receipt_fields(path):
-    receipt = json.loads(path.read_bytes())
+    return _receipt_fields(json.loads(path.read_bytes()))
+
+
+def _receipt_fields(receipt):
     if not isinstance(receipt, dict) or not isinstance(receipt.get("lease"), dict):
         raise BriefError("expected a private {gap, lease} receipt")
     secret = receipt["lease"].get("id")
@@ -321,7 +324,11 @@ def _frontier_section(ids, notes, blobs):
 
 
 def brief(args):
-    gap, secret = receipt_fields(args.receipt)
+    receipt = json.loads(args.receipt.read_bytes())
+    gap, secret = _receipt_fields(receipt)
+    terms = receipt["lease"].get("terms")
+    points = terms.get("points") if isinstance(terms, dict) else None
+    points_display = str(points) if type(points) is int and points > 0 else "not posted"
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
@@ -330,6 +337,7 @@ def brief(args):
     commit, present, examples, note_blobs = snapshot(args.checkout, args.ref, gap, note_paths)
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
                 f"Proof repository snapshot: `{commit}`",
+                f"Leased points: {points_display}.",
                 "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
                 "## Posted statement (verbatim)", fence(statement, "lean"),
                 "Statement SHA-256 (UTF-8): `" + statement_sha + "`."]
@@ -351,6 +359,10 @@ def brief(args):
             "search result or near-witness only to advance that route; name the remaining bridge before investing "
             "further. If the first route fails and a viable alternative is evident, pursue it. On a reoffer, "
             "use the prior result instead of repeating the same attempt.",
+            "Scale effort with leased points and the likelihood the next step closes the proof. For higher "
+            "credit, test a distinct credible route or delegate an independent load-bearing premise. For "
+            "lower credit, favor an applicable checked method or a direct witness. Points can justify deeper "
+            "work, not waiting, repeating failed searches, or lowering the proof standard.",
             "Once the available evidence supports an unresolved disposition and no concrete, feasible route to a "
             "complete candidate remains on this run, finish promptly with the honest desk reason and exact blocker. "
             "Do not run another search or formalize a paper-only partial result just to strengthen the disposition. "
