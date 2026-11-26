@@ -413,8 +413,8 @@ def brief(args):
                      "scratch. Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. From the proof "
                      "tree's `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the supplied environment and "
                      "absolute path. A successful build is not submission acceptance.",
-                     "Use the exact-run completion tool as soon as you have a complete candidate for the full "
-                     "checker; own routine checker repairs. If unresolved, record the supported disposition before "
+                     "Use the exact-run completion tool as soon as you have a complete candidate; own routine build and proof "
+                     "repairs. Local preflight is not an upstream checker verdict. If unresolved, record the supported disposition before "
                      "nonessential notes. Never give the tool to a specialist. Without it, return the complete candidate "
                      "and actual check result, or the exact blocker and applicable bounds, to Main. "
                      "No raw desk or GitHub actions."])

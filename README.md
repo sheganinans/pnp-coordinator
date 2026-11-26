@@ -124,13 +124,15 @@ Start one `pnp-lifecycle` omp service only under the current owner's live mandat
   "command": "exec python3 -u lifecycle_runner.py run",
   "pty": true,
   "ready": {"log": "^lifecycle ready", "timeout": 15},
-  "notify": "^lifecycle (submitted |confirmed |blocked |reconcile |final_beat_)"
+  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |reconcile |final_beat_)"
 }
 ```
 
 The runner and desk scheduler are separate; checking or pushing does not take the desk transport lock. New automated fork pushes and PR writes require owner authorization and armed intake. Disarming closes this separate write guard but does not stop scheduled releases or renewals. Follow the [full owner pause procedure](#resume-after-compaction) to stop the supervised work and reconcile interrupted operations. Restarting the lifecycle runner does not arm intake.
 
-The checker requires trusted Bubblewrap at `.workdir/lifecycle-bwrap/bin/bwrap` (a pinned Nix output; `PNP_BWRAP` may name another trusted absolute executable), an already warmed verifier, and the registered pinned Lean runtime. Root the installed Nix output with `nix-store --add-root \"$PWD/.workdir/lifecycle-bwrap\" --indirect -r /nix/store/EXACT-BUBBLEWRAP-OUTPUT`. The isolated process sees only trusted code, frozen candidate bytes and the minimum posted target, with no host home, desk ledger, receipt, credentials, or network. Its verifier and source mounts are read-only; temporary build output is stage-owned. Omp proof agents themselves are same-user collaborators, **not** OS-isolated sandboxes.
+For ordinary publication the worker runs the pinned upstream format/import and dependency-closure guards, then builds the exact frozen candidate in Bubblewrap. `validation: pinned-build` in readiness certifies this local preflight, not a kernel verdict on the posted statement or its axioms. GitHub runs the authoritative checker after submission. A separate local full `check.py` remains available for diagnostics and the manual cut path; it does not gate ordinary PRs.
+
+The preflight requires trusted Bubblewrap at `.workdir/lifecycle-bwrap/bin/bwrap` (a pinned Nix output; `PNP_BWRAP` may name another trusted absolute executable), a clean compatible accepted verifier checkout for the guards, and the registered pinned Lean runtime. Root the installed Nix output with `nix-store --add-root "$PWD/.workdir/lifecycle-bwrap" --indirect -r /nix/store/EXACT-BUBBLEWRAP-OUTPUT`. The isolated process sees only trusted source, frozen candidate bytes and the minimum posted target, with no host home, desk ledger, receipt, credentials, or network. The source mounts are read-only; build output is stage-owned and the shared artifact cache is disabled. Omp proof agents themselves are same-user collaborators, **not** OS-isolated sandboxes.
 
 In Main's Python eval load `%load lead_tools.py` once. For a `ready` run call `print(mount_lead(RUN))`, mount only that returned name on the corresponding native proof lead, and describe its three actions:
 
@@ -138,7 +140,7 @@ In Main's Python eval load `%load lead_tools.py` once. For a `ready` run call `p
 |---|---|
 | `status` | No additional arguments. Read only this generation; `stale` means stop and preserve evidence. |
 | `finish` | `reason` and short `evidence` (exact obstruction, bounds, and retained replay if any). `queued` means the decision is recorded, `pending` means the request needs reconciliation, and `confirmed` means disposition is known. The lead may end after recording its decision; it does not wait for the desk. |
-| `submit` | A plain `.lean` `filename` under its scratch and `sha256` of the exact bytes. The tool freezes the candidate before returning. `repair` means fix the same theorem, hash the changed bytes and submit again. `blocked` means Main must resolve infrastructure/eligibility. `submitted` means the precise PR was confirmed and release was queued, not that it merged. |
+| `submit` | A plain `.lean` `filename` under its scratch and `sha256` of the exact bytes. The tool freezes the candidate before returning. `repair` means fix the same theorem, hash the changed bytes and submit again. `blocked` means Main must resolve infrastructure/eligibility. `submitted` means the precise PR was confirmed and release was queued, not that the upstream checker accepted it or that it merged. |
 
 Do not pass the binding or this tool to specialists. After an eval-host restart, recover the same name from the exact private run; after an ambiguous dispatch adopt the existing lead rather than starting another. A legacy lead without a mount still returns the candidate or evidence to Main. While checking/publishing, the lead can finish its proof notes or use bounded local waits between checks of `status`; it owns routine repairs. Search exhaustion, cuts/reductions and value submissions are outside this tool.
 
@@ -148,7 +150,7 @@ Staging checks the exact assigned path on the local accepted ref before compilin
 
 The runner fetches/race-checks before push and again before PR creation. It must confirm a final beat for the exact lease generation before opening a new PR. That beat uses serialized desk transport and the ordinary beat floor (`turn_at`); publication does not reserve an intake turn or pause unrelated intake. The runner never holds the desk lock while talking to GitHub. A fork write or PR POST is journaled before its external attempt and fences release of the affected generation, not unrelated leases. On interruption only read back the exact fork ref or upstream head; absence is not permission to resend. A moved ref, closed-unmerged PR, failed checker setup, incompatible checker, or settlement after a fork write requires Main's reconciliation. A lost lease cannot trigger a new push, PR or release; if the network call had already begun, inspect the exact head and preserve any matching PR independently of the lost slot.
 
-For a checker infrastructure `blocked`, inspect `.workdir/verify/lifecycle/<run-name>/<revision>/check.log` and fix the cause first. For verifier drift, warm a trusted verifier compatible with the run's exact pin before retrying. Then Main runs:
+For a local preflight infrastructure `blocked`, inspect `.workdir/verify/lifecycle/<run-name>/<revision>/check.log` and fix the cause first. For verifier drift, reconcile the trusted guard checkout with the run's exact pin. Then Main runs:
 
 ```sh
 python3 lifecycle_runner.py retry-check "$RUN" --revision N
@@ -197,7 +199,7 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
    A prepared run is not a running lead. Recheck that the grant remains live and that no matching lead already exists, then dispatch and call `python3 desk.py dispatched "$GAP"` once the actual job is confirmed. Tell the lead it owns `$RUN/work.md`, including recording its actual job ID. If recovering after preparation or after dispatch but before acknowledgement, adopt the existing run or lead rather than starting a duplicate.
    Mount the exact-run completion tool as described above and tell the lead to use it rather than delegate its lifecycle decision. Acknowledge dispatch promptly: the binding only accepts changes after the actual lead has been acknowledged.
 
-3. **Verify.** For a delegated ordinary candidate, the lifecycle runner integrates and checks only the frozen bytes at the assigned path. For a legacy/manual exception, review and integrate only the returned candidate; Lean elaboration can execute code, so isolate untrusted source. The gate consists of the pinned upstream text/import guards, dependency-closure check and kernel checker:
+3. **Verify.** For a delegated ordinary candidate, the lifecycle runner runs the pinned guards and build on only the frozen bytes at the assigned path. For a legacy/manual exception, review and integrate only the returned candidate; Lean elaboration can execute code, so isolate untrusted source. The explicit full local check, required for manual cuts, is:
 
    ```sh
    python3 check.py --tree "$RUN/tree" --receipt "$RECEIPT" \
@@ -225,7 +227,7 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
 
 The proof lead is the sole writer of private `$RUN/work.md` after dispatch; preparation creates the initial file. The lead records its actual omp job ID, trusted SHA, assigned tree, current phase and next discriminating check. It links the brief, reused or failed evidence, check/readiness, PR or observed release/loss, and updates the note at material transitions. Call `finish` before nonessential notes or cleanup. Specialists write only their own scratch and report back; they do not edit the run note. Main reads the note for resumption, handles exceptions and public verdicts separately, and only takes over writing if ownership is explicitly transferred. The ledger remains authoritative for renewals, release and PR phase. Never put credentials, binding tokens, or private lease UUIDs in the note.
 
-Measure **lead start → complete candidate → full checker pass → confirmed PR → public verdict** separately. Count a passed proof lost to a competing merge separately from a failed check or a run that produced no candidate. Preserve exact blockers and bounded negative evidence for reoffers. Compare proof approaches on matched assignments, not on leaderboard merge timestamps.
+Measure **lead start → frozen candidate → local preflight pass → confirmed PR → public verdict** separately. Count a built candidate lost to a competing merge separately from a failed build, upstream checker rejection, or a run that produced no candidate. Preserve exact blockers and bounded negative evidence for reoffers. Compare proof approaches on matched assignments, not on leaderboard merge timestamps.
 
 ## Replaying a proof family
 

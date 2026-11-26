@@ -122,8 +122,9 @@ def _ready(job, ready, verifier=None):
     _sha(ready.get('verifier'))
     _require(verifier is None or ready['verifier'] == verifier, 'readiness has the wrong verifier pin')
     raw = ready.get('ready_at')
-    _require(ready.keys() == READY_FIELDS and isinstance(raw, str) and len(raw) <= 40,
-             'unexpected readiness fields or time')
+    fields = READY_FIELDS if 'validation' not in ready else READY_FIELDS | {'validation'}
+    _require(ready.keys() == fields and ready.get('validation', 'pinned-build') == 'pinned-build'
+             and isinstance(raw, str) and len(raw) <= 40, 'unexpected readiness fields, validation or time')
     try:
         stamp = dt.datetime.fromisoformat(raw)
     except ValueError:
@@ -258,7 +259,6 @@ def _prepare(work, attempt, job, gap, runtime):
     pin = _sha(job['base'])
     verifier = _digest(_git(base, 'rev-parse', '--verify', 'HEAD^{commit}'))
     _require(not _git(base, 'status', '--porcelain', '--untracked-files=all'), 'trusted verifier is not clean')
-    _require(os.access(base / 'lean/.lake/build/bin/checklemma', os.X_OK), 'trusted verifier must be warmed first')
     tree = attempt / 'tree'
     tree.mkdir(mode=0o700)
     _git(tree, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1')
@@ -347,7 +347,7 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt):
         argv += ['--setenv', key, value]
     # This is the sandbox PID namespace's /proc, not the host's. No host home, sockets or env.
     return [*argv, '--remount-ro', '/', '--chdir', work.parent, '--', python,
-            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic]
+            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only']
 
 
 def _safe_log(raw, work):
@@ -371,7 +371,7 @@ def _rejection(code, log):
 
 
 def verify(work, job, stage):
-    """Check only frozen source bytes, returning the exact check.py readiness object."""
+    """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
     work = Path(work)
     stage = _stage(work, stage, create=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
@@ -397,6 +397,7 @@ def verify(work, job, stage):
             raise PublishError(f'isolated checker did not produce readiness (exit {code}); see check.log')
         ready = _json(output, 'isolated checker')
         _ready(job, ready, verifier)
+        _require(ready.get('validation') == 'pinned-build', 'isolated preflight did not identify its validation')
         _require((tree / gap['file']).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
         _save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': ready})
         return ready
