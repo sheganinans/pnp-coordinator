@@ -15,8 +15,6 @@ import sqlite3
 import subprocess
 import sys
 
-import pair_promise
-
 
 OUTSIDE = "lean/PEqualNP/Outside/"
 STEM = r"L_[a-z0-9_]{1,160}"
@@ -393,6 +391,9 @@ def _frontier_section(ids, notes, blobs):
 
 
 def brief(args):
+    # The sandboxed checker imports receipt_fields, not the renderer.
+    import pair_promise
+
     receipt = json.loads(args.receipt.read_bytes())
     gap, secret = _receipt_fields(receipt)
     terms = receipt["lease"].get("terms")

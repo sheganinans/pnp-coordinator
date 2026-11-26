@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import call, patch
 
@@ -60,6 +61,22 @@ class PublicationBoundaries(unittest.TestCase):
             publish._ready(candidate(), {**readiness(), 'git_blob': COMMIT})
         with self.assertRaises(publish.PublishError):
             publish._ready(candidate(), {**readiness(), 'unexpected': 'not part of the checker result'})
+
+    def test_isolated_checker_rejects_verifier_as_candidate_tree(self):
+        root = self.work()
+        for name in ('check.py', 'brief.py', 'proof.sh'):
+            shutil.copy2(race.ROOT / name, root / name)
+        verifier = root / '.workdir' / 'proofs'
+        verifier.mkdir(parents=True)
+        receipt = root / 'receipt.json'
+        receipt.write_bytes(candidate()['receipt'])
+        result = subprocess.run(
+            [sys.executable, '-E', '-B', str(root / 'check.py'), '--tree', str(verifier),
+             '--receipt', str(receipt), '--build-only'],
+            cwd=root, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('use a separate proof worktree under .workdir, never the checker checkout', result.stderr)
 
     def test_rejection_requires_pinned_checker_verdict_and_status(self):
         verdict = 'REJECTED (does-not-compile): thought the theorem was True'
