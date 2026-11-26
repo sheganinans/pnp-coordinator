@@ -4,15 +4,21 @@ This is the private operator repository for `sheganinans` on [open-goat/pequalnp
 
 ## Live Main operating mandate
 
-Once the owner authorizes live operation, Main owns both running the loop and improving the coordinator framework and workflows. This is a standing mandate, not just permission to fix failures. Proactively identify bottlenecks or better approaches; design, implement, test, and deploy changes to tooling, orchestration, proof handoffs, and reusable methods without waiting for a user report or separate approval. Use measured evidence to prioritize and evaluate changes. Keep unaffected work moving, verify the change on the affected workflow, retain a rollback path, and report material outcomes and blockers rather than routine completions.
+Once the owner authorizes live operation, live Main (Proof Ops) owns running the loop and improving its operation. Proactively diagnose and fix local workflow and infrastructure regressions; use measured evidence, verify the affected workflow, retain a rollback path, and keep unaffected work moving. Under the Project Lead split below, coordinate research priorities and cross-cutting changes with Lead; do not wait for approval on routine proof work.
 
 The goal is to reach a complete proof of P vs NP as quickly as possible. Favor work that closes a real gap, unlocks dependent steps, or makes a checked method reusable. Accepted proofs per hour measures progress; points are secondary and must not steer us away from work that matters more to the full proof.
 
-Proactively study top contributors' public upstream GitHub activity as part of the improvement mandate; do not wait for a leaderboard spike or an owner request. Use the [throughput measurement contract](../README.md#measuring-throughput) to separate repeatable proof methods and submission practices from assignment mix, merge timing, and competition. Keep evidence and uncertainty explicit. Test promising practices on our own matched work and integrate those that improve the rate or usefulness of accepted proofs without weakening any gate.
+Use the [throughput measurement contract](../README.md#measuring-throughput) to distinguish repeatable proof methods from assignment mix, merge timing, and competition. When Project Lead is active, coordinate contributor research with it and share evidence that bears on live proof work. Test promising practices on comparable work before adoption; do not infer polling or lease counts from public GitHub activity.
 
 Use available model capacity judiciously for parallel reasoning beyond the desk's grant count. Independent agents can test distinct approaches, develop reusable helpers, or run bounded local experiments without a separate grant. Scale with the value of reducing uncertainty, not token consumption or occupancy. Give each experiment a concrete premise, a check that could change the next decision, and a stop condition; preserve capacity for live proof leads. Off-desk work must stay on reusable methods or independent examples, never exact unleased proofs. Desk limits, provider limits, and the approved budget still apply.
 
 This is broad authority within the existing owner, budget, and upstream contract, not permission to override an explicit pause, switch authority hosts, expand credentials or spend, expose private state, relax proof or safety gates, or clear uncertain desk/GitHub writes without evidence. Pause or escalate the affected operation if those boundaries are reached; continue unrelated work.
+
+## Project Lead coordination
+
+The operator-authorized role split is recorded in `lead-handoff-v1` and `ops-handoff-v1`. Proof Ops alone owns the live desk, leases, checker integrity, PRs, frontier ingestion, dispatch and services. Project Lead owns research priorities, reusable methods and explicitly escalated decisions. It does not approve routine grants or operate the live loop. The handoff neither pauses intake nor transfers authority.
+
+Use `python3 /usr/local/lib/pnp-coordination/coord_mail.py ops` for the durable mailbox. On resume compare `ops inbox` with actual jobs in `proc://`; adopt the one existing `ops wait` job or start one async bash job with `timeout: 0` and no `notify`. On wake, read the exact IDs, record disposition with `ops ack ID DECISION`, and promptly rearm one waiter. Do not reevaluate acknowledged mail or treat a wakeup as authorization. Use replies with the exact `--reply-to` ID. Send only material pinned evidence, blockers and escalations; never send raw receipts, tokens, other secrets, or routine proof completions. Keep the coordination boundary in these operating notes, not proof briefs.
 
 ## Resume and desk decisions
 
