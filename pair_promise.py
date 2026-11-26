@@ -20,6 +20,7 @@ _STATEMENT = re.compile(
 # A fixed iteration cap is reproducible and bounds unsuccessful six-input runs.
 _PAIR_LIMIT = 8_000_000
 _SIGNATURE_LIMIT = 120_000
+_SHARED_CONFLICT_LIMIT = 30_000
 
 
 def _supported(n, mask, limit):
@@ -73,12 +74,15 @@ def _witness(n, mask, limit, inputs, recipes, target, formula_cost):
         return wires[signature]
 
     output = emit(target)
+    return _checked_witness(n, mask, limit, gates, output, formula_cost=formula_cost)
+
+
+def _checked_witness(n, mask, limit, gates, output, **search):
     if not _replay(n, mask, limit, gates, output):
         raise RuntimeError('generated circuit failed independent replay')
     lean_gates = ', '.join(f'⟨.{op}, [{", ".join(map(str, args))}]⟩' for op, args in gates)
     return {'status': 'witness', 'gates': gates, 'output': output, 'size': len(gates),
-            'formula_cost': formula_cost, 'ordered_rows_checked': n * n,
-            'lean_circuit': f'⟨[{lean_gates}], {output}⟩'}
+            'ordered_rows_checked': n * n, 'lean_circuit': f'⟨[{lean_gates}], {output}⟩', **search}
 
 
 def synthesize(n, mask, limit):
@@ -143,16 +147,86 @@ def synthesize(n, mask, limit):
     return stop('formula_bound')
 
 
+def _shared_dag(n, mask, limit):
+    """Bounded witness search only; search failure is not a proof of exclusion."""
+    if not limit or not _supported(n, mask, limit):
+        return synthesize(n, mask, limit)
+
+    from pysat.card import CardEnc
+    from pysat.formula import IDPool
+    from pysat.solvers import Cadical195
+
+    rows = tuple(combinations_with_replacement(range(n), 2))
+    pool = IDPool()
+    clauses = []
+    output = n + limit - 1
+
+    def v(*key):
+        return pool.id(key)
+
+    def one(ids):
+        clauses.extend(CardEnc.equals(ids, bound=1, vpool=pool).clauses)
+
+    for r, pair in enumerate(rows):
+        for k in range(n):
+            clauses.append((v('w', k, r) * (1 if k in pair else -1),))
+    for k in range(n, output + 1):
+        ops = [v('op', k, o) for o in range(3)]
+        one(ops)
+        for arm in range(2):
+            one([v('s', k, arm, j) for j in range(k)])
+            for j in range(k):
+                sel = v('s', k, arm, j)
+                for r in range(len(rows)):
+                    a, b = v('a', k, arm, r), v('w', j, r)
+                    clauses.extend(((-sel, -a, b), (-sel, a, -b)))
+        for j in range(k):
+            # NOT ties both selectors together; binary operands are unordered.
+            clauses.append((-ops[2], -v('s', k, 0, j), v('s', k, 1, j)))
+            clauses.extend((-v('s', k, 0, j), -v('s', k, 1, i)) for i in range(j))
+        for r in range(len(rows)):
+            a, b, z = v('a', k, 0, r), v('a', k, 1, r), v('w', k, r)
+            for op, rules in zip(ops, (((-z, a), (-z, b), (z, -a, -b)),
+                                       ((z, -a), (z, -b), (-z, a, b)),
+                                       ((z, a), (-z, -a)))):
+                clauses.extend((-op, *rule) for rule in rules)
+    # Require each gate to feed the output cone. Equal operands permit padding.
+    for k in range(n, output):
+        clauses.append(tuple(v('s', j, a, k) for j in range(k + 1, output + 1) for a in range(2)))
+    for r, (i, j) in enumerate(rows):
+        clauses.append((v('w', output, r) * (1 if mask >> (n * i + j) & 1 else -1),))
+
+    with Cadical195(bootstrap_with=clauses) as solver:
+        solver.conf_budget(_SHARED_CONFLICT_LIMIT)
+        found = solver.solve_limited()
+        conflicts = solver.accum_stats()['conflicts']
+        if not found:
+            return {'status': 'no_witness', 'reason': 'conflict_limit' if found is None else 'encoding_unsat',
+                    'conflicts': conflicts}
+        model = set(solver.get_model())
+
+    gates = []
+    for k in range(n, output + 1):
+        op = next(o for o in range(3) if v('op', k, o) in model)
+        args = tuple(next(j for j in range(k) if v('s', k, a, j) in model) for a in range(1 if op == 2 else 2))
+        gates.append((('and', 'or', 'not')[op], args))
+    return _checked_witness(n, mask, limit, gates, output, conflicts=conflicts)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog='A miss does not exclude shared circuits.')
     parser.add_argument('inputs', type=int)
     parser.add_argument('mask', type=int, help='decimal numeral from the posted statement')
     parser.add_argument('gate_bound', type=int)
+    parser.add_argument('--shared-dag', action='store_true', help='try bounded shared-DAG synthesis with PySAT')
     args = parser.parse_args()
     try:
-        result = synthesize(args.inputs, args.mask, args.gate_bound)
+        search = _shared_dag if args.shared_dag else synthesize
+        result = search(args.inputs, args.mask, args.gate_bound)
     except ValueError as exc:
         parser.error(str(exc))
+    except ImportError:
+        parser.error('--shared-dag requires PySAT; use the shared SAT Python from the brief')
     print(json.dumps(result, ensure_ascii=False))
 
 
