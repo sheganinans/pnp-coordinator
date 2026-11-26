@@ -350,9 +350,11 @@ def brief(args):
             "search result or near-witness only to advance that route; name the remaining bridge before investing "
             "further. If the first route fails and a viable alternative is evident, pursue it. On a reoffer, "
             "use the prior result instead of repeating the same attempt.",
-            "If you cannot reach a complete candidate, report the honest reason and the exact blocker, what "
-            "was checked, and what remains open. A bounded exclusion or a search with no verdict does not prove "
-            "the statement false. Stop on lease loss or confirmed settlement.",
+            "Once the available evidence supports an unresolved disposition and no concrete, feasible route to a "
+            "complete candidate remains on this run, finish promptly with the honest desk reason and exact blocker. "
+            "Do not run another search or formalize a paper-only partial result just to strengthen the disposition. "
+            "Preserve what was checked and what remains open. A bounded exclusion or a search with no verdict does "
+            "not prove the statement false. Stop on lease loss or confirmed settlement.",
         ])
     sections.append("## Desk notes (advisory, not additional hypotheses)")
     for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
