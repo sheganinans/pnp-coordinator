@@ -52,6 +52,8 @@ The second `inspect` must say `archive: verified`. `.workdir/retirement/` contai
 
 The EC2 standby has no desk or publication authority. Keep NixOS host configuration separate. Install the trusted Nix closures for Omp, tmux, Python and Git, with GC-root links named `omp`, `tmux`, `python`, and `git` in the dedicated account's `~/.local/state/pnp/runtime/`. Use a non-admin account with SSH key access and a lingering systemd user manager. Its checkout lives at `~/src/pnp`; deploy a pinned Git archive without `.workdir/`, profiles, transcripts, credentials or untracked files. Record the revision in `~/.local/state/pnp/revision`.
 
+Keep the EC2 Omp profiles separate from the laptop's global configuration. Do not install the custom Linear extension or copy any laptop extension or MCP config. Install `ops/ec2-mcp.json` as the active profile's `agent/mcp.json` with mode `0600` for both `pnp-standby` and `pnp-live`. Use `--config ops/ec2-isolated.yml --no-extensions` on both coordinator launches. This blocks ambient extensions and foreign CLI discovery, rejects project MCP config, and denies `lacuna-research` while retaining native tasks and project rules. Verify the running tool and MCP inventories before enabling live work.
+
 Install `ops/pnp-standby.service` into `~/.config/systemd/user/`, reload the user manager, then `systemctl --user enable --now pnp-standby.service`. Inspect from SSH without opening a second Omp process:
 
 ```sh

@@ -31,7 +31,8 @@ case ${1:-status} in
     run)
         no_authority
         cd -- "$root"
-        args=(--profile pnp-standby --session-dir "$state/sessions")
+        args=(--profile pnp-standby --config "$root/ops/ec2-isolated.yml" --no-extensions
+              --session-dir "$state/sessions")
         if [[ -f $state/resume-session ]]; then
             IFS= read -r name < "$state/resume-session"
             [[ $name != */* && $name == *.jsonl && -f $state/sessions/$name && ! -L $state/sessions/$name ]] ||
