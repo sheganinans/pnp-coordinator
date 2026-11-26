@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS intake_quarantine (
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
+CREATE TABLE IF NOT EXISTS intake_drain (id INTEGER PRIMARY KEY CHECK(id=1));
 CREATE TABLE IF NOT EXISTS named_intent (
     id INTEGER PRIMARY KEY, gap TEXT NOT NULL, queued_at REAL NOT NULL, review TEXT NOT NULL,
     request TEXT UNIQUE REFERENCES request(id), skipped TEXT,
@@ -421,6 +422,11 @@ def _quarantine_next(db, rid, now):
     return True
 
 
+def _draining(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_drain'").fetchone()
+                and db.execute("SELECT 1 FROM intake_drain WHERE id=1").fetchone())
+
+
 def _arm(work, refreshed):
     # Recheck the local accepted ref while serializing against local STOP observations.
     # Only the caller's fresh successful fetch can clear a durable latch.
@@ -471,7 +477,7 @@ def status(work, now, *, _read_ref=True):
     except DeskError as exc:
         mode, floor = str(exc), 0
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
-           "pending": [], "intake_armed": False, "upstream_stop": None}
+           "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None}
     path = work / "desk" / "state.sqlite3"
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -499,6 +505,7 @@ def status(work, now, *, _read_ref=True):
                     "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
+            out["intake_draining"] = _draining(db)
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -768,6 +775,10 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
                     "different release decision already queued for this lease")
         elif _latched_stop(db):
             raise _UpstreamStopped(_STOPPED)
+        if action == "next" and _draining(db):
+            if scheduled:
+                raise _ScheduleChanged
+            raise DeskError("new grants paused for drain")
         if intent is not None:
             # Local releases, authority and beat deadlines may have changed
             # during the Git probe. Recheck before reserving the transport.
@@ -1000,6 +1011,8 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="expired_lease", gap=expired)
     if not state["intake_armed"]:
         return _SchedulePlan(blocker="disarmed")
+    if state.get("intake_draining"):
+        return _SchedulePlan(blocker="draining")
     if len(active) + len(quarantine) >= CAPACITY:
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
@@ -1013,9 +1026,12 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
           ThreadPoolExecutor(max_workers=1) as fetcher):
         with writer(work, blocking=True) as db, db:
             db.execute("DROP INDEX IF EXISTS retry_floor")
-            db.execute("UPDATE intake SET armed=0")
+            draining = _draining(db)
+            if not draining:
+                db.execute("UPDATE intake SET armed=0")
         mode = "ordinary then hard" if with_hard else "ordinary only"
-        print(f"scheduler ready (intake disarmed; {mode})", flush=True)
+        gate = "new grants draining" if draining else "intake disarmed"
+        print(f"scheduler ready ({gate}; {mode})", flush=True)
         hard_next = False
         reported = {}
         stop_reported = None
@@ -1112,6 +1128,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                           help="skip the usual hard request after each eligible ordinary request")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
+    sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")
+    sub.add_parser("undrain", help="resume new grants after a Main handoff; does not arm")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
                                ("dispatched", "locally acknowledge an actual manual dispatch"),
@@ -1176,6 +1194,14 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             with writer(work, blocking=True) as db, db:
                 db.execute("UPDATE intake SET armed=0")
             code, message = 0, "intake disarmed"
+        elif args.command in ("drain", "undrain"):
+            authority(work)
+            with writer(work, blocking=True) as db, db:
+                if args.command == "drain":
+                    db.execute("INSERT OR IGNORE INTO intake_drain VALUES (1)")
+                else:
+                    db.execute("DELETE FROM intake_drain")
+            code, message = 0, "new grants draining" if args.command == "drain" else "new grant drain cleared"
         elif args.command in ("dispatched", "queue-release"):
             authority(work)
             if args.command == "dispatched":

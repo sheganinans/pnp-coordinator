@@ -152,6 +152,48 @@ class DeskCommands(unittest.TestCase):
                 self.assertNotIn(params["lease"], log)
         return log
 
+    def test_drain_survives_scheduler_restart_without_blocking_held_lease_turnover(self):
+        gap = self.acquire(1)
+        self.cmd("arm")
+        self.cmd("drain")
+        self.assertTrue(self.status()["intake_armed"])
+        self.assertTrue(self.status()["intake_draining"])
+        self.assertEqual(self.status()["intake"]["blocker"], "draining")
+        self.advance()
+        self.cmd("next", code=2)
+        self.cmd("next", "--hard", code=2)
+        lease = receipt(1)["lease"]
+        self.cmd("beat", gap, response=reply({"lease": lease}))
+        renewal = self.now + 2 * desk.BEAT_INTERVAL
+        release_at = renewal + desk.SPACING + 1
+        sleeps = iter((renewal, release_at))
+
+        def sleep(_seconds):
+            self.assertTrue(self.status()["intake_armed"])
+            point = next(sleeps, None)
+            if point is None:
+                raise StopSchedule
+            self.now = point
+            if point == release_at:
+                self.cmd("queue-release", gap, "other")
+
+        calls = []
+
+        def transport(action, params):
+            calls.append(action)
+            self.assertEqual(params["lease"], lease["id"])
+            self.assertIn(action, ("beat", "release"))
+            return reply({"lease": lease} if action == "beat" else {"released": gap, "reason": "other"})
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(StopSchedule):
+            desk.main(["schedule"], work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
+        self.assertEqual(calls, ["beat", "release"])
+        self.assertEqual(self.status()["active"], [])
+        self.cmd("undrain")
+        self.advance()
+        self.assertIsNone(self.status()["intake"]["blocker"])
+
+
     def evidence(self, item, **fields):
         data = {"request": item["id"], "action": item["action"], "gap": item["gap"],
                 "lease": None, "handle": desk.HANDLE, "observed_at": self.now,

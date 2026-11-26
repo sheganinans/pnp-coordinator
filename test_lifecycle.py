@@ -197,6 +197,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.dispatch("next", lambda *_: empty, hard=False), (1, "empty (60-second poll)"))
         state = desk.status(self.work, self.now)
         self.assertEqual((state["turn_at"], state["not_before"]), (sent + 5, sent + 60))
+        self.assertEqual(desk.main(["drain"], work=self.work, clock=lambda: self.now), 0)
+        self.assertTrue(desk.status(self.work, self.now)["intake_armed"])
+        self.assertEqual(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker, "draining")
         self.now = sent + 4
         runner.advance(self.job())
         calls.beat.assert_not_called()

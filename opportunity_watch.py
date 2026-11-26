@@ -117,7 +117,8 @@ def _save_review(root, row, pin, target, route, state, now):
 
 def _ready_for_nomination(work, now):
     desk_state = desk.status(work, now)
-    if (not desk_state['intake_armed'] or desk_state['pending'] or desk_state['authority'] != 'authorized'
+    if (not desk_state['intake_armed'] or desk_state['intake_draining'] or desk_state['pending']
+            or desk_state['authority'] != 'authorized'
             or desk_state['upstream_stop'] or len(desk_state['active']) >= desk.CAPACITY):
         return False
     return not any(r['state'] in ('queued', 'pending') for r in desk.named_history(work, limit=16))

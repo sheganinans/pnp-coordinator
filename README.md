@@ -77,6 +77,8 @@ Manual launch and this native host are mutually exclusive. Stop the native termi
 
 On the laptop, first run `bash ops/native-main.sh check-local "$SESSION_FILE"` while stock Main is still open. This read-only check uses Omp's own project session directory mapping and does not open the transcript. Then disarm, drain active leads and uncertain writes, and close stock Main. Open the same file with `bash ops/native-main.sh run-local "$SESSION_FILE"` in the terminal you want to keep. It uses the default profile and does not move auth, history, or desk state. Preserve the supervised scheduler, sweep and lifecycle runner across the switch. Verify the new `attached` event and live services before rearming. If startup fails, leave intake paused until either the native owner or the exclusive stock fallback is restored.
 
+For a planned Main restart with active leads, use `python3 desk.py drain` instead of `disarm`. This durable gate stops only new grants, including manual `next`, while allowing current grants to finish, publish, renew, and release. Wait for no active grants or publication effects; known quarantines remain fenced. Switch the exact transcript, verify its attached event and supervised services, then run `python3 desk.py undrain`. `undrain` never arms a disarmed desk or clears STOP/uncertainty.
+
 `run-local-explore "$SESSION_FILE"` resumes that same laptop transcript in the isolated native mode for method scouts and helper execution. It keeps the default profile, Omp model route, history and repo guidance, and disables ambient MCP, extensions, skills and context discovery. Verify the effective [scout](.omp/agents/opportunity-explorer.md) and [helper](.omp/agents/opportunity-helper.md) roles on the same pinned SDK, then switch only after a coordinated drain. Do not reopen the live transcript in a parallel process. Plain `run-local` runs neither opportunity lane.
 
 ## Proof environment
@@ -123,7 +125,7 @@ For an authorized replacement or new live session, start one named omp `bash` se
 }
 ```
 
-The readiness line ends in `ordinary then hard` for production or `ordinary only` for the fallback. Check this line when adopting a process; `status` does not report the running mode or its next request kind. To switch modes, disarm, reconcile any in-flight request, stop the old service, start the selected mode and rearm after the normal reconciliation. Restarting does not clear the recorded intake timer or desk-call spacing.
+The readiness line ends in `ordinary then hard` for production or `ordinary only` for the fallback. Check it when adopting a process. To switch modes, stop intake and reconcile any in-flight request before replacing the service. A scheduler restart during an explicit drain preserves the arm state so held proofs can still publish; otherwise startup is disarmed. The recorded intake timer and desk-call spacing survive either restart.
 
 Readiness means the process is running, not that a lease has renewed. Inspect the actual service with `proc://desk-schedule`; the desk ledger records confirmed grants and renewals. `renewal at risk GAP` means the beat floor (`turn_at`) reaches or exceeds the recorded expiry; the warning alone does not confirm loss. `lease expired GAP` means the recorded deadline has passed without a confirmed renewal: stop that proof subtree, preserve evidence and reconcile the lease. An expiry notice does not clear the ledger or authorize a new request. If the scheduler exits, follow the [resume checklist](#resume-after-compaction) before replacing it and arming intake.
 
