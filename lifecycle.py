@@ -518,3 +518,20 @@ def submitted(work, job, number, now=None):
         desk._queue_release(db, row["gap"], "submitted", None, now)
         _mark_timing(db, row, "pr_confirmed_at", now)
         return True
+
+
+def settled_before_push(work, job, evidence, now=None):
+    """Queue a return only for an exact accepted path and an untouched publication."""
+    if job["phase"] not in ("checking", "ready"):
+        return False
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = _current_job(db, work, job, now)
+        if row is None or row["commit_sha"] is not None or row["pr"] is not None:
+            return False
+        desk._queue_release(db, row["gap"], "other", None, now)
+        db.execute("UPDATE lead_job SET phase='release',reason='other',message=? WHERE lease=?",
+                   (_diagnostic(row, evidence), row["lease"]))
+        if job["phase"] == "checking":
+            _mark_timing(db, row, "check_finished_at", now)
+        return True

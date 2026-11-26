@@ -51,6 +51,10 @@ class Rejected(PublishError):
     """The pinned guards or kernel checker rejected the candidate."""
 
 
+class Settled(PublishError):
+    """The exact assigned path already exists on accepted upstream."""
+
+
 def _require(condition, message):
     if not condition:
         raise PublishError(message)
@@ -265,6 +269,9 @@ def _prepare(work, attempt, job, gap, runtime):
          f'{UPSTREAM_REF}:{UPSTREAM_REF}', deadline=GIT_FETCH)
     _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
+    accepted = _digest(_git(tree, 'rev-parse', '--verify', UPSTREAM_REF))
+    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
+        raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
     if all(item in ('PEqualNP.Defs', 'Mathlib') or item.startswith(('PEqualNP.Defs.', 'Mathlib.'))
@@ -438,7 +445,9 @@ def preflight(work, job, ready, stage):
     _require(isinstance(report, dict) and (report.get('gap'), report.get('path'), report.get('upstream')) ==
              (gap, path, current), 'upstream preflight did not identify the frozen assignment')
     _save_json(stage / 'race-submit.json', report)
-    _require(report.get('present') is False, 'assigned path already exists on accepted main; reconcile')
+    if report.get('present') is True:
+        raise Settled(f'assigned path already exists on accepted main at {current}')
+    _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
 
 

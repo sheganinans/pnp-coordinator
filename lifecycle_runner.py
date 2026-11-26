@@ -33,6 +33,10 @@ class Runner:
             print(f'lifecycle {phase} {job["gap"]}', flush=True)
         return changed
 
+    def settle(self, job, evidence):
+        if lifecycle.settled_before_push(self.work, job, evidence, now=self.clock()):
+            print(f'lifecycle settled {job["gap"]}; release queued', flush=True)
+
     def verify(self, job):
         try:
             if job['phase'] == 'queued':
@@ -41,6 +45,8 @@ class Runner:
                 job = {**job, 'phase': 'checking'}
             ready = self.publish.verify(self.work, job, self.stage(job))
             self.change(job, 'ready', ready=ready, message=None)
+        except publisher.Settled as exc:
+            self.settle(job, str(exc))
         except publisher.Rejected as exc:
             self.change(job, 'repair', message=str(exc)[-2000:])
         except publisher.PublishError as exc:
@@ -167,6 +173,11 @@ class Runner:
                     self._confirm(job, number)
                 else:
                     self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
+        except publisher.Settled as exc:
+            if phase == 'ready':
+                self.settle(job, str(exc))
+            else:
+                self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE as exc:
             if phase in ('pr_pending', 'push_pending'):
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')

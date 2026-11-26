@@ -187,6 +187,19 @@ class LocalCommit(unittest.TestCase):
                 args.ref = git('rev-parse', 'HEAD')
                 git('update-ref', 'refs/remotes/upstream/main', args.ref)
                 self.assertTrue(race.preflight(args)['present'])
+            # The staging path must stop on this accepted ref, even though the
+            # candidate was pinned before the other proof landed.
+            exclude = base / '.git/info/exclude'
+            exclude.parent.mkdir(exist_ok=True)
+            exclude.write_text('/lean/.lake/\n')
+            verifier = base / 'lean/.lake/build/bin/checklemma'
+            verifier.parent.mkdir(parents=True)
+            verifier.touch(mode=0o700)
+            attempt = root / 'attempt'
+            attempt.mkdir()
+            with self.assertRaisesRegex(publish.Settled, args.ref):
+                publish._prepare(root / '.workdir', attempt, candidate(pin), publish._gap(candidate(pin)), None)
+            self.assertFalse((attempt / 'tree' / PATH).exists())
 
     def test_commit_uses_staged_pin_and_exact_bytes_and_is_deterministic(self):
         # No fetch, push or PR request: both repositories are fixtures on the local filesystem.

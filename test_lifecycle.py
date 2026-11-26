@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import desk
@@ -242,6 +242,33 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.inspect(cap)["phase"], "ready")
         self.now += 13
         self.assertEqual(timings(), {"queue": 4, "checker": 7, "pass_to_pr": 13})
+
+    def test_accepted_path_skips_checker_or_push_and_queues_exact_release(self):
+        for stage in ("verify", "preflight"):
+            with (self.subTest(stage=stage), tempfile.TemporaryDirectory(dir=self.work) as work,
+                  patch.object(self, "work", Path(work))):
+                authority = self.work / "authority.json"
+                authority.write_text(json.dumps(self.auth))
+                authority.chmod(0o600)
+                lease, _, run, cap = self.issue()
+                self.write_candidate(run)
+                self.submit(cap)
+                with desk._local_writer(self.work) as db:
+                    db.execute("UPDATE intake SET armed=1")
+                calls = Mock(spec=publisher)
+                calls.verify.return_value = {"git_blob": "f" * 40}
+                getattr(calls, stage).side_effect = publisher.Settled("accepted exact path at " + BASE)
+                runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+                runner.verify(self.job())
+                if stage == "preflight":
+                    runner.advance(self.job())
+                calls.make_commit.assert_not_called()
+                calls.push.assert_not_called()
+                calls.create_pr.assert_not_called()
+                status = self.inspect(cap)
+                self.assertEqual((status["phase"], status["reason"], status["release"]), ("release", "other", "queued"))
+                self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
+                self.assertIn(BASE, status["message"])
 
     def test_checker_retry_cannot_revive_a_run_with_a_release_decision(self):
         _, _, run, cap = self.issue()
