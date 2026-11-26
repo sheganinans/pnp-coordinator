@@ -417,6 +417,9 @@ def brief(args):
             "search result or near-witness only to advance that route; name the remaining bridge before investing "
             "further. If the first route fails and a viable alternative is evident, pursue it. On a reoffer, "
             "use the prior result instead of repeating the same attempt.",
+            "If a complete or imminently PR-ready retained candidate matches this assignment, carry it into the "
+            "normal pinned checker and publication path. As soon as its reusable premises are clear, implement "
+            "them as private helpers in the same assigned file; do not publish them as separate unleased PRs.",
             "Scale effort with leased points and the likelihood the next step closes the proof. For higher "
             "credit, test a distinct credible route or delegate an independent load-bearing premise. For "
             "lower credit, favor an applicable checked method or a direct witness. Points can justify deeper "

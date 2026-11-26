@@ -339,6 +339,23 @@ def inventory(work, now=None):
         return result
 
 
+def has_ready_candidate(work, gap, binding):
+    """Project one exact readiness bit; never expose receipt or candidate contents."""
+    phases = (*PUBLICATION_PHASES, "submitted")
+    slots = ",".join("?" for _ in phases)
+    with _reader(work) as db:
+        if db is None or not _has_table(db):
+            return False
+        return db.execute(f"""
+            SELECT 1 FROM lease l JOIN lead_job j ON j.lease=l.id
+             WHERE l.gap=? AND j.phase IN ({slots}) AND j.ready IS NOT NULL
+               AND json_extract(j.ready, '$.gap')=l.gap
+               AND json_extract(j.ready, '$.mode')=?
+               AND json_extract(j.ready, '$.statement_sha256')=?
+             LIMIT 1
+        """, (gap, *phases, binding["mode"], binding["statement_sha256"])).fetchone() is not None
+
+
 def finish(work, capability, reason, evidence, now=None):
     """Record an unresolved disposition and queue it without a network lock."""
     cap_hash = _cap_hash(capability)

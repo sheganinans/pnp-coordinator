@@ -441,6 +441,31 @@ def query(root: Path, pin: str, *, term: str = '', after: str = '', limit: int =
                 'next_after': page[-1]['path'] if len(rows) > limit else None}
 
 
+def method_candidates(root: Path, pin: str, terms: list[str], target_path: str) -> list[dict]:
+    """Return recent lexical leads for an accepted snapshot, not verified transfer routes."""
+    if not 1 <= len(terms) <= 3 or any(not QUERY_TERM.fullmatch(term) for term in terms):
+        raise CatalogError('expected one to three literal method terms')
+    keys = sorted({t.lower() if t.lower() in VISIBLE_TOPICS else _opaque(t.lower()) for t in terms})
+    slots = ','.join('?' for _ in keys)
+    deadline = monotonic() + 0.5
+    _store(root, pin, deadline)
+    with _catalog(root) as db:
+        db.execute('PRAGMA busy_timeout=100')
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        db.execute('ATTACH DATABASE ? AS frontier', ((root / 'frontier.sqlite3').absolute().as_uri() + '?mode=ro',))
+        rows = db.execute(f'''
+            SELECT p.path,p.blob,p.declaration
+              FROM posting t CROSS JOIN entry e CROSS JOIN proof p
+              LEFT JOIN frontier.item i ON i.kind='accepted' AND i.item_key=p.path AND i.current=1
+             WHERE t.key IN ({slots}) AND t.path<>? AND e.pin=? AND e.path=t.path AND e.blob=t.blob
+               AND p.path=t.path AND p.blob=t.blob AND length(CAST(p.declaration AS BLOB))<=1350
+             GROUP BY p.path,p.blob
+             ORDER BY count(*) DESC, max(i.seq) DESC, p.path
+             LIMIT 8
+        ''', (*keys, target_path, pin)).fetchall()
+        return [dict(row) for row in rows]
+
+
 def git_history(root: Path, path: str, pin: str, *, skip: int = 0, limit: int = 8) -> dict:
     """Page first-parent accepted path changes; never follow a rename or print prose."""
     _page_limit(limit)

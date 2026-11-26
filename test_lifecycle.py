@@ -1,8 +1,10 @@
 """Offline tests using real lease journals, scratch files and injected desk replies."""
 from argparse import Namespace
 from base64 import urlsafe_b64decode
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -171,7 +173,15 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(calls.verify.call_count, 2)
 
     def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):
-        runner, calls, lease, cap = self.ready_runner()
+        notices = StringIO()
+        with redirect_stdout(notices):
+            runner, calls, lease, cap = self.ready_runner()
+        signals = [line.split(' ', 3) for line in notices.getvalue().splitlines()
+                   if line.startswith(('lifecycle candidate-ready ', 'lifecycle converting '))]
+        self.assertEqual([(kind, gap) for _, kind, gap, _ in signals],
+                         [('candidate-ready', GAP), ('converting', GAP)])
+        self.assertEqual([json.loads(data) for _, _, _, data in signals],
+                         [{'run': Path(self.job()['run']).name, 'revision': 1}] * 2)
         with desk._desk_lock(self.work, "lifecycle.lock", "runner active"):
             plan = desk._schedule_plan(desk.status(self.work, self.now), self.now)
             self.assertIsNone(plan.blocker)

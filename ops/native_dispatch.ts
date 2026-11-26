@@ -5,12 +5,14 @@ import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { AgentSession } from '@oh-my-pi/pi-coding-agent';
+import { attachNativeExploration, opportunityJournal, type NativeExplorationFault, type NativeTaskReceipt } from './native_explore';
 
 export interface NativeDispatchOptions {
   readonly root: string;
   readonly python: string;
   readonly runtime: string;
   readonly sessionFile: string;
+  readonly opportunityExploration?: boolean;
   readonly report?: (event: NativeDispatchReport) => void;
 }
 
@@ -19,6 +21,7 @@ type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
 
 export type NativeDispatchReport =
   | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
+  | ({ state: 'fault'; gap?: never } & NativeExplorationFault)
   | ({ state: 'dispatched' | 'stale'; gap: string; run: string } & Receipt)
   | { state: 'detached'; reason: 'stopped' | 'owner-changed' };
 
@@ -30,6 +33,7 @@ export interface NativeDispatchAttachment {
 interface NativeMode {
   readonly main: string;
   readonly enabled: (session: AgentSession) => boolean;
+  readonly taskLimit: (session: AgentSession) => number;
 }
 interface Binding { gap: string; run: string; ref: string }
 interface Reservation extends Binding { attempt: string }
@@ -175,7 +179,7 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
   const sessionId = session.sessionManager.getSessionId();
   const load = (name: string) => import(Bun.resolveSync(`@oh-my-pi/pi-coding-agent${name}`, options.runtime));
   const [{ MAIN_AGENT_ID: main }, { cfgEvalToolsEnabled, cfgEvalAutoBackgroundEnabled, cfgPythonKernelMode },
-    { cfgTaskBatch }, { cfgAsyncEnabled }] = await Promise.all([
+    { cfgTaskBatch, cfgTaskMaxConcurrency }, { cfgAsyncEnabled }] = await Promise.all([
     load(''), load('/eval/settings'), load('/task/settings'), load('/tools/settings'),
   ]);
   const mode: NativeMode = {
@@ -183,6 +187,7 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
     enabled: ({ settings }) => cfgAsyncEnabled.get(settings) && cfgTaskBatch.get(settings) &&
       cfgEvalToolsEnabled.get(settings) && !cfgEvalAutoBackgroundEnabled.get(settings) &&
       cfgPythonKernelMode.get(settings) === 'session',
+    taskLimit: ({ settings }) => cfgTaskMaxConcurrency.get(settings),
   };
   if (!lstatSync(root).isDirectory() || session.isDisposed || session.isSessionTransitioning ||
       session.getAgentId() !== mode.main || session.sessionFile !== options.sessionFile ||
@@ -195,7 +200,7 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
     retained = { sessionId, sessionFile: options.sessionFile, active: false, pending: new Map(), uncertain: new Set() };
   }
   const host = new DispatchHost(session, root, options.python, mode, retained, options.report);
-  const attached = host.attach();
+  const attached = host.attach(options.opportunityExploration === true);
   retained.active = true;
   retainedBySession.set(session, retained);
   return attached;
@@ -224,20 +229,57 @@ class DispatchHost {
     this.#report = report;
   }
 
-  attach(): NativeDispatchAttachment {
+  attach(explore: boolean): NativeDispatchAttachment {
     if (!this.#tools()) throw new Error('Main does not have retained eval and native background task mode');
     const unregister = this.#session.registerSessionChangeCallback(() => this.#stop.abort());
-    const finished = this.#loop().finally(() => {
+    const proof = this.#loop();
+    const stopExploration = explore ? this.#attachExploration() : undefined;
+    if (stopExploration) {
+      if (this.#stop.signal.aborted) void stopExploration();
+      else this.#stop.signal.addEventListener('abort', () => { void stopExploration(); }, { once: true });
+    }
+    const finished = proof.finally(async () => {
       unregister();
       this.#finished = true;
-      this.#retained.active = false;
-      this.#emit({ state: 'detached', reason: this.#pinned() ? 'stopped' : 'owner-changed' });
+      try { await stopExploration?.(); }
+      finally {
+        this.#retained.active = false;
+        this.#emit({ state: 'detached', reason: this.#pinned() ? 'stopped' : 'owner-changed' });
+      }
     });
     const stop = async () => {
       this.#stop.abort();
       await finished;
     };
     return { stop, dispose: stop };
+  }
+
+  #attachExploration(): (() => Promise<void>) | undefined {
+    try {
+      const manager = this.#session.asyncJobManager;
+      if (!manager) throw new Error('Main has no native job manager');
+      return attachNativeExploration({
+        sessionId: this.#retained.sessionId,
+        manager,
+        command: opportunityJournal(this.#root, this.#python),
+        canStart: pending => {
+          if (!this.#canStart() || !this.#tools() || this.#session.asyncJobManager !== manager || manager.atCapacity) return false;
+          const limit = this.#mode.taskLimit(this.#session);
+          if (limit <= 0) return true;
+          let reserved = pending + this.#admissions.size;
+          for (const job of manager.getRunningJobs()) if (job.type === 'task') reserved++;
+          return reserved < limit;
+        },
+        invoke: (params, signal) => {
+          const tools = this.#canStart() && this.#tools();
+          if (!tools || this.#session.asyncJobManager !== manager) throw new Error('owning mode changed after exploration claim');
+          return this.#taskReceipt(tools.task, params, signal);
+        },
+        report: event => this.#emit({ state: 'fault', ...event }),
+      });
+    } catch {
+      this.#emit({ state: 'fault', operation: 'explore-attach' });
+    }
   }
 
   #pinned(): boolean {
@@ -397,6 +439,19 @@ class DispatchHost {
     }
   }
 
+  async #taskReceipt(task: BridgeTool, params: Record<string, unknown>, signal: AbortSignal): Promise<NativeTaskReceipt> {
+    const manager = this.#session.asyncJobManager;
+    const result = object(await task.execute(`pnp-native-task-${randomUUID()}`, params, signal));
+    const info = object(object(result?.details)?.async);
+    if (!result || result.isError === true || info?.type !== 'task' || !matches(info.jobId, NATIVE_ID)) {
+      throw new Error('native invocation did not return a receipt');
+    }
+    const job = manager?.getJob(info.jobId);
+    if (!job || job.id !== info.jobId || job.type !== 'task' || job.ownerId !== this.#mode.main ||
+        !matches(job.agentId, NATIVE_ID)) throw new Error('returned job was not registered to Main');
+    return { job, agent: job.agentId };
+  }
+
   #invoke(task: BridgeTool, binding: Reservation, params: Record<string, unknown>): void {
     // Once invocation is possible, never call task again for this run. Keep the
     // real result handler even past the admission deadline so a late receipt is
@@ -404,19 +459,10 @@ class DispatchHost {
     this.#retained.uncertain.add(binding.run);
     const deadline = new AbortController();
     const cancelWait = new AbortController();
-    const manager = this.#session.asyncJobManager;
     const invoked = (async () => {
       try {
-        const result = object(await task.execute(`pnp-native-task-${randomUUID()}`, params,
-          AbortSignal.any([deadline.signal, this.#stop.signal])));
-        const info = object(object(result?.details)?.async);
-        if (!result || result.isError === true || info?.type !== 'task' || !matches(info.jobId, NATIVE_ID)) {
-          throw new Error('native invocation did not return a receipt');
-        }
-        const job = manager?.getJob(info.jobId);
-        if (!job || job.id !== info.jobId || job.type !== 'task' || job.ownerId !== this.#mode.main ||
-            !matches(job.agentId, NATIVE_ID)) throw new Error('returned job was not registered to Main');
-        const receipt = { ...binding, job: job.id, agent: job.agentId };
+        const { job, agent } = await this.#taskReceipt(task, params, AbortSignal.any([deadline.signal, this.#stop.signal]));
+        const receipt = { ...binding, job: job.id, agent };
         this.#retained.pending.set(binding.run, receipt);
         this.#retained.uncertain.delete(binding.run);
         if (!this.#finished) void this.#record(receipt);

@@ -10,7 +10,8 @@ import { attachNativeDispatch } from './native_dispatch';
 const [root, runtime, python, sessionFile, mode, isolatedSessions] = process.argv.slice(2);
 const profile = process.env.OMP_PROFILE;
 if (!root || !runtime || !python || !sessionFile ||
-    !(mode === 'run' ? profile === 'pnp-live' : (mode === 'run-local' || mode === 'check-local') && profile === '')) {
+    !(mode === 'run' ? profile === 'pnp-live' :
+      (mode === 'run-local' || mode === 'run-local-explore' || mode === 'check-local') && profile === '')) {
   throw new Error('Use ops/native-main.sh with an exact saved Main session.');
 }
 const moduleAt = (name: string) => import(Bun.resolveSync(name, runtime));
@@ -26,6 +27,7 @@ if (sdkVersion !== '19.1.0' || !Number.isSafeInteger(Number(sdkStamp)) || Number
   throw new Error('Native SDK build timestamps must not supersede the pinned Omp supervisor.');
 }
 const isolated = mode === 'run';
+const isolatedLocal = mode === 'run-local-explore';
 const { sessionDirForCwd } = await moduleAt('@oh-my-pi/pi-coding-agent/session/session-paths');
 const sessions = realpathSync(isolated ? isolatedSessions : sessionDirForCwd(root));
 if (dirname(sessionFile) !== sessions) {
@@ -39,7 +41,10 @@ const { createAgentSession } = await moduleAt('@oh-my-pi/pi-coding-agent');
 const { runRootCommand } = await moduleAt('@oh-my-pi/pi-coding-agent/main');
 const { parseArgs } = await moduleAt('@oh-my-pi/pi-coding-agent/cli/args');
 
-const argv = [...(isolated ? ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions'] : []),
+const argv = [...(isolated ? ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions'] :
+                 isolatedLocal ? ['--config', join(root, '.omp/frontier-isolated.yml'), '--no-extensions',
+                                  '--no-skills', '--no-rules', '--no-context-files',
+                                  '--append-system-prompt', join(root, '.omp/AGENTS.md')] : []),
   '--session-dir', sessions, '--resume', sessionFile];
 await runRootCommand(parseArgs(argv), argv, {
   async createAgentSession(options: CreateAgentSessionOptions) {
@@ -68,7 +73,8 @@ await runRootCommand(parseArgs(argv), argv, {
           return;
         }
         try {
-          active = await attachNativeDispatch(session, { root, runtime, python, sessionFile, report: event => {
+          active = await attachNativeDispatch(session, { root, runtime, python, sessionFile,
+            opportunityExploration: isolatedLocal, report: event => {
             report(event, failed);
             if (event.state === 'fault') warn(`Native dispatch ${event.operation} needs review${event.gap ? `: ${event.gap}` : ''}.`);
           } });
@@ -81,7 +87,7 @@ await runRootCommand(parseArgs(argv), argv, {
       pi.on('session_shutdown', async () => { await active?.stop(); });
     };
     const built = await createAgentSession({ ...options,
-      ...(isolated ? { enableMCP: false, disableExtensionDiscovery: true } : {}),
+      ...(isolated || isolatedLocal ? { enableMCP: false, disableExtensionDiscovery: true } : {}),
       topLevelExtensions: [...(options.topLevelExtensions ?? []), owner] });
     session = built.session;
     routeChanged = Boolean(built.modelFallbackMessage);
