@@ -366,8 +366,19 @@ def brief(args):
                      "Continue without it if unavailable or unindexed; never "
                      "delay proof work for a lookup or summarizer, or request a new summary. When delegating, give "
                      "specialists only the relevant reviewed excerpt with its provenance, first premise and scope "
-                     "limits by default, not the lookup tool.",
-                     "## Return condition",
+                     "limits by default, not the lookup tool."])
+    if not present and gap.get("level") in ("hard", "open"):
+        sections.extend([
+            "## Hard/open proof effort",
+            "Work the exact posted theorem. Identify the first unproved premise and carry out a concrete proof attempt "
+            "or discriminating check: a pinned Lean lemma, an exact witness replay, or a bounded counterexample test. "
+            "If the result exposes a feasible distinct branch, pursue it. Reading neighboring proofs or hitting a timeout "
+            "does not settle the claim. On a reoffer, start from the first untested case.",
+            "After scoping, consider specialists for independent questions and integrate their evidence yourself. Record "
+            "what you tried, its limits and the next exact check in `work.md`. Finish promptly on a grounded decision; "
+            "there is no time quota. Stop on lease loss or confirmed settlement.",
+        ])
+    sections.extend(["## Return condition",
                      "The proof lead owns this run's private `work.md` after dispatch: record your actual omp job ID, "
                      "current phase, evidence links, next check, and actual completion or loss. Specialists do not edit it. "
                      "Do not put credentials, binding tokens, or lease UUIDs in the note. All other work belongs in assigned "
