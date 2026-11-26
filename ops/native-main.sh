@@ -10,7 +10,7 @@ engine=$state/runtime/omp/lib/omp/omp
 runtime=$work/native-runtime
 pin=a7135b8f31826c878734388b648f52bed8da436e
 
-if [[ ${1:-} == run-local ]]; then
+if [[ ${1:-} == run-local || ${1:-} == check-local ]]; then
     omp=$(realpath -e "$(command -v omp)") || exit 1
     engine=${omp%/bin/omp}/lib/omp/omp
 fi
@@ -62,23 +62,26 @@ case ${1:-} in
         trap - EXIT
         printf 'Pinned native main SDK prepared: %s\n' "$runtime"
         ;;
-    run|run-local)
-        [[ $# == 2 ]] || fail 'run needs the exact saved Main session file'
+    run|run-local|check-local)
+        [[ $# == 2 ]] || fail 'expected the exact saved Main session file'
         [[ -f $work/authority.json && ! -L $work/authority.json ]] || fail 'no live desk authority; do not start the live owner'
         [[ -d $runtime/node_modules/@oh-my-pi/pi-coding-agent ]] || fail 'prepare the pinned SDK first'
-        profile=pnp-live
-        if [[ $1 == run-local ]]; then
-            profile=
-            sessions=$(realpath -e "$HOME/.omp/agent/sessions/${root//\//-}") || fail 'stock project session directory not found'
-        else
+        profile=
+        sessions=
+        if [[ $1 == run ]]; then
+            profile=pnp-live
             sessions=$(realpath -e "$state/sessions-live") || fail 'live session directory not installed'
         fi
         session=$(realpath -e "$2") || fail 'saved Main session is missing'
-        [[ $session == "$sessions/"*.jsonl && ${session%/*} == "$sessions" && -f $session && -O $session && ! -L $2 ]] ||
-            fail 'expected an owner-held JSONL directly inside the selected session directory'
+        [[ $session == *.jsonl && -f $session && -O $session && ! -L $2 ]] ||
+            fail 'expected an owner-held saved Main JSONL'
         cd -- "$root"
-        exec flock --nonblock --close "$work/native-dispatch.owner.lock" env "OMP_PROFILE=$profile" BUN_BE_BUN=1 \
-            "$engine" run "$root/ops/native-main.ts" "$root" "$runtime" "$python" "$sessions" "$session"
+        args=("$engine" run "$root/ops/native-main.ts" "$root" "$runtime" "$python" "$session" "$1" "$sessions")
+        if [[ $1 == check-local ]]; then
+            exec env OMP_PROFILE= BUN_BE_BUN=1 "${args[@]}"
+        fi
+        exec flock --nonblock --close "$work/native-dispatch.owner.lock" \
+            env "OMP_PROFILE=$profile" BUN_BE_BUN=1 "${args[@]}"
         ;;
-    *) fail 'expected prepare, run SESSION_FILE, or run-local SESSION_FILE' ;;
+    *) fail 'expected prepare, run SESSION_FILE, run-local SESSION_FILE, or check-local SESSION_FILE' ;;
 esac

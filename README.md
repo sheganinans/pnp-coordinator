@@ -75,7 +75,7 @@ The native host observes the sweep's local status, mounts the exact completion t
 
 Manual launch and this native host are mutually exclusive. Stop the native terminal and reconcile outstanding claims and leads before starting a stock Main fallback; do not use the manual waiter merely because a native event is delayed. Keep the same one scheduler, one preparation sweep and one lifecycle runner.
 
-On the laptop, use `bash ops/native-main.sh run-local "$SESSION_FILE"` after closing stock Main. This keeps the default Omp profile and loads the transcript in place from its original project session directory. It does not use the EC2 profile or move auth, history, or desk state. Disarm first and let active leads and uncertain writes drain; leave the supervised scheduler, sweep and lifecycle runner in place. Verify the native attachment before rearming. If startup fails, keep intake paused until either the native owner or the exclusive stock fallback is restored.
+On the laptop, first run `bash ops/native-main.sh check-local "$SESSION_FILE"` while stock Main is still open. This read-only check uses Omp's own project session directory mapping and does not open the transcript. Then disarm, drain active leads and uncertain writes, and close stock Main. Open the same file with `bash ops/native-main.sh run-local "$SESSION_FILE"` in the terminal you want to keep. It uses the default profile and does not move auth, history, or desk state. Preserve the supervised scheduler, sweep and lifecycle runner across the switch. Verify the new `attached` event and live services before rearming. If startup fails, leave intake paused until either the native owner or the exclusive stock fallback is restored.
 
 ## Proof environment
 

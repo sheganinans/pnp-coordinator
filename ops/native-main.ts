@@ -1,15 +1,16 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AgentSession, CreateAgentSessionOptions, ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { attachNativeDispatch } from './native_dispatch';
 
 // native-main.sh pins the SDK/engine, exact transcript, profile and exclusive
 // owner lock. This uses the stock CLI's existing TUI factory, not a second UI
 // or a second writer on the same transcript.
-const [root, runtime, python, sessions, sessionFile] = process.argv.slice(2);
+const [root, runtime, python, sessionFile, mode, isolatedSessions] = process.argv.slice(2);
 const profile = process.env.OMP_PROFILE;
-if (!root || !runtime || !python || !sessions || !sessionFile || (profile !== 'pnp-live' && profile !== '')) {
+if (!root || !runtime || !python || !sessionFile ||
+    !(mode === 'run' ? profile === 'pnp-live' : (mode === 'run-local' || mode === 'check-local') && profile === '')) {
   throw new Error('Use ops/native-main.sh with an exact saved Main session.');
 }
 const moduleAt = (name: string) => import(Bun.resolveSync(name, runtime));
@@ -24,11 +25,20 @@ const [sdkVersion, sdkStamp] = daemonBuildId().split('+');
 if (sdkVersion !== '19.1.0' || !Number.isSafeInteger(Number(sdkStamp)) || Number(sdkStamp) > stockStamp) {
   throw new Error('Native SDK build timestamps must not supersede the pinned Omp supervisor.');
 }
+const isolated = mode === 'run';
+const { sessionDirForCwd } = await moduleAt('@oh-my-pi/pi-coding-agent/session/session-paths');
+const sessions = realpathSync(isolated ? isolatedSessions : sessionDirForCwd(root));
+if (dirname(sessionFile) !== sessions) {
+  throw new Error('Saved Main transcript is not in the selected project session directory.');
+}
+if (mode === 'check-local') {
+  console.log(`Native launcher preflight passed for ${sessionFile}`);
+  process.exit(0);
+}
 const { createAgentSession } = await moduleAt('@oh-my-pi/pi-coding-agent');
 const { runRootCommand } = await moduleAt('@oh-my-pi/pi-coding-agent/main');
 const { parseArgs } = await moduleAt('@oh-my-pi/pi-coding-agent/cli/args');
 
-const isolated = profile === 'pnp-live';
 const argv = [...(isolated ? ['--config', join(root, 'ops/ec2-isolated.yml'), '--no-extensions'] : []),
   '--session-dir', sessions, '--resume', sessionFile];
 await runRootCommand(parseArgs(argv), argv, {
