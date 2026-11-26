@@ -50,6 +50,31 @@ The second `inspect` must say `archive: verified`. `.workdir/retirement/` contai
 - Fetch before dispatch and again before publication with `bash proof.sh fetch`. Branch new work from the returned SHA, not the verifier's `HEAD`. Keep each active worktree on its recorded pin until an explicit recheck. Accepted proof additions improve examples and reveal settled steps without invalidating a check. Changes to the checker, Lean sources outside `Outside`, the build tools or runtime pins require reconciliation; never use a worker-modified checker or change shared Mathlib to fix a candidate.
 - `bash proof.sh verifier SHA` rotates a clean trusted checkout to an exact accepted SHA and warms `checklemma` and `PEqualNP.Defs`. Do this between checks and wrapper builds, not for each proof-only commit. On NixOS it patches a private executable copy. If runtime pins differ, rotation stops before moving the checkout; if warming fails after moving it, resolve the fault before accepting another check. Five leases need not mean five Lean builds. Standalone solvers bypass the build queue; bound time and memory explicitly. A killed or timed-out probe gives no exclusion.
 
+### Shared search tools
+
+Proof leads and their specialists are authorized to use the optional local tools from their scratch directories without asking Main. Each new brief includes the absolute `SAT_BIN` path. Setup is Main-owned and never runs during grant preparation, dispatch, or the trusted checker. If missing, continue without it; do not install packages per grant or write into the shared environment.
+
+Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
+
+```sh
+SAT_ENV="$PWD/.workdir/search-tools/pysat-1.9.dev25"
+uv venv --python "$(command -v python3)" "$SAT_ENV"
+RAYON_NUM_THREADS=1 UV_CONCURRENT_INSTALLS=1 uv pip sync --python "$SAT_ENV/bin/python" \
+  --only-binary :all: <(printf '%s\n' 'python-sat==1.9.dev25' 'six==1.17.0')
+ln -s ../../../runtime/elan/toolchains/leanprover--lean4---v4.36.0/bin/cadical "$SAT_ENV/bin/cadical"
+```
+
+Use Bash for setup; `uv --offline pip sync` also works if the pinned wheels are cached. Do not sync or replace a published environment while jobs may be using it.
+
+Example from assigned scratch, using `SAT_BIN` from the brief:
+
+```sh
+timeout 60s prlimit --as=268435456: --fsize=67108864: -- "$SAT_BIN/cadical" input.cnf
+"$SAT_BIN/python" -c 'from importlib.metadata import version; print(version("python-sat"))'
+```
+
+Apply the same bounds when running a PySAT script. Choose limits within the inherited hard limits (`ulimit -Hv` for virtual memory in KiB); the example allows 256 MiB of memory and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
+
 ## Launching the scheduler
 
 For an authorized replacement or new live session, start one named omp `bash` service from the coordinator root. Use these launch fields:
