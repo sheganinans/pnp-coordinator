@@ -74,7 +74,7 @@ await runRootCommand(parseArgs(argv), argv, {
         }
         try {
           active = await attachNativeDispatch(session, { root, runtime, python, sessionFile,
-            opportunityExploration: isolatedLocal, report: event => {
+            opportunityExploration: isolated || isolatedLocal, report: event => {
             report(event, failed);
             if (event.state === 'fault') warn(`Native dispatch ${event.operation} needs review${event.gap ? `: ${event.gap}` : ''}.`);
           } });
