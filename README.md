@@ -253,7 +253,7 @@ If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` 
 
 ### Measuring throughput
 
-The primary outcome is our exact proof PRs accepted upstream per hour. Count verified accepted merges in the observation window, using the exact PR head, path and blob; keep confirmed submissions, grant volume, and agent occupancy as diagnostics. Compare multiple windows before attributing changes to a tool, policy, or proof method.
+The goal is to reach a complete proof of P vs NP as quickly as possible. Prioritize exact proofs that close gaps, unlock dependent steps, or make a checked method reusable. Use accepted proof PRs per hour to measure progress; points are secondary. Count verified accepted merges in the observation window by exact PR head, path and blob. Treat confirmed submissions, grant volume, and agent occupancy as diagnostics. Compare multiple windows before attributing changes to a tool, policy, or proof method.
 
 Use `python3 throughput.py --hours 6` for complete-candidate and confirmed-PR conversion, desk round trips, and phase wall times. Compare windows with similar assignment mix and separate reoffers (grants minus distinct gaps). Report sample counts: absent timestamps are not zero, dispatch acknowledgment is not the exact lead start, and PR confirmation is not upstream acceptance. Older revisions may have candidate-to-ready time but no separate queue or checker records.
 
