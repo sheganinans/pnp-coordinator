@@ -558,6 +558,35 @@ class DeskCommands(unittest.TestCase):
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
+    def test_hard_timeout_requires_exact_reconciliation_not_quarantine(self):
+        base = self.now
+        params = {"handle": desk.HANDLE}
+        self.run_schedule(
+            ordinary_only=False, jumps=[base + 15, base + 30, base + 45],
+            requests=[
+                (base, "next", params, reply({"gap": None, "retry_after_s": 300})),
+                (base + 15, "next", params | {"hard": "1"}, TimeoutError()),
+            ],
+        )
+        state = self.status()
+        item, = state["pending"]
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertFalse(state.get("quarantined_intake"))
+        self.now += desk.REQUEST_TIMEOUT
+        self.cmd("quarantine-next", item["id"], code=2)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_unclassified_legacy_timeout_cannot_enter_quarantine(self):
+        rid = "1" * 24
+        with desk.writer(self.work) as db, db:
+            db.execute("INSERT INTO request(id,action,sent,floor) VALUES (?,'next',?,?)",
+                       (rid, self.now, self.now))
+        self.now += desk.REQUEST_TIMEOUT
+        self.cmd("quarantine-next", rid, code=2)
+        state = self.status()
+        self.assertFalse(state.get("quarantined_intake"))
+        self.assertEqual([row["id"] for row in state["pending"]], [rid])
+
     def test_named_replaces_the_next_ordinary_slot_and_binds_only_its_generation(self):
         _, git = self.named_proof_repo()
         start = self.now
@@ -1162,6 +1191,9 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600, None, None])
         self.assertIn("L-meta-4", state["undispatched"])
         self.assertIn("L-meta-5", state["undispatched"])
+        with self.assertRaisesRegex(desk.DeskError, "blocked by a quarantined ordinary request"):
+            desk.queue_named(self.work, "L-meta-6", self.named_review(), self.now)
+        self.assertEqual(desk.named_history(self.work), [])
 
     def test_second_unanswered_next_fences_intake_and_manual_next_cannot_bypass_quarantine(self):
         start = self.now

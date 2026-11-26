@@ -164,6 +164,9 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
+CREATE TABLE IF NOT EXISTS request_intake (
+    request TEXT PRIMARY KEY REFERENCES request(id),
+    mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -277,6 +280,7 @@ def queue_named(work: Path, gap: str, review: dict, now: float) -> int:
     review_json = json.dumps(review, sort_keys=True)
     with _local_writer(work, create=True) as db:
         require(not _latched_stop(db), _STOPPED)
+        require(not _quarantine_rows(db), "named intake is blocked by a quarantined ordinary request")
         require(not db.execute("SELECT 1 FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone(),
                 "named intake gap is already held")
         require(not db.execute(
@@ -415,8 +419,11 @@ def _blocking_pending(db, quarantine=()):
 
 def _quarantine_next(db, rid, now):
     """Reserve one possible grant; leave the original request pending for recovery."""
-    pending = db.execute("SELECT id,action,gap,lease,status,received FROM request WHERE outcome IS NULL").fetchall()
-    if len(pending) != 1 or tuple(pending[0]) != (rid, "next", None, None, None, None):
+    pending = db.execute(
+        "SELECT r.id,r.action,r.gap,r.lease,r.status,r.received,i.mode "
+        "FROM request r LEFT JOIN request_intake i ON i.request=r.id WHERE r.outcome IS NULL"
+    ).fetchall()
+    if len(pending) != 1 or tuple(pending[0]) != (rid, "next", None, None, None, None, "ordinary"):
         return False
     db.execute("INSERT OR IGNORE INTO intake_quarantine VALUES (?,?)", (rid, now))
     return True
@@ -797,6 +804,9 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
                 gap = params["gap"] = intent["gap"]
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
+        if action == "next":
+            intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
+            db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
         # Transfer intent to the pending request atomically; recovery, not the
         # queue, owns it from here, even if the process dies before sending.
         if action == "release":
@@ -807,7 +817,7 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
     try:
         reply = transport(action, params)
     except (OSError, http.client.HTTPException):
-        if scheduled and action == "next" and gap is None:
+        if scheduled and action == "next" and intake_mode == "ordinary":
             with db:
                 quarantined = _quarantine_next(db, rid, clock())
             if quarantined:
@@ -1227,7 +1237,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                         row = db.execute("SELECT sent FROM request WHERE id=?", (args.request,)).fetchone()
                         require(row is not None and now >= row[0] + REQUEST_TIMEOUT
                                 and _quarantine_next(db, args.request, now),
-                                "need a single ended unqualified next with no response")
+                                "need a single ended request recorded as unqualified ordinary next with no response")
                     code, message = 0, "reserved one intake slot; request remains pending"
                 elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
