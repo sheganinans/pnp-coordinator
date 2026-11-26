@@ -1,0 +1,26 @@
+[Unit]
+Description=PNP organizational Project Lead Omp terminal
+After=network-online.target pnp-lead-gateway.service
+Wants=network-online.target pnp-lead-gateway.service
+
+[Service]
+Type=forking
+User=pnp-lead
+Group=pnp-lead
+RuntimeDirectory=pnp-project-lead
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/pnp-lead/workspace
+Environment=PATH=/run/current-system/sw/bin
+EnvironmentFile=/etc/pnp-coordination/lead-model.env
+ExecStart=/usr/local/lib/pnp-coordination/project-lead.sh start
+ExecStop=-/usr/local/lib/pnp-coordination/runtime/tmux/bin/tmux -S /run/pnp-project-lead/tmux kill-server
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+Nice=8
+CPUWeight=25
+IOWeight=25
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

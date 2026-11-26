@@ -1,0 +1,13 @@
+startup:
+  setupWizard: false
+  checkUpdate: false
+compaction:
+  enabled: true
+  methodOrder: [soft]
+contextPromotion:
+  enabled: false
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:high
+  web: openai-codex/gpt-5.6-luna
+task:
+  maxRecursionDepth: 2

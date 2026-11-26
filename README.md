@@ -86,6 +86,27 @@ For a planned Main restart with active leads, use `python3 desk.py drain` instea
 
 `run-local-explore "$SESSION_FILE"` resumes that same laptop transcript in the isolated native mode for method scouts and helper execution. It keeps the default profile, Omp model route, history and repo guidance, and disables ambient MCP, extensions, skills and context discovery. Verify the effective [scout](.omp/agents/opportunity-explorer.md) and [helper](.omp/agents/opportunity-helper.md) roles on the same pinned SDK, then switch only after a coordinated drain. Do not reopen the live transcript in a parallel process. Plain `run-local` runs neither opportunity lane.
 
+### EC2 Project Lead and Proof Ops
+
+Project Lead owns priorities, independent research on reusable methods and escalated project decisions. The native live terminal is **Proof Ops**: it retains exclusive desk, lease, checker, PR and dispatch authority. The organizational reporting line is not a process dependency, approval gate or authority transfer. Neither session resumes the other's transcript.
+
+The root-installed coordination bundle is `/usr/local/lib/pnp-coordination/`, sourced from `ops/coord_mail.py`, `ops/project-lead*`, `ops/pnp-lead-*.service`, `ops/pnp-project-lead.service` and the EC2 isolation configuration. `pnp-project-lead.service` is a distinct tmux terminal under the `pnp-lead` system account. Its home, workspace and exact saved session live under `/var/lib/pnp-lead/`. Pin the first verified JSONL by writing its basename to `/var/lib/pnp-lead/resume-session` before restarting. Startup refuses to guess if previous history exists. Resume reviews pending mail and rearms its waiter. Attach as the operator from the laptop without starting another session:
+
+```sh
+ssh -tt -F .workdir/ec2/ssh_config pnp-ec2-admin \
+  'TERM=xterm-256color runuser -u pnp-lead -- /usr/local/lib/pnp-coordination/runtime/tmux/bin/tmux -S /run/pnp-project-lead/tmux attach -t pnp-project-lead'
+```
+
+On this NixOS host, register the Lead for boot with a link from `/usr/local/lib/systemd/system/multi-user.target.wants/pnp-project-lead.service` to `../pnp-project-lead.service`; `/etc/systemd/system` is read-only. Reload PID 1 and verify the target dependency. Check tmux `pane_dead` as well as systemd state: the pane is retained for diagnostics on exit, so a live tmux server alone is not a live Lead.
+
+The Lead profile contains no OAuth, desk or publication credentials. The two model services run as `ace` and bind only to loopback: the vault reads the existing live Codex store in place, and the gateway gives Lead a separate scoped token for Sol and Luna. Never give the Lead the vault bearer. Keep `/etc/pnp-coordination/lead-model.env` root-only and grant `ace` read access to the client *hash* allowlist. Do not export or duplicate OAuth refresh tokens. The services are Lead dependencies only. Stop `pnp-project-lead`, then `pnp-lead-gateway` and `pnp-lead-vault` to pause the Lead layer; preserve mail and its session. Never restart Proof Ops to recover a Lead fault.
+
+The mailbox root and its parent under `/var/lib/pnp-coordination/` are root-owned with read/traverse ACLs for `ace` and `pnp-lead` only. `mailbox/ops/` belongs to `ace` and `mailbox/lead/` to `pnp-lead`; the peer can read, not write. The CLI publishes complete records atomically and refuses to repurpose an ID. Both recipients validate evidence and exercise their own authority; a peer message never authorizes a desk mutation or proof acceptance.
+
+Use `python3 /usr/local/lib/pnp-coordination/coord_mail.py ROLE`, with `ROLE=lead` in Project Lead or `ROLE=ops` in Proof Ops. `send ID KIND 'summary' --ref 'pinned source or durable decision reference' --action 'requested action or none'` persists an immutable record; `--reply-to PEER-ID` links a reply. Reuse the original ID on an exact retry. Send priorities, checked findings and decisions to Ops; send material accepted outcomes, persistent blockers and escalations to Lead. Include the first premise to check for transferred findings. No routine lease traffic, raw proof receipts, secrets, or executable instructions in either direction.
+
+On startup or compaction, inspect `inbox` and actual jobs. `read ID` retrieves one incoming record; `ack ID 'decision or linked durable next action'` records review. Ack is not an assertion of execution or proof acceptance. Before starting a consequential action, reconcile by message ID against durable work notes; never replay an ambiguous action. Keep one async bash job on `ROLE wait` (`timeout: 0`, no `notify`); it returns IDs on incoming pending mail and Omp wakes on job completion. The recipient handles the wake, records its decision and rearms before unrelated work. If the wake is missed, `inbox` still finds unacknowledged IDs. Waiter failure, absence or mail backlog never gates Proof Ops. Do not interpose the Lead between native dispatch and proof workers.
+
 ## Proof environment
 
 - `.workdir/proofs` is the trusted upstream snapshot. `bash proof.sh prepare` seeds a missing checkout from public upstream or a specified local source and ref. The one-time migration commands are `python3 runtime.py plan DONOR` and `python3 runtime.py import DONOR`. Once installed, the donor is not consulted. Preserve both `.workdir/runtime` and its `runtime-install.*` target, including the registered Nix GC roots. Re-register Nix roots if restoring to a different path/machine.

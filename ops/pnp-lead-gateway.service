@@ -1,0 +1,13 @@
+[Unit]
+Description=PNP Project Lead scoped loopback model gateway
+Requires=pnp-lead-vault.service
+After=pnp-lead-vault.service
+
+[Service]
+User=ace
+Environment=PATH=/run/current-system/sw/bin
+ExecStart=/usr/local/lib/pnp-coordination/project-lead-auth.sh gateway
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+UMask=0077

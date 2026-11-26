@@ -1,0 +1,11 @@
+[Unit]
+Description=PNP Project Lead local model credential vault
+
+[Service]
+User=ace
+Environment=PATH=/run/current-system/sw/bin
+ExecStart=/usr/local/lib/pnp-coordination/project-lead-auth.sh broker
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+UMask=0077
