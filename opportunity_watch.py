@@ -133,9 +133,9 @@ def _queue(work, root, observed, route, target, review, clock):
     return {**result, 'review': review_id}
 
 
-def triage(work, root, *, admit, clock=time.time):
+def triage(work, root, *, admit, clock=time.time, board_sha256=None):
     now = clock()
-    ranking = opportunities._rank(work, root, limit=32)
+    ranking = opportunities._rank(work, root, limit=32, board_sha256=board_sha256)
     ranked = [row for row in ranking['observations'] if _fresh(row['observed_at'], now, _MAX_BOARD_AGE)]
     if not ranked:
         return {'state': 'no-fresh-ranked-board'}
@@ -191,17 +191,19 @@ def _inbox(root, limit, gap):
 def _watch(work, root, admit):
     print('opportunity watcher ready', flush=True)
     board_at = 0.0
+    board_sha256 = None
     while True:
         if time.monotonic() >= board_at:
             board_at = time.monotonic() + _BOARD_INTERVAL
             try:
                 result = source.capture_board(root)
+                board_sha256 = result['board_sha256']
                 archive_count = opportunities.archive.sync_leases(work, root)
                 print('opportunity board ' + frontier.encode({**result, 'new_frozen': archive_count}), flush=True)
             except _ERRORS as exc:
                 print('opportunity source unavailable ' + type(exc).__name__, flush=True)
         try:
-            result = triage(work, root, admit=admit)
+            result = triage(work, root, admit=admit, board_sha256=board_sha256)
             print('opportunity ' + frontier.encode(result), flush=True)
         except _ERRORS as exc:
             print('opportunity review unavailable ' + type(exc).__name__, flush=True)
@@ -232,9 +234,9 @@ def main(argv=None, *, work=desk.WORK):
                 if args.command == 'watch':
                     _watch(work, root, args.admit)
                 else:
-                    print(frontier.encode({'board': source.capture_board(root),
-                                           'new_frozen': opportunities.archive.sync_leases(work, root),
-                                           'review': triage(work, root, admit=False)}))
+                    board = source.capture_board(root)
+                    print(frontier.encode({'board': board, 'new_frozen': opportunities.archive.sync_leases(work, root),
+                                           'review': triage(work, root, admit=False, board_sha256=board['board_sha256'])}))
         return 0
     except _ERRORS as exc:
         p.exit(2, f'opportunity watch: {type(exc).__name__}; inspect source or state\n')

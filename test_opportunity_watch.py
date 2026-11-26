@@ -62,26 +62,34 @@ class OpportunityLoop(unittest.TestCase):
             board = work / 'board.json'
             board.write_text(json.dumps({'updated_at': iso, 'open_gaps': 1, 'gaps': [
                 {'id': target_id, 'kind': 'prove', 'level': 'open', 'points': 950, 'offerable': True}]}))
-            archive.import_board(root, board)
+            first_board = archive.import_board(root, board)
+            tied = json.loads(board.read_bytes())
+            tied['gaps'][0]['points'] = 800
+            board.write_text(json.dumps(tied))
+            other_board = archive.import_board(root, board)
+            self.assertNotEqual(first_board['board_sha256'], other_board['board_sha256'])
+            self.assertEqual(archive.shortlist(root), [])
+            capture = {'board_sha256': first_board['board_sha256']}
             target = {'id': target_id, 'file': 'lean/PEqualNP/Outside/L_pcx_120.lean', 'module': 'PEqualNP.Outside.L_pcx_120',
                       'statement': proposition, 'imports': ['PEqualNP.Defs'], 'kind': 'check',
                       'offerable': True, 'observed_at': iso, 'settled': False}
             with patch.object(opportunity.source, 'fetch_target', return_value=target), patch.object(
                     desk.upstream, 'refresh', side_effect=desk.upstream.accepted), patch.object(
                     desk.upstream, 'terminal_step', return_value=False):
-                passive = opportunity.triage(work, root, admit=True, clock=clock)
+                passive = opportunity.triage(work, root, admit=True, clock=clock, **capture)
                 self.assertEqual(passive['state'], 'ready-intake-fenced')
                 self.assertEqual(desk.named_history(work), [])
                 self.assertEqual(desk.main(['arm'], work=work, clock=clock), 0)
-                ready = opportunity.triage(work, root, admit=True, clock=clock)
+                ready = opportunity.triage(work, root, admit=True, clock=clock, **capture)
                 self.assertEqual(ready['state'], 'queued')
                 self.assertEqual(ready['review'], passive['review'])
                 intent, = desk.named_history(work)
                 self.assertEqual(intent['review']['target'], desk.target_binding(target))
-                self.assertEqual(opportunity.triage(work, root, admit=True, clock=clock)['state'], 'checked-transfer')
+                self.assertEqual(opportunity.triage(work, root, admit=True, clock=clock, **capture)['state'], 'checked-transfer')
                 self.assertEqual(len(desk.named_history(work)), 1)
             reviews = opportunity._inbox(root, 8, target_id)['reviews']
             self.assertEqual(len(reviews), 3)
             recorded = next(r for r in reviews if r['id'] == ready['review'])
             self.assertEqual(recorded['route']['blob'], blob)
+            self.assertEqual(recorded['listed_points'], 950)
             self.assertEqual(recorded['intent'], intent['id'])

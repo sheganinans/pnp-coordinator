@@ -259,19 +259,24 @@ def history(root, gap, limit=16, before=None) -> list[dict]:
                                                      (*args, limit))]
 
 
-def shortlist(root, limit=16) -> list[dict]:
-    """Return priced ordinary offers from the latest unambiguous capture, not live offers."""
+def shortlist(root, limit=16, *, board_sha256=None) -> list[dict]:
+    """Return priced ordinary offers at an exact capture, or the latest unambiguous one."""
     limit = _limit(limit)
+    if board_sha256 is not None:
+        board_sha256 = _version(board_sha256)
     with _reader(root) as db:
         if db is None:
             return []
-        # Only a complete capture determines coverage. No older row may fill an omission.
-        # Equally recent differing captures have no authoritative order; fail closed.
-        rows = db.execute(f"""SELECT * FROM desk_opportunity WHERE {ORDINARY} AND board_sha256=(
-            SELECT min(board_sha256) FROM desk_board_capture
-            WHERE observed_at=(SELECT max(observed_at) FROM desk_board_capture)
-            HAVING count(*)=1
-        ) ORDER BY points DESC,gap LIMIT ?""", (limit,))
+        if board_sha256 is None:
+            # Equally recent differing captures have no authoritative order; fail closed.
+            board = db.execute("""SELECT min(board_sha256) FROM desk_board_capture
+                WHERE observed_at=(SELECT max(observed_at) FROM desk_board_capture)
+                HAVING count(*)=1""").fetchone()
+            if board is None:
+                return []
+            board_sha256 = board[0]
+        rows = db.execute(f"""SELECT * FROM desk_opportunity WHERE {ORDINARY} AND board_sha256=?
+                               ORDER BY points DESC,gap LIMIT ?""", (board_sha256, limit))
         return [_read_row(row) for row in rows]
 
 

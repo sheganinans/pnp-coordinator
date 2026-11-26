@@ -96,8 +96,8 @@ def _nominate(work, root, version, note, premise, clock, *, binding=None, expect
     return {'gap': gap, 'state': 'queued', 'intent': intent}
 
 
-def _rank(work, root, limit):
-    observed = archive.shortlist(root, limit=archive.MAX_ROWS)
+def _rank(work, root, limit, *, board_sha256=None):
+    observed = archive.shortlist(root, limit=archive.MAX_ROWS, board_sha256=board_sha256)
     accepted = upstream.accepted(work)
     if accepted is None or accepted.stopped:
         return {'state': 'accepted pin unavailable or STOP', 'observations': []}
@@ -106,7 +106,7 @@ def _rank(work, root, limit):
     with frontier.journal(root) as db:
         terminal = ({row[0] for row in db.execute("SELECT DISTINCT gap FROM desk_settlement WHERE source='desk-terminal'")}
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='desk_settlement'").fetchone() else set())
-    return {'proof_pin': accepted.sha, 'source': 'latest archived public board; not current availability',
+    return {'proof_pin': accepted.sha, 'source': 'archived public board; not current availability',
             'observations': [row for row in observed if paths[row['gap']] not in proofs and row['gap'] not in terminal][:limit]}
 
 
