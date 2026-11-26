@@ -21,6 +21,13 @@ or an unrelated grant is not evidence. Always beat again just before submission.
 A usable saved response always wins over external evidence; a recovered grant
 is held, not discarded. If an original reply names a lease and gap, a corrected
 grant or a confirmation of inactivity must identify that same pair.
+
+After a fully received Cloudflare Worker 1101 response to next, `recover REQUEST
+--board PRIVATE.json` can attest that we hold nothing now, not that the request
+had no effect. Save the full, fresh /desk/board JSON and its response headers;
+the operator authenticates the source. The snapshot must postdate the failed
+response and account for every reported gap and holder. The ledger must have
+no open leases or other pending requests. This is not recovery for timeouts.
 """
 
 import argparse
@@ -29,6 +36,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import fcntl
+from hashlib import sha256
 import http.client
 import json
 import math
@@ -96,12 +104,16 @@ def number(value):
     return type(value) in (float, int) and 0 <= value <= sys.float_info.max
 
 
-def private_json(path):
+def _private_bytes(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         info = os.fstat(f.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and not info.st_mode & 0o077, "expected an owner-only regular evidence/authority file")
-        data = json.load(f)
+        return f.read()
+
+
+def private_json(path):
+    data = json.loads(_private_bytes(path))
     require(isinstance(data, dict), "expected a JSON object")
     return data
 
@@ -543,6 +555,48 @@ def dispatch(db, args, a, clock, transport):
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
 
+def _recover_empty_holding(db, req, path, now):
+    require(req["action"] == "next" and req["status"] == 500 and req["received"] is not None
+            and req["body"] == b"error code: 1101\n", "board recovery requires a captured Worker 1101 next reply")
+    require(not held(db) and not db.execute(
+        "SELECT 1 FROM request WHERE outcome IS NULL AND id!=?", (req["id"],)
+    ).fetchone(), "board recovery requires no open leases or other pending requests")
+    raw = _private_bytes(path)
+    board = json.loads(raw)
+    require(isinstance(board, dict), "expected a board object")
+    try:
+        updated = datetime.fromisoformat(board["updated_at"])
+        require(updated.tzinfo is not None and req["received"] < updated.timestamp() <= now,
+                "board must postdate the failed response")
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        raise DeskError("invalid board timestamp") from None
+    gaps, open_gaps, held_now = (board.get(key) for key in ("gaps", "open_gaps", "held_now"))
+    require(isinstance(gaps, list) and type(open_gaps) is int and len(gaps) == open_gaps
+            and type(held_now) is int, "incomplete desk board")
+    seen = set()
+    counted = 0
+    for row in gaps:
+        require(isinstance(row, dict) and valid_gap(row.get("id")) and row["id"] not in seen,
+                "invalid or duplicate board gap")
+        seen.add(row["id"])
+        count, holders = row.get("held"), row.get("holders")
+        require(type(count) is int and isinstance(holders, list) and len(holders) == count,
+                "incomplete board holder list")
+        for holder in holders:
+            name = holder.get("handle") if isinstance(holder, dict) else None
+            require(isinstance(name, str) and name and name == name.strip(), "unnamed board holder")
+            require(name.casefold() != HANDLE.casefold(), "board still reports a holding for this handle")
+        counted += count
+    require(counted == held_now, "board holder total does not reconcile")
+    evidence = {"source": "https://pequalnp.com/desk/board", "handle": HANDLE, "path": str(path.resolve()),
+                "sha256": sha256(raw).hexdigest(), "updated_at": board["updated_at"],
+                "open_gaps": open_gaps, "held_now": held_now}
+    with db:
+        db.execute("UPDATE request SET outcome='empty_holding',evidence=? WHERE id=?",
+                   (json.dumps(evidence), req["id"]))
+    return 0, "reconciled: empty_holding"
+
+
 def recover(db, args, a, now):
     req = db.execute("SELECT * FROM request WHERE id=? AND outcome IS NULL", (args.request,)).fetchone()
     require(req is not None, "unknown or already reconciled request")
@@ -550,8 +604,10 @@ def recover(db, args, a, now):
         try:
             return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now)
         except DeskError:
-            if args.evidence is None:
+            if args.evidence is None and args.board is None:
                 raise
+    if args.board is not None:
+        return _recover_empty_holding(db, req, args.board, now)
     require(args.evidence is not None, "no usable captured reply; need --evidence (see recover --help)")
     data = private_json(args.evidence)
     require(all(k in data and data[k] == req[k] for k in ("action", "gap", "lease"))
@@ -798,7 +854,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     p = sub.add_parser("recover", help="reconcile a pending request locally", description=__doc__,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("request", help="request ID from status (not a lease UUID)")
-    p.add_argument("--evidence", type=Path)
+    proof = p.add_mutually_exclusive_group()
+    proof.add_argument("--evidence", type=Path, metavar="FILE")
+    proof.add_argument("--board", type=Path, metavar="FILE", help="reconcile from a full, fresh public board snapshot")
     args = parser.parse_args(argv)
     try:
         if args.command == "status":

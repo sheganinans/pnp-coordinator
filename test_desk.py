@@ -1066,6 +1066,53 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["active"][0]["gap"], gap)
         self.assertEqual([action for action, _ in self.calls], ["next", "next", "beat"])
 
+    def test_worker_error_requires_complete_newer_board_before_intake_can_resume(self):
+        self.cmd("next", response=desk.Reply(500, None, b"error code: 1101\n"), code=2)
+        item, = self.status()["pending"]
+        stamp = lambda offset: datetime.fromtimestamp(self.now + offset, timezone.utc).isoformat()
+        row = {"id": "L-meta-5", "held": 1, "holders": [{"handle": "someone-else"}]}
+        board = {"updated_at": stamp(1), "open_gaps": 1, "held_now": 1, "gaps": [row]}
+        for incomplete in (
+            board | {"updated_at": stamp(0)},
+            board | {"updated_at": stamp(60)},
+            board | {"open_gaps": 2},
+            board | {"held_now": 2},
+            board | {"open_gaps": 2, "held_now": 2, "gaps": [row, row]},
+            board | {"gaps": [row | {"holders": []}]},
+            board | {"gaps": [row | {"holders": [{}]}]},
+            board | {"gaps": [row | {"holders": [{"handle": desk.HANDLE.upper()}]}]},
+        ):
+            with self.subTest(board=incomplete):
+                self.advance()
+                self.cmd("recover", item["id"], "--board", str(self.file("board.json", incomplete)), code=2)
+                self.assertEqual(self.status()["pending"], [item])
+                self.cmd("next", code=2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(
+            self.cmd("recover", item["id"], "--board", str(self.file("board.json", board))),
+            "reconciled: empty_holding",
+        )
+        self.assertEqual(self.status()["pending"], [])
+        self.assertEqual(self.status()["active"], [])
+        self.acquire(2)
+        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-2"])
+
+    def test_board_does_not_override_a_timeout_or_a_recorded_lease(self):
+        for response in (TimeoutError(), desk.Reply(500, None, b"error code: 1101\n")):
+            with self.subTest(response=response):
+                if isinstance(response, desk.Reply):
+                    self.acquire(1)
+                self.advance()
+                self.cmd("next", response=response, code=2)
+                item, = self.status()["pending"]
+                self.now += 1
+                board = {"updated_at": datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
+                         "open_gaps": 0, "held_now": 0, "gaps": []}
+                self.cmd("recover", item["id"], "--board", str(self.file("board.json", board)), code=2)
+                self.assertEqual(self.status()["pending"], [item])
+                if isinstance(response, TimeoutError):
+                    self.cmd("recover", item["id"], "--evidence", self.evidence(item, outcome="not_applied"))
+
     def test_mismatched_beat_and_release_never_authorize_submission(self):
         g = self.acquire(1)
         self.advance()
