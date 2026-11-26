@@ -70,8 +70,10 @@ class Runner:
         try:
             with desk.writer(self.work) as db:
                 a = self._can_write_remote(db, job)
-                if a is None or self.clock() < max(a['not_before'], db.execute(
-                    'SELECT coalesce(max(floor),0) FROM request').fetchone()[0]):
+                if a is None or self.clock() < desk._turn_at(db, a['not_before']):
+                    return False
+                now = self.clock()
+                if desk._schedule_plan(desk.status(self.work, now), now).blocker == 'release_queued':
                     return False
                 code, message = desk.dispatch(db, argparse.Namespace(command='beat', gap=job['gap']),
                                               a, self.clock, self.transport)
@@ -119,7 +121,7 @@ class Runner:
             self.change(pending, 'pushed', message=None)
 
     def _create(self, job, state):
-        if state['not_before'] > self.clock() or any(row['gap'] == job['gap'] for row in state['pending']):
+        if state['turn_at'] > self.clock() or any(row['gap'] == job['gap'] for row in state['pending']):
             return
         self.publish.preflight(self.work, job, job['ready'], self.stage(job))
         commit = job['commit_sha']

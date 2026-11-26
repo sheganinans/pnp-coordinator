@@ -15,7 +15,6 @@ import desk
 MAX_SOURCE = 512 * 1024
 MAX_EVIDENCE = 2048
 MAX_MESSAGE = 4096
-HARD_HOLD = 1200
 UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
 OPERATIONAL = ("queued", "checking", "ready", "push_pending", "pushed", "pr_wait", "pr_pending")
 LEAD_PHASES = ("working", "repair")
@@ -38,7 +37,7 @@ CREATE TABLE IF NOT EXISTS lead_job (
 JOB_FIELDS = """
 j.lease, j.cap_hash, j.run, j.base, j.phase, j.revision, j.reason, j.evidence, j.submitted_at,
 j.source_sha, j.ready, j.commit_sha, j.pr, j.message,
-l.gap, l.receipt, l.expiry, l.closed, d.at AS dispatched, q.reason AS queued_reason, q.eligible AS eligible_at,
+l.gap, l.receipt, l.expiry, l.closed, d.at AS dispatched, q.reason AS queued_reason,
 EXISTS(SELECT 1 FROM retired t WHERE t.id=j.lease) AS retired,
 EXISTS(SELECT 1 FROM request r WHERE r.lease=j.lease AND r.outcome IS NULL AND r.action='release') AS pending_release
 """
@@ -215,10 +214,6 @@ def issue(work, gap, lease, run, base, now=None):
             raise desk.DeskError("expected a live undispatched prepared lease")
         _posted(row)
         db.execute(SCHEMA)
-        # Existing ledgers predate deferred release eligibility. Initialize
-        # the added field with the job schema, before any reader can use it.
-        if all(col["name"] != "eligible" for col in db.execute("PRAGMA table_info(release_queue)")):
-            db.execute("ALTER TABLE release_queue ADD COLUMN eligible REAL NOT NULL DEFAULT 0")
         other_run = db.execute("SELECT 1 FROM lead_job WHERE run=? AND lease!=?", (run, lease)).fetchone()
         desk.require(other_run is None, "prepared run belongs to another lease generation")
         previous = db.execute("SELECT * FROM lead_job WHERE lease=?", (lease,)).fetchone()
@@ -269,13 +264,13 @@ def _status(row, now):
     elif row["pending_release"]:
         release = "pending"
     elif row["queued_reason"] is not None:
-        release = "deferred" if row["eligible_at"] > now else "queued"
+        release = "queued"
     elif row["reason"] is not None:
         release = "not_queued"
     else:
         release = None
     return {"gap": row["gap"], "phase": row["phase"], "revision": row["revision"],
-            "reason": row["reason"], "release": release, "eligible_at": row["eligible_at"] or None,
+            "reason": row["reason"], "release": release,
             "message": _diagnostic(row, row["message"]), "pr": row["pr"],
             "stale": not matching_confirmation and (closed is not None or bool(row["retired"])
                                                       or row["expiry"] <= now)}
@@ -317,13 +312,9 @@ def finish(work, capability, reason, evidence, now=None):
             return _status(row, now)
         desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
         desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
-        hard = _posted(row)["gap"].get("level") in ("hard", "open")
-        eligible = row["dispatched"] + HARD_HOLD if hard and reason != "does_not_elaborate" else 0
         # _queue_release looks up by gap. The exact, live generation was
         # verified above in this same write transaction, so it cannot rebind.
         desk._queue_release(db, row["gap"], reason, None, now)
-        if eligible:
-            db.execute("UPDATE release_queue SET eligible=max(eligible,?) WHERE lease=?", (eligible, row["lease"]))
         db.execute("UPDATE lead_job SET phase='release',reason=?,evidence=? WHERE lease=?",
                    (reason, evidence, row["lease"]))
         return _status(_known(db, cap_hash), now)

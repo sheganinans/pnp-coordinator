@@ -27,7 +27,6 @@ import argparse
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from email.utils import parsedate_to_datetime
 import fcntl
 import http.client
 import json
@@ -48,17 +47,12 @@ from uuid import UUID
 HANDLE = "sheganinans"
 WORK = Path(__file__).resolve().parent / ".workdir"
 SPACING = 5
-BACKOFF = 180
+REQUEST_TIMEOUT = 30
 CAPACITY = 5
 BEAT_INTERVAL = 600
-STANDARD_EMPTY_WAIT = 300
-FAST_EMPTY_WAIT = 15
-FAST_EMPTY = f"empty ({FAST_EMPTY_WAIT}-second retry)"
-BACKLOG_EMPTY_WAIT = 600
-BACKLOG_RETRY = 60
-BACKLOG_EMPTY = f"empty ({BACKLOG_RETRY}-second retry)"
-# Observed empty intake backoff plus one request allowance.
-INTAKE_BACKOFF_RESERVE = STANDARD_EMPTY_WAIT + 30
+POLL_INTERVAL = 15
+SLOW_SIGNAL = 600
+SLOW_POLL_INTERVAL = 60
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -131,7 +125,6 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
-CREATE INDEX IF NOT EXISTS retry_floor ON request(floor);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
@@ -186,13 +179,34 @@ def _local_writer(work):
         yield db
 
 
+def _turn_at(db, authority_floor):
+    row = db.execute("SELECT coalesce(received,sent) FROM request ORDER BY rowid DESC LIMIT 1").fetchone()
+    return max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
+
+
+def _poll_delay(body):
+    return SLOW_POLL_INTERVAL if body and body.get("retry_after_s") == SLOW_SIGNAL else POLL_INTERVAL
+
+
+def _poll_at(db):
+    row = db.execute("SELECT sent,received,body,evidence FROM request WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
+    if row is None:
+        return 0
+    evidence = response_object(row["evidence"])
+    if evidence and evidence.get("outcome") == "reply":
+        body = evidence["body"]
+        return evidence["observed_at"] + _poll_delay(body if isinstance(body, dict) else None)
+    received = row["received"] if row["received"] is not None else row["sent"]
+    return received + _poll_delay(response_object(row["body"]))
+
+
 def status(work, now):
     try:
         a = authority(work)
         mode, floor = "authorized", a["not_before"]
     except DeskError as exc:
         mode, floor = str(exc), 0
-    out = {"authority": mode, "not_before": floor, "active": [], "undispatched": [],
+    out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
            "pending": [], "intake_armed": False}
     path = work / "desk" / "state.sqlite3"
     if path.exists():
@@ -201,7 +215,8 @@ def status(work, now):
             db.execute("BEGIN")
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
-                out["not_before"] = max(floor, db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
+                out["turn_at"] = _turn_at(db, floor)
+                out["not_before"] = max(out["turn_at"], _poll_at(db))
                 out["active"] = [dict(r) for r in db.execute(
                     "SELECT gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap")]
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatched'").fetchone():
@@ -213,19 +228,11 @@ def status(work, now):
                 out["pending"] = [dict(r) for r in db.execute(
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
-                eligible = "q.eligible" if _has_release_deadline(db) else "0"
                 out["queued_releases"] = [dict(r) for r in db.execute(
-                    f"SELECT l.gap,q.reason,q.program,{eligible} AS eligible FROM release_queue q JOIN lease l ON l.id=q.lease "
+                    "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
                     "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
-            if _has_lead_jobs(db):
-                out["publication"] = [r[0] for r in db.execute(
-                    "SELECT l.gap FROM lease l JOIN lead_job j ON j.lease=l.id "
-                    "WHERE l.closed IS NULL AND l.expiry>? AND j.phase='pr_wait' ORDER BY l.gap",
-                    (now,))]
-                if out["publication"] and not _lifecycle_running(work):
-                    out["publication"] = []
     out["wait_seconds"] = math.ceil(max(0, out["not_before"] - now))
     return out
 
@@ -239,7 +246,7 @@ class Reply:
 
 def send(action, params):
     # Fixed origin. Do not follow receipt URLs, redirects, or perform HTTP retries.
-    with closing(http.client.HTTPSConnection("pequalnp.com", timeout=30)) as conn:
+    with closing(http.client.HTTPSConnection("pequalnp.com", timeout=REQUEST_TIMEOUT)) as conn:
         conn.request("GET" if action == "next" else "POST", f"/desk/{action}?{urlencode(params)}")
         response = conn.getresponse()
         try:
@@ -247,21 +254,6 @@ def send(action, params):
         except (OSError, http.client.HTTPException):
             body = None
         return Reply(response.status, response.getheader("Retry-After"), body)
-
-
-def retry_floor(header, now, fallback):
-    minimum = now + SPACING
-    if isinstance(header, str):
-        try:
-            header = header.strip()
-            if re.fullmatch(r"[0-9]+", header):
-                return max(minimum, min(now + float(header), sys.float_info.max))
-            date = parsedate_to_datetime(header)
-            if date.tzinfo is not None:
-                return max(minimum, date.timestamp())
-        except (ValueError, TypeError, OverflowError, OSError):
-            pass
-    return now + fallback
 
 
 def lease_info(data):
@@ -299,22 +291,6 @@ def _release_program(reason, program):
 
 def _has_lead_jobs(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone() is not None
-
-def _lifecycle_running(work):
-    try:
-        with os.fdopen(os.open(work / "desk" / "lifecycle.lock", os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-    except FileNotFoundError:
-        pass
-    return False
-
-
-
-def _has_release_deadline(db):
-    return any(row[1] == "eligible" for row in db.execute("PRAGMA table_info(release_queue)"))
 
 
 def _publication_busy(db, token):
@@ -359,14 +335,6 @@ def response_object(raw):
     except (ValueError, RecursionError):
         obj = None
     return obj if isinstance(obj, dict) else None
-
-
-def response_floor(reply, received, fallback):
-    floor = retry_floor(reply.retry_after, received, fallback)
-    body = response_object(reply.body)
-    if body and number(body.get("retry_after_s")):
-        floor = max(floor, received + body["retry_after_s"])
-    return floor
 
 
 def apply_reply(db, req, reply, received, a, now):
@@ -415,40 +383,18 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def _empty_retry(reply):
-    if reply.status != 200 or reply.retry_after is not None:
-        return None
-    body = response_object(reply.body)
-    if not body:
-        return None
-    wait = body.get("retry_after_s")
-    if wait == STANDARD_EMPTY_WAIT:
-        return FAST_EMPTY_WAIT, FAST_EMPTY
-    if wait == BACKLOG_EMPTY_WAIT:
-        return BACKLOG_RETRY, BACKLOG_EMPTY
-    return None
-
-
-def finish(db, req, reply, received, a, now, evidence=None, *, fast_empty=False):
+def finish(db, req, reply, received, a, now, evidence=None):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
-        floor = response_floor(reply, received, BACKOFF if outcome in ("empty", "rate_limited", "already_held") else SPACING)
-        # A recovered reply must never shorten the original persisted retry floor.
-        recovering = evidence is not None or req["status"] is not None
-        if recovering:
-            floor = max(floor, req["floor"])
-        retry = _empty_retry(reply) if fast_empty and not recovering and outcome == "empty" else None
-        if retry is not None:
-            delay, message = retry
-            floor = received + delay
-        else:
-            message = outcome
+        delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
+        floor = received + delay
+        message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
     return code, message
 
 
-def dispatch(db, args, a, clock, transport, *, fast_empty=False):
+def dispatch(db, args, a, clock, transport):
     action, now = args.command, clock()
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
@@ -474,23 +420,23 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
             program = _release_program(reason, args.program)
             if program is not None:
                 params["program"] = program
-    floor = max(a["not_before"], db.execute("SELECT coalesce(max(floor),0) FROM request").fetchone()[0])
-    require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
+    if action != "release":
+        floor = _turn_at(db, a["not_before"])
+        if action == "next":
+            floor = max(floor, _poll_at(db))
+        require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == "release":
             require(not _publication_busy(db, target), "target has a publication in progress")
-            if _has_release_deadline(db):
-                earliest = db.execute("SELECT eligible FROM release_queue WHERE lease=?", (target,)).fetchone()
-                require(earliest is None or earliest[0] <= now, "delegated hard/open hold has not elapsed")
             # Validate and consume together; a local decision may have been
             # queued since the network command acquired its lock.
             queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
             require(queued is None or tuple(queued) == (reason, program),
                     "different release decision already queued for this lease")
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
-                   (rid, action, gap, target, reason, now, now + BACKOFF))
+                   (rid, action, gap, target, reason, now, now))
         # Transfer intent to the pending request atomically; recovery, not the
         # queue, owns it from here, even if the process dies before sending.
         if action == "release":
@@ -499,17 +445,15 @@ def dispatch(db, args, a, clock, transport, *, fast_empty=False):
     try:
         reply = transport(action, params)
     except (OSError, http.client.HTTPException):
-        with db:
-            db.execute("UPDATE request SET floor=max(floor,?) WHERE id=?", (clock() + BACKOFF, rid))
         raise _UncertainRequest(f"request {rid} uncertain; obtain desk evidence before recovery") from None
     received = clock()
-    # Commit the original response before interpreting it. On restart recovery can
-    # re-apply exactly once. Even an unparseable body cannot erase Retry-After.
+    # Retain the original response before interpreting it. Recovery can
+    # apply the exact correlated reply once even if this process stops here.
     with db:
-        db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
-                   (received, reply.status, reply.body, response_floor(reply, received, BACKOFF), rid))
+        db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
+                   (received, reply.status, reply.body, rid))
     try:
-        return finish(db, req, reply, received, a, clock(), fast_empty=fast_empty)
+        return finish(db, req, reply, received, a, clock())
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -547,11 +491,6 @@ def recover(db, args, a, now):
         require(type(data.get("status")) is int and 100 <= data["status"] <= 599
                 and "body" in data and (data.get("retry_after") is None or isinstance(data["retry_after"], str)),
                 "invalid response evidence")
-        # A correlated failure can carry a longer pause even if it cannot settle
-        # ownership. Keep it for other leases across crashes and failed recovery.
-        with db:
-            db.execute("UPDATE request SET floor=max(floor,?) WHERE id=?",
-                       (retry_floor(data.get("retry_after"), data["observed_at"], SPACING), req["id"]))
         if req["action"] == "next" and (uuid_ok(known_token) or valid_gap(known_gap)):
             require(200 <= data["status"] < 300 and isinstance(data["body"], dict),
                     "response evidence conflicts with captured grant")
@@ -611,57 +550,36 @@ class _SchedulePlan:
 def _schedule_plan(state, now):
     if state["authority"] != "authorized":
         return _SchedulePlan(blocker="standby")
-    floor = state["not_before"]
     pending = {req["gap"] for req in state["pending"]}
+    for row in state.get("queued_releases", ()):
+        if row["gap"] not in pending:
+            return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=row["gap"])
+
+    turn = state["turn_at"]
     active = state["active"]
-    releases = [row for row in state.get("queued_releases", ()) if row.get("eligible", 0) <= now]
-    finishing = {row["gap"] for row in releases}
-    publication = state.get("publication", ())
     expired = None
-    deadlines = []
+    renew = None
     for lease in active:
         gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
         if expiry <= now:
             expired = expired or gap
-        elif gap not in pending and (not state["intake_armed"] or gap not in finishing):
+        elif gap not in pending:
             due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
-            deadlines.append((due, expiry, gap))
-    next_beat = min(((expiry, due, gap) for due, expiry, gap in deadlines if due <= now), default=None)
-    beat = (argparse.Namespace(command="beat", gap=next_beat[2])
-            if now >= floor and next_beat else None)
-    if state["intake_armed"] and not beat:
-        for row in releases:
-            gap = row["gap"]
-            if gap in pending:
-                continue
-            if now < floor:
-                return _SchedulePlan(blocker="retry_floor", reconsider_at=floor, gap=gap)
-            return _SchedulePlan(argparse.Namespace(command="release", gap=gap, reason=row["reason"],
-                                                    program=row.get("program")), "release_queued", gap=gap)
+            if now >= min(due, expiry - REQUEST_TIMEOUT):
+                candidate = (expiry, gap)
+                renew = candidate if renew is None else min(renew, candidate)
+    if renew is not None and now >= turn:
+        return _SchedulePlan(argparse.Namespace(command="beat", gap=renew[1]), "renewal_due", gap=renew[1])
     if pending:
-        return _SchedulePlan(beat, "pending_request")
+        return _SchedulePlan(blocker="pending_request")
     if expired:
-        return _SchedulePlan(beat, "expired_lease", gap=expired)
+        return _SchedulePlan(blocker="expired_lease", gap=expired)
     if not state["intake_armed"]:
-        return _SchedulePlan(beat, "disarmed")
-    if publication:
-        return _SchedulePlan(beat, "publication", floor if now < floor else None, publication[0])
+        return _SchedulePlan(blocker="disarmed")
     if len(active) >= CAPACITY:
-        return _SchedulePlan(beat, "at_capacity")
-    if now < floor:
-        return _SchedulePlan(blocker="retry_floor", reconsider_at=floor)
-    if beat:
-        return _SchedulePlan(beat, "renewal_due", gap=beat.gap)
-    deadline = min(((min(due, expiry), expiry <= due, gap)
-                    for due, expiry, gap in deadlines), default=None)
-    reserve = INTAKE_BACKOFF_RESERVE + SPACING * len(active)
-    if deadline and now + reserve >= deadline[0]:
-        limiting_at, expires_first, gap = deadline
-        if not expires_first:
-            # The desk floor has cleared. Renew now rather than idle until
-            # the usual beat, then reconsider with the confirmed new expiry.
-            return _SchedulePlan(argparse.Namespace(command="beat", gap=gap), "renewal_early", gap=gap)
-        return _SchedulePlan(blocker="renewal_reserve", reconsider_at=limiting_at, gap=gap)
+        return _SchedulePlan(blocker="at_capacity")
+    if now < state["not_before"]:
+        return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
     return _SchedulePlan(argparse.Namespace(command="next", hard=False))
 
 
@@ -669,10 +587,10 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
     authority(work)
     with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
         with writer(work, blocking=True) as db, db:
+            db.execute("DROP INDEX IF EXISTS retry_floor")
             db.execute("UPDATE intake SET armed=0")
         mode = "ordinary then hard" if with_hard else "ordinary only"
         print(f"scheduler ready (intake disarmed; {mode})", flush=True)
-        fast_empty = True
         hard_next = False
         reported = {}
         while True:
@@ -684,7 +602,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 gap, expiry = lease["gap"], lease["expiry"]
                 if expiry <= now:
                     alerts[gap] = "lease expired"
-                elif expiry <= state["not_before"]:
+                elif expiry <= state["turn_at"]:
                     alerts[gap] = "renewal at risk"
                 else:
                     continue
@@ -695,8 +613,10 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
             if plan.action is None:
                 # State can change on arm/disarm, renewal, recovery or release.
                 # Recheck locally without holding the writer while asleep.
-                delay = 2.0 if plan.reconsider_at is None else min(2.0, plan.reconsider_at - now)
-                sleep(delay if delay > 0 else 2.0)
+                delay = 0.25 if state["active"] else 1.0
+                if plan.reconsider_at is not None:
+                    delay = min(delay, max(0, plan.reconsider_at - now))
+                sleep(delay)
                 continue
             with writer(work, blocking=True) as db:
                 a = authority(work)
@@ -708,22 +628,14 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args.command == "next":
                     args.hard = hard_next
                 try:
-                    code, message = dispatch(
-                        db, args, a, clock, transport,
-                        fast_empty=fast_empty and args.command == "next")
+                    code, message = dispatch(db, args, a, clock, transport)
                 except _UncertainRequest as exc:
                     hard_next = False
                     print(exc, file=sys.stderr, flush=True)
-                    if fast_empty:
-                        fast_empty = False
-                        print("intake cadence reverted: uncertain request", file=sys.stderr, flush=True)
                     continue  # The pending row fences this request, not unrelated leases.
                 if args.command == "next":
                     filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled
-            if fast_empty and message == "rate_limited":
-                fast_empty = False
-                print("intake cadence reverted: HTTP throttle", file=sys.stderr, flush=True)
             if args.command == "release":
                 message = f"release {message} {args.gap}"
             elif message in ("gone", "renewal_expired"):
@@ -740,12 +652,12 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
     sub.add_parser("arm", help="enable scheduled intake up to the lease cap")
-    sub.add_parser("disarm", help="pause intake and queued releases without pausing renewals")
+    sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     for command, help_text in [("beat", "renew a held gap (exit 0 only on confirmed current renewal)"),
                                ("receipt", "export full grant and print only its private file path"),
                                ("dispatched", "locally acknowledge dispatch for a held unexpired gap"),
                                ("release", "release one held gap now"),
-                               ("queue-release", "record a local release decision for the armed scheduler")]:
+                               ("queue-release", "record a local release decision for the scheduler")]:
         p = sub.add_parser(command, help=help_text)
         p.add_argument("gap")
         if command in ("release", "queue-release"):
@@ -763,8 +675,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             plan = _schedule_plan(state, now)
             state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
             state["queued_releases"] = [
-                {"gap": row["gap"], "reason": row["reason"],
-                 **({"eligible_at": row["eligible"]} if row["eligible"] > now else {})}
+                {"gap": row["gap"], "reason": row["reason"]}
                 for row in state.get("queued_releases", ())
             ]
             print(json.dumps(state))

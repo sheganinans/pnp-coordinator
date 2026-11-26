@@ -131,12 +131,25 @@ class Lifecycle(unittest.TestCase):
 
     def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):
         runner, calls, lease, cap = self.ready_runner()
-        self.assertIsNone(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker)
         with desk._desk_lock(self.work, "lifecycle.lock", "runner active"):
-            self.assertEqual(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker, "publication")
-        with self.assertRaises(desk.DeskError):
+            plan = desk._schedule_plan(desk.status(self.work, self.now), self.now)
+            self.assertIsNone(plan.blocker)
+            self.assertEqual(plan.action.command, "next")
+        with self.assertRaisesRegex(desk.DeskError, "publication in progress"):
+            self.dispatch("release", lambda *_: self.fail("release during publication"),
+                          reason="other", program=None)
+        with self.assertRaisesRegex(desk.DeskError, "publication in progress"):
             with desk._local_writer(self.work) as db:
                 desk._queue_release(db, GAP, "missing_lemma", None, self.now)
+        sent = self.now
+        empty = desk.Reply(200, "900", b'{"gap":null,"retry_after_s":600}')
+        self.assertEqual(self.dispatch("next", lambda *_: empty, hard=False), (1, "empty (60-second poll)"))
+        state = desk.status(self.work, self.now)
+        self.assertEqual((state["turn_at"], state["not_before"]), (sent + 5, sent + 60))
+        self.now = sent + 4
+        runner.advance(self.job())
+        calls.beat.assert_not_called()
+        self.now = sent + 5
         runner.advance(self.job())
         self.assertEqual([call[0] for call in calls.mock_calls], [
             "verify", "preflight", "make_commit", "push", "preflight", "find_pr",
@@ -240,8 +253,8 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(desk.DeskError, "private operator completion binding"):
             lifecycle.mount_token(self.work, run)
 
-    def test_hard_and_open_hold_use_dispatch_time_and_accept_retry(self):
-        for n, level in enumerate(("hard", "open"), 1):
+    def test_finish_at_each_level_queues_immediate_idempotent_release(self):
+        for n, level in enumerate(("solid", "hard", "open"), 1):
             with self.subTest(level=level):
                 gap = f"L-meta-{42+n}"
                 lease, _ = self.grant(n, gap, level)
@@ -249,29 +262,35 @@ class Lifecycle(unittest.TestCase):
                 cap = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
                 self.now += 100
                 self.ack(gap)
-                boundary = self.now + 1200
-                self.now = boundary - 1
                 result = self.finish(cap)
-                self.assertEqual((result["phase"], result["release"], result["eligible_at"]),
-                                 ("release", "deferred", boundary))
-                self.assertEqual(tuple(self.query("SELECT lease,eligible FROM release_queue WHERE lease=?", lease)[0]),
-                                 (lease, boundary))
-                with self.assertRaisesRegex(desk.DeskError, "hold has not elapsed"):
-                    self.dispatch("release", lambda *_: self.fail("release sent before deadline"),
-                                  gap=gap, reason="missing_lemma", program=None)
-                self.assertEqual(self.inspect(cap)["release"], "deferred")
-                self.now = boundary
-                result = self.finish(cap)
-                self.assertEqual((result["release"], result["eligible_at"]), ("queued", boundary))
+                self.assertEqual((result["phase"], result["release"]), ("release", "queued"))
+                self.assertNotIn("eligible_at", result)
+                self.assertEqual(self.finish(cap), result)
+                self.assertEqual(self.inspect(cap)["release"], "queued")
+                self.assertEqual([tuple(row) for row in self.query("SELECT lease FROM release_queue")], [(lease,)])
                 self.assertEqual(self.query("SELECT evidence FROM lead_job WHERE lease=?", lease)[0][0],
                                  "first unresolved premise")
+                state = desk.status(self.work, self.now)
+                self.assertFalse(state["intake_armed"])
+                action = desk._schedule_plan(state, self.now).action
+                self.assertEqual((action.command, action.gap, action.reason), ("release", gap, "missing_lemma"))
+
+                def release(action, params):
+                    self.assertEqual((action, params["lease"], params["reason"]),
+                                     ("release", lease, "missing_lemma"))
+                    return desk.Reply(200, None, json.dumps({"released": gap, "reason": "missing_lemma"}).encode())
+
+                self.assertEqual(self.dispatch("release", release, gap=gap, reason="missing_lemma", program=None),
+                                 (0, "released"))
+                self.assertEqual(self.inspect(cap)["release"], "confirmed")
 
     def test_posted_hard_statement_that_does_not_elaborate_releases_immediately(self):
         _, _, _, cap = self.issue(level="hard")
         with desk._local_writer(self.work) as db:
             db.execute("UPDATE intake SET armed=1")
         result = self.finish(cap, "does_not_elaborate", "The exact posted statement has an unknown constant.")
-        self.assertEqual((result["release"], result["eligible_at"]), ("queued", None))
+        self.assertEqual(result["release"], "queued")
+        self.assertNotIn("eligible_at", result)
         action = desk._schedule_plan(desk.status(self.work, self.now), self.now).action
         self.assertEqual((action.command, action.gap, action.reason), ("release", GAP, "does_not_elaborate"))
 
@@ -293,7 +312,6 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.finish(cap)["release"], "queued")
         with self.assertRaisesRegex(desk.DeskError, "different release"):
             self.finish(cap, evidence="conflicting evidence")
-        self.now += desk.SPACING
 
         def release(action, params):
             self.assertEqual((action, params["lease"], params["reason"]), ("release", lease, "missing_lemma"))

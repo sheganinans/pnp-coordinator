@@ -77,23 +77,33 @@ class DeskCommands(unittest.TestCase):
     def advance(self):
         self.now = max(self.now, self.status()["not_before"])
 
+    def assert_timing(self, turn_at, not_before):
+        state = self.status()
+        self.assertEqual((state["turn_at"], state["not_before"], state["wait_seconds"]),
+                         (turn_at, not_before, max(0, not_before - self.now)))
+
     def acquire(self, n, *options):
         self.advance()
         self.cmd("next", *options, response=reply(receipt(n)))
         return f"L-meta-{n}"
 
-    def two_live_leases(self):
+    def two_live_leases(self, *, hard_first=False):
         beats = []
+        if hard_first:
+            data = receipt(1)
+            data["gap"]["level"] = "hard"
+            self.cmd("next", "--hard", response=reply(data))
+        else:
+            self.acquire(1)
+        self.acquire(2)
         for n in (1, 2):
-            self.acquire(n)
-        for n in (1, 2):
-            self.advance()
+            self.now = max(self.now, self.status()["turn_at"])
             self.cmd("beat", f"L-meta-{n}", response=reply({"lease": receipt(n)["lease"]}))
             beats.append(self.now)
         self.advance()
         return beats
 
-    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True):
+    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True):
         jumps, requests = iter(jumps), iter(requests)
         starting = True
 
@@ -105,8 +115,9 @@ class DeskCommands(unittest.TestCase):
                 self.assertFalse(self.status()["intake_armed"])
                 if before_arm is not None:
                     before_arm()
-                self.cmd("arm")
-                self.assertTrue(self.status()["intake_armed"])
+                if arm:
+                    self.cmd("arm")
+                    self.assertTrue(self.status()["intake_armed"])
                 starting = False
                 return
             when = next(jumps, None)
@@ -116,7 +127,8 @@ class DeskCommands(unittest.TestCase):
             self.now = when
 
         def transport(action, params):
-            self.assertFalse(starting, "request before first sleep")
+            if starting:
+                self.assertNotEqual(action, "next", "intake before first arm")
             observed = (self.now, action, params)
             expected = next(requests, None)
             self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
@@ -161,7 +173,7 @@ class DeskCommands(unittest.TestCase):
         self.authorize().chmod(0o644)
         self.cmd("next", code=2)
         self.authorize(not_before=self.now + 9)
-        self.assertEqual(self.status()["wait_seconds"], 9)
+        self.assert_timing(self.now + 9, self.now + 9)
         self.cmd("next", code=2)
         self.assertEqual(self.calls, [])
 
@@ -243,33 +255,53 @@ class DeskCommands(unittest.TestCase):
         state = self.status()
         self.assertEqual(state["pending"], [])
         self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
-        self.assertEqual(state["wait_seconds"], 601)
+        self.assert_timing(self.now + 5, self.now + 15)
         self.cmd("next", code=2)
 
-    def test_shared_floor_on_grants_429_and_no_grant(self):
-        self.cmd("next", response=reply(receipt(1), retry="241"))
-        self.assertEqual(self.status()["wait_seconds"], 241)
-        self.cmd("beat", "L-meta-1", code=2)
-        self.advance()
-        self.cmd("beat", "L-meta-1", response=reply(status=429, retry=formatdate(self.now + 480, usegmt=True)), code=1)
-        self.assertEqual(self.status()["wait_seconds"], 480)
-        self.cmd("release", "L-meta-1", "other", code=2)
-        self.assertFalse(self.status()["pending"])
-        self.advance()
-        self.cmd("next", response=reply({"gap": None}, retry="bogus"), code=1)
-        self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
-        self.advance()
-        self.cmd("next", response=reply(status=429), code=1)
-        self.assertEqual(self.status()["wait_seconds"], desk.BACKOFF)
+    def test_http_headers_do_not_extend_transport_or_next_floors(self):
+        start = self.now
+        gap = "L-meta-1"
 
-    def test_manual_next_keeps_standard_empty_reply_floor(self):
-        empty = reply({"gap": None, "retry_after_s": 300})
-        for options in ((), ("--hard",)):
-            with self.subTest(options=options):
+        def grant():
+            self.now = start + 3
+            return reply(receipt(1), retry="241")
+
+        self.cmd("next", response=grant)
+        self.assert_timing(start + 8, start + 18)
+        self.now = start + 7
+        self.cmd("beat", gap, code=2)
+        self.now = start + 8
+        self.cmd("beat", gap, response=reply(status=429, retry=formatdate(start + 480, usegmt=True)), code=1)
+        self.assert_timing(start + 13, start + 18)
+        self.assertFalse(self.status()["pending"])
+        self.authorize(not_before=start + 15)
+        self.assert_timing(start + 15, start + 18)
+
+        def release():
+            self.now = start + 16
+            return reply({"released": gap, "reason": "other"}, retry="900")
+
+        self.cmd("release", gap, "other", response=release)
+        self.assert_timing(start + 21, start + 21)
+        self.now = start + 20
+        self.cmd("next", code=2)
+        self.advance()
+        self.assertEqual(self.cmd("next", response=reply(status=429, retry="900"), code=1), "rate_limited")
+        self.assert_timing(self.now + 5, self.now + 15)
+        self.advance()
+        self.assertEqual(self.cmd("next", response=reply({"retry_after_s": 600}, status=429, retry="1"),
+                                  code=1), "rate_limited")
+        self.assert_timing(self.now + 5, self.now + 60)
+
+    def test_manual_next_uses_only_exact_numeric_backlog_signal(self):
+        for signal, delay in ((300, 15), (600, 60), (600.0, 60), ("600", 15), (True, 15), (601, 15), (None, 15)):
+            with self.subTest(signal=signal):
                 self.advance()
-                self.assertEqual(self.cmd("next", *options, response=empty, code=1), "empty")
-                self.assertEqual(self.status()["wait_seconds"], 300)
-                self.now += 299
+                options = ("--hard",) if delay == 60 else ()
+                empty = reply({"gap": None, "retry_after_s": signal}, retry="900")
+                self.assertEqual(self.cmd("next", *options, response=empty, code=1), f"empty ({delay}-second poll)")
+                self.assert_timing(self.now + 5, self.now + delay)
+                self.now += delay - 1
                 self.cmd("next", *options, code=2)
 
     def test_schedule_sustains_15_second_empty_cadence(self):
@@ -281,7 +313,7 @@ class DeskCommands(unittest.TestCase):
         )
         self.assertEqual(
             [line for line in log.splitlines() if line.startswith("empty")],
-            ["empty (15-second retry)"] * len(slots),
+            ["empty (15-second poll)"] * len(slots),
         )
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["wait_seconds"], 15)
@@ -299,7 +331,7 @@ class DeskCommands(unittest.TestCase):
                 (base + 45, "next", params | {"hard": "1"}, reply(receipt(1))),
             ],
         )
-        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 3)
+        self.assertEqual(log.splitlines().count("empty (15-second poll)"), 3)
         self.assertNotIn("intake cadence reverted", log)
         self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
@@ -316,48 +348,73 @@ class DeskCommands(unittest.TestCase):
             self.cmd("release", "L-meta-5", "missing_lemma",
                      response=reply({"released": "L-meta-5", "reason": "missing_lemma"}))
             self.cmd("arm")
-            yield start + 10
+            yield start + 14
+            yield start + 15
 
         ordinary = {"handle": desk.HANDLE, "another": "1"}
         self.run_schedule(
             ordinary_only=False, jumps=checkpoints(),
             requests=[(start, "next", ordinary, reply(receipt(5))),
-                      (start + 10, "next", ordinary, reply(receipt(6)))],
+                      (start + 15, "next", ordinary, reply(receipt(6)))],
         )
 
-    def test_queued_release_renews_other_due_lease_then_releases_before_intake(self):
-        first_beat, second_beat = self.two_live_leases()
+    def test_legacy_hard_release_precedes_due_beat_and_repeated_backlog_polls(self):
+        first_beat, second_beat = self.two_live_leases(hard_first=True)
         first, second = "L-meta-1", "L-meta-2"
         start = second_beat + desk.BEAT_INTERVAL
-        self.now = first_beat + desk.BEAT_INTERVAL - 1
-        # Queue while disarmed; this is a local decision, not a request.
+        self.now = start - 1
+        backlog = reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 424}}, retry="700")
+        self.assertEqual(self.cmd("next", response=backlog, code=1), "empty (60-second poll)")
+        self.assert_timing(start + 4, start + 59)
         self.cmd("queue-release", first, "exhausted", "--program", "A" * 64)
         self.cmd("queue-release", first, "exhausted", "--program", "a" * 64)
         self.cmd("queue-release", first, "other", code=2)
+        # A queued decision persists across upgrades; its old deadline no longer applies.
+        with desk._local_writer(self.work) as db:
+            if "eligible" not in {row["name"] for row in db.execute("PRAGMA table_info(release_queue)")}:
+                db.execute("ALTER TABLE release_queue ADD COLUMN eligible REAL NOT NULL DEFAULT 0")
+            db.execute("UPDATE release_queue SET eligible=?", (start + 600,))
+            db.execute("UPDATE request SET floor=? WHERE action='next'", (start + 700,))
+        self.now = start
         self.assertEqual(self.status()["queued_releases"], [{"gap": first, "reason": "exhausted"}])
+        self.assert_timing(start + 4, start + 59)
         self.assertEqual(self.status()["active"][0]["beat"], first_beat)
+
+        def at_first_sleep():
+            self.assertEqual(self.calls[-1][0], "release")
+            self.assertEqual(self.status()["queued_releases"], [])
+            self.assert_timing(start + 5, start + 59)
+
+        ordinary = {"handle": desk.HANDLE, "another": "1"}
+        hard = ordinary | {"hard": "1"}
+        no_telemetry = reply({"gap": None, "retry_after_s": 600})
+        standard = reply({"gap": None, "retry_after_s": 300}, status=201, retry="900")
         log = self.run_schedule(
-            # Both leases become due once the operator arms the scheduler.
-            before_arm=lambda: setattr(self, "now", start),
-            jumps=[start + n for n in (4, 5, 9, 10)],
+            before_arm=at_first_sleep, ordinary_only=False,
+            jumps=[start + n for n in (4, 5, 58, 59, 118, 119, 178, 179, 193, 194)],
             requests=[
-                (start, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
-                (start + 5, "release", {"lease": str(UUID(int=1)), "reason": "exhausted", "program": "a" * 64},
-                 reply({"released": first, "reason": "exhausted"})),
-                (start + 10, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(3))),
+                (start, "release", {"lease": str(UUID(int=1)), "reason": "exhausted", "program": "a" * 64},
+                 reply({"released": first, "reason": "exhausted", "retry_after_s": 600}, retry="900")),
+                (start + 5, "beat", {"lease": str(UUID(int=2))},
+                 reply({"lease": receipt(2)["lease"], "retry_after_s": 600})),
+                (start + 59, "next", ordinary, backlog),
+                (start + 119, "next", hard, no_telemetry),
+                (start + 179, "next", ordinary, standard),
+                (start + 194, "next", hard, standard),
             ],
         )
         self.assertIn(f"release released {first}", log)
-        self.assertEqual(self.status()["queued_releases"], [])
-        self.assertEqual([row["gap"] for row in self.status()["active"]], [second, "L-meta-3"])
+        self.assertEqual([line for line in log.splitlines() if line.startswith("empty")],
+                         ["empty (60-second poll)"] * 2 + ["empty (15-second poll)"] * 2)
+        self.assertEqual([row["gap"] for row in self.status()["active"]], [second])
+        self.assertEqual(self.status()["wait_seconds"], 15)
 
     def test_uncertain_queued_release_moves_to_pending_and_is_not_replayed(self):
         gap = self.acquire(1)
-        self.advance()
         start = self.now
         self.cmd("queue-release", gap, "missing_lemma")
         log = self.run_schedule(
-            jumps=[start + desk.BACKOFF + 1],
+            arm=False, jumps=[start + 5, start + 61],
             requests=[(start, "release", {"lease": str(UUID(int=1)), "reason": "missing_lemma"},
                        TimeoutError())],
         )
@@ -367,6 +424,7 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["intake"]["blocker"], "pending_request")
         pending, = state["pending"]
         self.assertEqual((pending["action"], pending["gap"]), ("release", gap))
+        self.cmd("release", gap, "missing_lemma", code=2)
         self.cmd("queue-release", gap, "missing_lemma", code=2)
 
     def test_release_decision_and_dispatch_commit_during_inflight_beat(self):
@@ -387,6 +445,7 @@ class DeskCommands(unittest.TestCase):
         def renew():
             self.assertEqual(local("queue-release", first, "missing_lemma"), f"queued release {first}")
             self.assertEqual(local("dispatched", second), f"dispatched {second}")
+            self.cmd("release", second, "other", code=2)  # The shared transport lock still applies.
             state = self.status()
             self.assertEqual([(r["gap"], r["action"]) for r in state["pending"]], [(first, "beat")])
             self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "missing_lemma"}])
@@ -394,39 +453,44 @@ class DeskCommands(unittest.TestCase):
             return reply({"lease": receipt(1)["lease"]})
 
         self.cmd("beat", first, response=renew)
-        self.advance()
         self.cmd("release", first, "missing_lemma", response=reply({"released": first, "reason": "missing_lemma"}))
         self.assertEqual([r["gap"] for r in self.status()["active"]], [second])
 
-    def test_queued_release_waits_for_same_lease_uncertain_beat(self):
-        gap = self.acquire(1)
+    def test_queued_release_fences_only_same_lease_uncertain_beat(self):
+        first, second = [self.acquire(n) for n in (1, 2)]
         self.advance()
-        self.cmd("beat", gap, response=TimeoutError(), code=2)
-        self.cmd("queue-release", gap, "missing_lemma")
-        self.advance()
+        start = self.now
+        self.cmd("beat", first, response=TimeoutError(), code=2)
+        self.cmd("queue-release", first, "missing_lemma")
+        self.cmd("queue-release", second, "other")
+        self.run_schedule(
+            arm=False, jumps=[start + 5, start + 61],
+            requests=[(start, "release", {"lease": str(UUID(int=2)), "reason": "other"},
+                       reply({"released": second, "reason": "other"}))],
+        )
         state = self.status()
-        self.assertEqual(state["queued_releases"], [{"gap": gap, "reason": "missing_lemma"}])
+        self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "missing_lemma"}])
         self.assertEqual(state["intake"]["blocker"], "pending_request")
-        self.cmd("release", gap, "missing_lemma", code=2)
-        self.assertEqual([action for action, _ in self.calls], ["next", "beat"])
+        self.cmd("release", first, "missing_lemma", code=2)
+        self.assertEqual([action for action, _ in self.calls], ["next", "next", "beat", "release"])
 
     def test_queued_release_at_capacity_refills_without_operator_rearm(self):
         for n in range(1, 6):
             self.acquire(n)
-        start = self.now + 5
+        start = self.now
         gap = "L-meta-5"
         self.cmd("queue-release", gap, "missing_lemma")
-        self.assertEqual(self.status()["wait_seconds"], 5)
+        self.assert_timing(start + 5, start + 15)
         self.cmd("arm")
         self.assertEqual(self.status()["intake"], {
-            "blocker": "retry_floor", "reconsider_at": start, "gap": gap,
+            "blocker": "release_queued", "reconsider_at": None, "gap": gap,
         })
         self.run_schedule(
-            ordinary_only=False, jumps=[start - 1, start, start + 5, start + 10],
+            ordinary_only=False, jumps=[start + 5, start + 14, start + 15],
             requests=[
                 (start, "release", {"lease": str(UUID(int=5)), "reason": "missing_lemma"},
                  reply({"released": gap, "reason": "missing_lemma"})),
-                (start + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+                (start + 15, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
             ],
         )
         state = self.status()
@@ -435,141 +499,88 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["queued_releases"], [])
         self.assertNotIn(gap, [row["gap"] for row in state["active"]])
 
-    def test_schedule_resumes_fast_cadence_after_honoring_nonstandard_wait(self):
+    def test_schedule_keeps_cadence_after_http_throttle(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        empty = reply({"gap": None, "retry_after_s": "600"}, retry=" ")
+        log = self.run_schedule(
+            jumps=[start + n for n in (14, 15, 29, 30)],
+            requests=[
+                (start, "next", params, reply(status=429, retry="900")),
+                (start + 15, "next", params, empty),
+                (start + 30, "next", params, empty),
+            ],
+        )
+        self.assertIn("rate_limited", log.splitlines())
+        self.assertEqual(log.splitlines().count("empty (15-second poll)"), 2)
+        self.assertNotIn("intake cadence reverted", log)
+        self.assert_timing(self.now + 5, self.now + 15)
+
+    def test_schedule_waits_for_reconciliation_then_uses_observed_reply_time(self):
+        start = self.now
+        uncertain = start + 30
+        observed = uncertain + 10
+        resumed = observed + 15
         body = {"gap": None, "retry_after_s": 300}
         empty = reply(body)
-        params = {"handle": desk.HANDLE}
-        for kind, response, full_wait in (
-            ("short HTTP Retry-After", reply(body, retry="30"), 300),
-            ("blank HTTP Retry-After", reply(body, retry=""), 300),
-            ("long HTTP Retry-After", reply(body, retry="450"), 450),
-            ("different HTTP success", reply(body, status=201), 300),
-            ("different JSON wait", reply(body | {"retry_after_s": 240}), 240),
-            ("checker backlog with HTTP Retry-After",
-             reply(body | {"retry_after_s": 600, "checker": {"queued": 424}}, retry="700"), 700),
-            ("string instead of numeric JSON wait", reply(body | {"retry_after_s": "300"}), desk.BACKOFF),
-        ):
-            with self.subTest(kind=kind):
-                self.advance()
-                start = self.now
-                exceptional = start + 15
-                resumed = exceptional + full_wait
-                log = self.run_schedule(
-                    jumps=[exceptional - 1, exceptional, resumed - 1, resumed, resumed + 14, resumed + 15],
-                    requests=[
-                        (start, "next", params, empty),
-                        (exceptional, "next", params, response),
-                        (resumed, "next", params, empty),
-                        (resumed + 15, "next", params, empty),
-                    ],
-                )
-                self.assertEqual(log.splitlines().count("empty (15-second retry)"), 3)
-                self.assertEqual(log.splitlines().count("empty"), 1)
-                self.assertEqual(self.status()["wait_seconds"], 15)
-
-    def test_paired_schedule_polls_every_minute_for_repeated_600_then_returns_to_15(self):
-        start = self.now
         params = {"handle": desk.HANDLE}
         hard = params | {"hard": "1"}
-        backlog = reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 424}})
-        no_telemetry = reply({"gap": None, "retry_after_s": 600})
-        standard = reply({"gap": None, "retry_after_s": 300})
-        log = self.run_schedule(
-            ordinary_only=False, jumps=[start + n for n in (59, 60, 119, 120, 179, 180, 194, 195)],
-            requests=[
-                (start, "next", params, backlog),
-                (start + 60, "next", hard, no_telemetry),
-                (start + 120, "next", params, backlog),
-                (start + 180, "next", hard, standard),
-                (start + 195, "next", params, standard),
-            ],
-        )
-        self.assertEqual(log.splitlines().count("empty (60-second retry)"), 3)
-        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 2)
-        self.assertEqual(self.status()["wait_seconds"], 15)
-
-    def test_schedule_reverts_after_http_throttle_until_restart(self):
-        start = self.now
-        resumed = start + desk.BACKOFF
-        params = {"handle": desk.HANDLE}
-        log = self.run_schedule(
-            jumps=[resumed - 1, resumed],
-            requests=[
-                (start, "next", params, reply(status=429)),
-                (resumed, "next", params, reply({"gap": None, "retry_after_s": 300})),
-            ],
-        )
-        self.assertIn("intake cadence reverted: HTTP throttle", log.splitlines())
-        self.assertNotIn("empty (15-second retry)", log.splitlines())
-        self.assertEqual(self.status()["wait_seconds"], 300)
-
-    def test_schedule_reverts_after_uncertainty_until_restart(self):
-        start = self.now
-        uncertain = start + 15
-        resumed = uncertain + 300
-        body = {"gap": None, "retry_after_s": 300}
-        empty = reply(body)
-        params = {"handle": desk.HANDLE}
 
         def checkpoints():
+            yield start + 15
             yield uncertain
-            state = self.status()
-            item, = state["pending"]
+            item, = self.status()["pending"]
             self.assertEqual((item["action"], item["sent"]), ("next", uncertain))
-            self.assertEqual(state["wait_seconds"], desk.BACKOFF)
-            yield resumed - 1
+            self.assert_timing(uncertain + 5, uncertain + 15)
+            yield uncertain + 20  # The send-time floor has passed, but the pending row still fences intake.
             self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
-            evidence = self.evidence(item, status=200, body=body, observed_at=uncertain)
-            self.assertEqual(self.cmd("recover", item["id"], "--evidence", evidence, code=1), "empty")
-            state = self.status()
-            self.assertEqual(state["pending"], [])
-            self.assertEqual(state["not_before"], resumed)
+            evidence = self.evidence(item, status=200, body=body, observed_at=observed, retry_after="900")
+            self.assertEqual(self.cmd("recover", item["id"], "--evidence", evidence, code=1),
+                             "empty (15-second poll)")
+            self.assertEqual(self.status()["pending"], [])
+            self.assert_timing(uncertain + 5, resumed)
+            yield resumed - 1
             yield resumed
 
         log = self.run_schedule(
-            jumps=checkpoints(),
+            ordinary_only=False, jumps=checkpoints(),
             requests=[
                 (start, "next", params, empty),
+                (start + 15, "next", hard, empty),
                 (uncertain, "next", params, TimeoutError()),
                 (resumed, "next", params, empty),
             ],
         )
         self.assertIn("uncertain", log)
-        self.assertEqual(log.splitlines().count("empty (15-second retry)"), 1)
-        self.assertEqual(log.count("\nintake cadence reverted"), 1)
-        self.assertEqual(self.status()["wait_seconds"], 300)
-
-        # The next process starts with ordinary cadence enabled but cannot
-        # shorten the previous process's persisted full floor.
-        restart_at = self.now + 300
-        log = self.run_schedule(
-            jumps=[restart_at - 1, restart_at],
-            requests=[(restart_at, "next", params, empty)],
-        )
-        self.assertIn("empty (15-second retry)", log.splitlines())
+        self.assertEqual(log.splitlines().count("empty (15-second poll)"), 3)
         self.assertNotIn("intake cadence reverted", log)
-        self.assertEqual(self.status()["wait_seconds"], 15)
+        self.assert_timing(resumed + 5, resumed + 15)
 
-    def test_schedule_recovers_a_captured_empty_at_full_floor(self):
-        empty = reply({"gap": None, "retry_after_s": 300})
+    def test_captured_backlog_reply_keeps_60_second_floor_across_recovery_and_restart(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        empty = reply({"gap": None, "retry_after_s": 600}, retry="900")
         with patch("desk.finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.run_schedule(
-                jumps=[],
-                requests=[(self.now, "next", {"handle": desk.HANDLE}, empty)],
-            )
-        state = self.status()
-        item, = state["pending"]
+            self.run_schedule(jumps=[], requests=[(start, "next", params, empty)])
+        item, = self.status()["pending"]
         self.assertEqual(item["status"], 200)
-        self.assertEqual(state["wait_seconds"], 300)
-        self.assertEqual(self.cmd("recover", item["id"], code=1), "empty")
-        state = self.status()
-        self.assertEqual(state["pending"], [])
-        self.assertEqual(state["wait_seconds"], 300)
+        self.assert_timing(start + 5, start + 60)
+        self.assertEqual(self.cmd("recover", item["id"], code=1), "empty (60-second poll)")
+        self.assertEqual(self.status()["pending"], [])
+        self.assert_timing(start + 5, start + 60)
+        self.run_schedule(
+            jumps=[start + 59, start + 60, start + 74, start + 75],
+            requests=[
+                (start + 60, "next", params, reply({"gap": None})),
+                (start + 75, "next", params, reply({"gap": None, "retry_after_s": 300})),
+            ],
+        )
+        self.assert_timing(start + 80, start + 90)
 
     def test_schedule_fills_five_ordinary_leases_without_dispatch_acknowledgments(self):
         start = self.now
         grants = [f"L-meta-{n}" for n in range(1, 6)]
-        slots = [start + n * desk.SPACING for n in range(6)]
+        slots = [start + n * 15 for n in range(6)]
         params = {"handle": desk.HANDLE}
         log = self.run_schedule(
             # The final checkpoint is at the cleared floor for a sixth request.
@@ -589,14 +600,12 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in state["active"]], grants)
         self.assertCountEqual(state["undispatched"], grants)
 
-    def test_schedule_renews_two_leases_early_then_registers_one_grant(self):
+    def test_schedule_polls_without_reserve_then_prioritizes_due_beats(self):
         first, second = self.two_live_leases()
-        start = self.now
-        replay_at = start + 80
-        # With two leases, the reserve is 300 backoff + 30 request + 2 * 5
-        # spacing. Each early beat lands exactly 340 seconds before its due time.
-        first_early, second_early = first + 260, second + 260
-        grant_at = second_early + desk.SPACING
+        start = first + 260  # The former two-lease reserve would renew early here.
+        self.now = start
+        first_due, second_due = first + desk.BEAT_INTERVAL, second + desk.BEAT_INTERVAL
+        grant_at = second_due + desk.SPACING
         params = {"handle": desk.HANDLE, "another": "1"}
         self.cmd("arm")  # A previous arm must not survive scheduler startup.
 
@@ -607,14 +616,14 @@ class DeskCommands(unittest.TestCase):
 
         log = self.run_schedule(
             before_arm=concurrent_next,
-            jumps=[start + 40, replay_at, first_early - 1, first_early,
-                   second_early - 1, second_early, grant_at - 1, grant_at],
+            jumps=[start + 15, start + 30, first_due,
+                   second_due - 1, second_due, grant_at - 1, grant_at],
             requests=[
                 (start, "next", params, reply({"gap": None}, retry="40")),
-                (start + 40, "next", params, reply(status=429, retry="40")),
-                (replay_at, "next", params, reply(receipt(1), retry=str(int(first_early - replay_at)))),
-                (first_early, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
-                (second_early, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (start + 15, "next", params, reply(status=429, retry="40")),
+                (start + 30, "next", params, reply(receipt(1), retry="900")),
+                (first_due, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
+                (second_due, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
                 (grant_at, "next", params, reply(receipt(3))),
             ],
         )
@@ -625,15 +634,14 @@ class DeskCommands(unittest.TestCase):
         self.assertTrue(state["intake_armed"])
         self.assertEqual(state["pending"], [])
         self.assertEqual([(r["gap"], r["beat"]) for r in state["active"]],
-                         [("L-meta-1", first_early), ("L-meta-2", second_early), ("L-meta-3", None)])
+                         [("L-meta-1", first_due), ("L-meta-2", second_due), ("L-meta-3", None)])
 
-    def test_status_distinguishes_retry_floor_early_renewal_and_due_renewal(self):
+    def test_status_distinguishes_next_floor_and_due_renewal_without_anticipation(self):
         first, _ = self.two_live_leases()
         self.assertEqual(self.status()["intake"]["blocker"], "disarmed")
         self.cmd("arm")
-        self.now = first + 259  # One second before the two-lease reserve.
+        self.now = first + 260
         self.assertIsNone(self.status()["intake"]["blocker"])
-        self.now = first + 260  # Inclusive edge of the two-lease reserve.
         self.authorize(not_before=self.now + 5)
         self.assertEqual(self.status()["intake"], {
             "blocker": "retry_floor", "reconsider_at": self.now + 5, "gap": None,
@@ -641,33 +649,36 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         state = self.status()
         self.assertEqual(state["wait_seconds"], 0)
-        self.assertEqual(state["intake"], {
-            "blocker": "renewal_early", "reconsider_at": None, "gap": "L-meta-1",
-        })
-        self.now = first + 600
+        self.assertIsNone(state["intake"]["blocker"])
+        self.now = first + desk.BEAT_INTERVAL - 1
+        self.assertIsNone(self.status()["intake"]["blocker"])
+        self.now += 1
         self.assertEqual(self.status()["intake"], {
             "blocker": "renewal_due", "reconsider_at": None, "gap": "L-meta-1",
         })
 
-    def test_schedule_reserves_to_recorded_expiry_when_normal_beat_is_not_earlier(self):
-        expiry = self.now + desk.SPACING + desk.BEAT_INTERVAL
+    def test_schedule_renews_30_seconds_before_expiry_if_normal_beat_would_expire(self):
+        expiry = self.now + 15 + desk.BEAT_INTERVAL
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
         self.cmd("next", response=reply(data))
         self.advance()
         self.cmd("beat", "L-meta-1", response=reply({"lease": data["lease"]}))
-        # This confirmed beat leaves the next normal beat exactly at expiry.
-        self.now = expiry - 335  # Inclusive edge of the one-lease reserve.
-        self.run_schedule(jumps=[expiry - 1], requests=[])
-        self.assertEqual(self.status()["intake"], {
-            "blocker": "renewal_reserve", "reconsider_at": expiry, "gap": "L-meta-1",
-        })
+        # The confirmed beat leaves the normal due time exactly at expiry.
+        self.now = expiry - 31
+        self.run_schedule(
+            arm=False, jumps=[expiry - 30, expiry - 1],
+            requests=[(expiry - 30, "beat", {"lease": str(UUID(int=1))},
+                       reply({"lease": receipt(1)["lease"]}))],
+        )
+        self.assertEqual(self.status()["active"][0]["beat"], expiry - 30)
 
     def test_schedule_reports_risk_then_expiry_without_repeating_or_sending(self):
         expiry = self.now + 1200
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
-        self.cmd("next", response=reply(data, retry="1260"))
+        self.cmd("next", response=reply(data))
+        self.authorize(not_before=expiry + 60)
         log = self.run_schedule(jumps=[expiry - 1, expiry, expiry + 1, expiry + 61], requests=[])
         lines = log.splitlines()
         risk = [i for i, line in enumerate(lines) if line.startswith("renewal at risk L-meta-1;")]
@@ -679,18 +690,29 @@ class DeskCommands(unittest.TestCase):
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
 
-    def test_schedule_never_replays_ambiguous_next_but_still_renews_both_leases(self):
+    def test_schedule_never_replays_ambiguous_next_but_releases_and_renews(self):
         first, second = self.two_live_leases()
+        third = self.acquire(3)
+        self.advance()
         start = self.now
+
+        def checkpoints():
+            self.cmd("queue-release", third, "other")
+            yield start + 1
+            yield from (first + 260, first + 600, second + 600, first + 800)
+
         log = self.run_schedule(
-            jumps=[first + 260, first + 600, second + 600, first + 800],
+            jumps=checkpoints(),
             requests=[
                 (start, "next", {"handle": desk.HANDLE, "another": "1"}, TimeoutError("private-value")),
+                (start + 1, "release", {"lease": str(UUID(int=3)), "reason": "other"},
+                 reply({"released": third, "reason": "other"})),
                 (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
         )
         self.assertIn("uncertain", log)
+        self.assertIn(f"release released {third}", log)
         self.assertNotIn("private-value", log)
         state = self.status()
         item, = state["pending"]
@@ -699,19 +721,20 @@ class DeskCommands(unittest.TestCase):
 
     def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
         first, second = self.two_live_leases()
-        early = first + 599
-        self.now = early
-        floor = early + desk.BACKOFF
+        sent = second + desk.BEAT_INTERVAL - 3
+        self.now = sent
+        floor = sent + desk.SPACING
         self.run_schedule(
-            jumps=[first + 600, second + 600, floor, floor + 100],
+            arm=False, jumps=[second + desk.BEAT_INTERVAL, floor - 1, floor, floor + 100],
             requests=[
-                (early, "beat", {"lease": str(UUID(int=1))}, TimeoutError()),
+                (sent, "beat", {"lease": str(UUID(int=1))}, TimeoutError()),
                 (floor, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
         )
         state = self.status()
         item, = state["pending"]
-        self.assertEqual((item["action"], item["gap"], item["sent"]), ("beat", "L-meta-1", early))
+        self.assertEqual((item["action"], item["gap"], item["sent"]), ("beat", "L-meta-1", sent))
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
         self.assertEqual([r["beat"] for r in state["active"]], [first, floor])
 
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
@@ -724,10 +747,10 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         due = expiry - 600
         log = self.run_schedule(
-            jumps=[self.now + 1, due - 1, due, due + 5, due + 73, due + 100],
+            jumps=[self.now + 1, due - 1, due, due + 4, due + 5, due + 20],
             requests=[
                 (due, "beat", {"lease": str(UUID(int=1))}, reply(status=410, retry="73")),
-                (due + 73, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+                (due + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
             ],
         )
         self.assertIn("gone L-meta-1", log)
@@ -737,13 +760,18 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in state["active"]], [f"L-meta-{n}" for n in range(2, 7)])
 
     def test_schedule_rechecks_authority_after_sleep(self):
+        gap = self.acquire(1)
+
         def park(seconds):
             self.assertGreater(seconds, 0)
             self.assertLessEqual(seconds, 2)
+            self.cmd("queue-release", gap, "other")
             (self.work / "authority.json").unlink()
 
         self.cmd("schedule", sleep=park, code=2)
-        self.assertFalse(self.calls)
+        self.cmd("release", gap, "other", code=2)
+        self.assertEqual(self.status()["queued_releases"], [{"gap": gap, "reason": "other"}])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
 
     def test_next_preserves_expired_grant_without_retrying(self):
         data = receipt(1)
@@ -789,22 +817,25 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in self.status()["active"]], [third])
 
     def test_concurrent_status_and_restart_after_original_reply(self):
+        start = self.now
         self.cmd("arm")
 
         def received():
             item, = self.status()["pending"]
             self.assertEqual(item["action"], "next")
             self.cmd("next", code=2)  # lock is held across transport
+            self.now += 7
             return reply(receipt(3), retry="250")
 
         with patch("desk.finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.cmd("next", response=received)
         item, = self.status()["pending"]
+        self.assert_timing(start + 12, start + 22)
         self.cmd("next", code=2)
         self.cmd("recover", item["id"])
         state = self.status()
         self.assertTrue(state["intake_armed"])
-        self.assertEqual(state["wait_seconds"], 250)
+        self.assert_timing(start + 12, start + 22)
         self.assertEqual(state["undispatched"], ["L-meta-3"])
         self.assertEqual(json.loads(Path(self.cmd("receipt", "L-meta-3")).read_bytes()), receipt(3))
         self.cmd("recover", item["id"], code=2)
@@ -813,10 +844,16 @@ class DeskCommands(unittest.TestCase):
     def test_lost_reply_external_evidence_and_independent_renewal(self):
         g = self.acquire(1)
         self.advance()
-        self.cmd("next", response=TimeoutError("private-value"), code=2)
+        sent = self.now
+
+        def lost_reply():
+            self.now += 30
+            raise TimeoutError("private-value")
+
+        self.cmd("next", response=lost_reply, code=2)
+        self.assert_timing(sent + 5, sent + 15)
         item, = self.status()["pending"]
         self.cmd("recover", item["id"], code=2)
-        self.advance()
         self.cmd("next", code=2)
         self.cmd("beat", g, response=reply({"lease": receipt(1)["lease"]}))
         for mismatch in ({"request": "wrong"}, {"action": "beat"}, {"handle": "other"}, {"gap": g},
@@ -825,7 +862,7 @@ class DeskCommands(unittest.TestCase):
             self.cmd("recover", item["id"], "--evidence", evidence, code=2)
         evidence = self.evidence(item, status=200, body=receipt(2), retry_after="500")
         self.cmd("recover", item["id"], "--evidence", evidence)
-        self.assertEqual(self.status()["wait_seconds"], 500)
+        self.assert_timing(self.now + 5, self.now + 15)
         self.assertEqual(json.loads(Path(self.cmd("receipt", "L-meta-2")).read_bytes()), receipt(2))
         self.assertEqual(len(self.calls), 3)
 
@@ -841,21 +878,30 @@ class DeskCommands(unittest.TestCase):
         self.cmd("recover", item["id"], "--evidence", evidence)
         self.assertEqual(json.loads(Path(self.cmd("receipt", "L-meta-2")).read_bytes()), receipt(2))
 
-    def test_server_failure_and_recovery_preserve_longest_retry_window(self):
-        g = self.acquire(1)
+    def test_server_failure_stays_pending_without_honoring_recovery_headers(self):
+        gap = self.acquire(1)
         self.advance()
-        self.cmd("next", response=reply({"error": "private"}, status=503, retry="500"), code=2)
+        sent = self.now
+
+        def failure():
+            self.now += 3
+            return reply({"error": "private"}, status=503, retry="500")
+
+        self.cmd("next", response=failure, code=2)
         item, = self.status()["pending"]
+        self.assert_timing(sent + 8, sent + 18)
         evidence = self.evidence(item, status=503, body={}, retry_after="900")
         self.cmd("recover", item["id"], "--evidence", evidence, code=2)
-        self.assertEqual(self.status()["wait_seconds"], 900)
-        self.cmd("beat", g, code=2)
-        self.advance()
+        self.assertEqual(self.status()["pending"], [item])
+        self.assert_timing(sent + 8, sent + 18)
+        self.cmd("beat", gap, code=2)
+        self.now = sent + 8
+        self.cmd("beat", gap, response=reply({"lease": receipt(1)["lease"]}))
         (self.work / "authority.json").unlink()
-        self.cmd("beat", g, code=2)
-        self.cmd("release", g, "other", code=2)
-        self.assertEqual(self.status()["active"][0]["gap"], g)
-        self.assertEqual(len(self.calls), 2)
+        self.cmd("beat", gap, code=2)
+        self.cmd("release", gap, "other", code=2)
+        self.assertEqual(self.status()["active"][0]["gap"], gap)
+        self.assertEqual([action for action, _ in self.calls], ["next", "next", "beat"])
 
     def test_mismatched_beat_and_release_never_authorize_submission(self):
         g = self.acquire(1)
