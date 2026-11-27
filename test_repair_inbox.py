@@ -108,7 +108,7 @@ class RepairInbox(unittest.TestCase):
         self.responses: dict[str, Any] = {
             RUN_ROUTE: self.run_meta, JOB_ROUTE: {'total_count': 1, 'jobs': [self.job]},
             LOG_ROUTE: log_text(log_lines()), PR_ROUTE: self.pr,
-            SOURCE_ROUTE: dict(type='file', path=inbox.WORKFLOW, sha=inbox.WORKFLOW_BLOB),
+            SOURCE_ROUTE: dict(type='file', path=inbox.WORKFLOW, sha='e9552e26f3fd7f42d30287a1e561b9be4f03805e'),
             FILES_ROUTE: [dict(filename=PATH, status='added', sha=BLOB)],
             'git/ref/heads/main': {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': MAIN}},
             PATH_ROUTE: None, COMMENT_ROUTE: [],
@@ -188,6 +188,18 @@ class RepairInbox(unittest.TestCase):
         with patch.dict(self.job, {'run_attempt': 2}):
             self.assert_not_retained()
             self.assertNotIn(LOG_ROUTE, self.reads)
+
+    def test_reviewed_workflow_reads_only_failed_check_with_skipped_reader(self):
+        reader = dict(self.job, id=JOB + 1, name='read', conclusion='skipped',
+                      html_url=f'{RUN_URL}/job/{JOB + 1}', steps=[])
+        self.responses[JOB_ROUTE] = {'total_count': 2, 'jobs': [reader, self.job]}
+        self.responses[SOURCE_ROUTE]['sha'] = '540cbb0477c989538c6bacce0ce2ef9c49c70b0c'
+        for field, value in (('conclusion', 'failure'), ('run_attempt', 2), ('name', 'unreviewed')):
+            with self.subTest(field=field), patch.dict(reader, {field: value}):
+                self.assert_not_retained()
+                self.assertNotIn(LOG_ROUTE, self.reads)
+        notice, = self.scan()['pending']
+        self.assertEqual((notice['pr'], notice['head'], notice['log']), (PR, HEAD, JOB_URL + '#step:12:1'))
 
     def test_only_submitted_exact_frozen_journal_job_is_eligible(self):
         directory = desk._desk_directory(self.work)

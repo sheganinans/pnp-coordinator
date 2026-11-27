@@ -358,6 +358,8 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
 
 Start one `pnp-repair-inbox` service with `exec python3 -u repair_inbox.py watch`, ready on `^repair inbox ready`, notify `^repair pending `. A notice requires the reviewed authoritative workflow to identify our exact submitted head, file blob, statement and checker rejection, plus an open PR and absent accepted path. Generic failed workflows, prefix-only comments and advisory checks are discovery hints at most. Discovery is bounded; `scan --run ID` or `scan --pr PR` can recover an exact known case and `pending` revalidates retained entries. No notice is not proof that upstream checked or accepted anything.
 
+On a failed authoritative attempt, read only the failed `check` job. The reviewed workflow may also list a skipped `read` job from the same attempt; it is not rejection evidence. If upstream changes the workflow, review the accepted blob and replay the exact job and verdict checks before adding it to the observer's allowlist.
+
 Send a verified rejection for the submitted head back to the original proof lead without acquiring another lease. Read the exact run's `work.md` and original job ID; pass the existing PR, full rejected head, canonical file, frozen source/revision reference and authoritative run URL. If the original job is gone, hand the same evidence to a repair lead in a separate scratch directory. Do not mount the old lease completion tool for this work.
 
 After actual delivery to that lead, record it with `python3 repair_inbox.py ack PR --revision N --head SHA --lead-handoff LEAD`. Do not acknowledge an ambiguous handoff; recover the existing job or message from omp first.

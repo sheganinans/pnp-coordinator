@@ -18,9 +18,14 @@ WORK = publish.ROOT / '.workdir'
 WEB = f'https://github.com/{publish.REPO}'
 WORKFLOW = '.github/workflows/authoritative.yml'
 WORKFLOW_ID = 427327653
-# The accepted, reviewed source for this exact verdict step/log format. Re-review a
-# changed workflow rather than treating the same filename as continued provenance.
-WORKFLOW_BLOB = 'e9552e26f3fd7f42d30287a1e561b9be4f03805e'
+# Accepted workflow versions reviewed for the same rejection record. A rename or
+# a new workflow blob does not establish provenance.
+REVIEWED_WORKFLOW_BLOBS = frozenset({
+    'e9552e26f3fd7f42d30287a1e561b9be4f03805e',  # Original single check job.
+    '6b7d9740fa39fdc6b3e615276e9e3432e49a1eb8',  # Conditional swap cleanup.
+    '6ad31e5c712cd8ef393b306d781407f2064adca6',  # Intake-supplied reduction claims.
+    '540cbb0477c989538c6bacce0ce2ef9c49c70b0c',  # Optional reader on acceptance.
+})
 CHECK_STEP = 'Run the BASE checker on the file (the only step that runs outside code)'
 VERDICT_STEP = "Print the checker's last line, MANIFEST, and the verdict"
 VERDICT_GROUP = '##[group]Run # SECOND WALL: the system\'s own tools only,'
@@ -90,15 +95,26 @@ def trusted_run(run):
 
 def checker_job(run, api):
     response = api(f'actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs?per_page=2')
-    if response.get('total_count') != 1 or len(response['jobs']) != 1:
+    jobs = response['jobs']
+    if response['total_count'] != len(jobs) or len(jobs) not in (1, 2):
         raise ObservationError('unexpected authoritative job list')
-    job = response['jobs'][0]
-    if not (positive(job.get('id')) and job.get('name') == 'check'
-            and (job.get('run_id'), job.get('run_attempt'), job.get('head_sha')) ==
-            (run['id'], run['run_attempt'], run['head_sha'])
-            and (job.get('status'), job.get('conclusion')) == ('completed', 'failure')
-            and job.get('html_url') == f'{run["html_url"]}/job/{job["id"]}'):
-        raise ObservationError('unexpected authoritative job identity')
+    check = reader = None
+    for job in jobs:
+        if not (positive(job.get('id'))
+                and (job.get('run_id'), job.get('run_attempt'), job.get('head_sha')) ==
+                (run['id'], run['run_attempt'], run['head_sha'])
+                and job.get('status') == 'completed'
+                and job.get('html_url') == f'{run["html_url"]}/job/{job["id"]}'):
+            raise ObservationError('unexpected authoritative job identity')
+        if job.get('name') == 'check' and job.get('conclusion') == 'failure' and check is None:
+            check = job
+        elif job.get('name') == 'read' and job.get('conclusion') == 'skipped' and reader is None:
+            reader = job
+        else:
+            raise ObservationError('unexpected authoritative job disposition')
+    if check is None or (reader is not None and reader['id'] == check['id']):
+        raise ObservationError('missing or ambiguous authoritative check job')
+    job = check
     steps = job['steps']
     check = [s for s in steps if s.get('name') == CHECK_STEP]
     verdict = [s for s in steps if s.get('name') == VERDICT_STEP]
@@ -303,7 +319,8 @@ def observe(work, run, evidence, api):
         return
     base = run['head_sha']
     source = api(f'contents/{WORKFLOW}?ref={base}')
-    if (source.get('type'), source.get('path'), source.get('sha')) != ('file', WORKFLOW, WORKFLOW_BLOB):
+    if (source.get('type'), source.get('path')) != ('file', WORKFLOW) or (
+            source.get('sha') not in REVIEWED_WORKFLOW_BLOBS):
         raise ObservationError('authoritative workflow source needs review')
     if not exact_open_pr(api, number, job):
         return
