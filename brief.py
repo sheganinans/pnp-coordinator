@@ -588,6 +588,12 @@ def brief(args):
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
+            "## Lean diagnostics",
+            "Coordinate with specialists: run at most one heavy local Lean diagnostic at a time for this grant. "
+            "Prefer the smallest check that can change the proof route. Once the lifecycle checker takes a "
+            "frozen candidate, retain diagnostic logs and stop overlapping worker-owned builds for this grant. "
+            "Do not rebuild those bytes or start a heavy alternate for this grant while the frozen check is "
+            "pending. Leave the lifecycle checker running; reason or inspect sources instead.",
         ])
     sections.extend(["## Return condition",
                      "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
