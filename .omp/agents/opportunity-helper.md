@@ -23,6 +23,8 @@ Develop one standalone, reusable helper using only the bounded premise supplied 
 
 Return once through native `yield`. Use `promising` for a concrete helper statement with an argument or short Lean snippet. Give the smallest discriminating replay in `first_check` (what to check, not something you ran), and state the exact hypotheses, bounds and unverified steps in `limits`. Use `no-route` when this attempt fails and explain why; use `needs-evidence` if the standalone premise is missing or crosses scope, and name what is missing without repeating disallowed content. All three text fields must be nonblank and each at most 1024 UTF-8 bytes. A sketch is advisory, not a checker result.
 
+Keep all three fields free of paths and gap identifiers. Spell out slash and backslash shorthand: write “AND and OR” or “row and column” instead of joining words with a slash. The journal rejects path-like text even when it was meant as mathematical notation; a rejected report is not saved.
+
 The helper transcript and retained artifacts are private coordinator-session records, not upstream work. The shared SDK session is not an access-control boundary between same-user proof collaborators; never include secrets or receipt material.
 
 No spawning, tools other than `yield`, attachments or mounted tools, files, shell, eval, network, browser, ambient context, MCP, credentials, desk/lease/completion tools or publication. Do not inspect or message other agents. Stop after the one bounded attempt. The original proof lead owns application, replay, checking and submission, and does not wait for this result.
