@@ -1195,6 +1195,67 @@ class DeskCommands(unittest.TestCase):
             desk.queue_named(self.work, "L-meta-6", self.named_review(), self.now)
         self.assertEqual(desk.named_history(self.work), [])
 
+    def independent_next_fixture(self, count=1):
+        for n in range(1, count + 1):
+            self.acquire(n)
+        self.cmd("arm")
+        self.advance()
+        self.cmd("next", response=TimeoutError(), code=2)
+        original, = self.status()["pending"]
+        self.now += desk.REQUEST_TIMEOUT
+        self.cmd("quarantine-next", original["id"])
+        self.cmd("release", "L-meta-1", "other",
+                 response=desk.Reply(500, None, b"error code: 1101\n"), code=2)
+        missing = [r for r in self.status()["pending"] if r["action"] == "release"]
+        self.advance()
+        return original["id"], missing[0]["id"]
+
+    @patch.object(desk.upstream, "refresh", lambda _: desk.upstream.Accepted("a" * 40, False))
+    def test_independent_next_records_new_grant_without_resolving_old_requests(self):
+        original, release = self.independent_next_fixture(3)
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE lease SET expiry=? WHERE gap='L-meta-1'", (self.now - 1,))
+        self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+        self.assertEqual(self.cmd("next-independent", release, response=reply(receipt(4))), "grant L-meta-4")
+        state = self.status()
+        self.assertEqual({r["id"] for r in state["pending"]}, {original, release})
+        self.assertEqual(state["quarantined_intake"], [original])
+        self.assertEqual([r["gap"] for r in state["active"]], [f"L-meta-{n}" for n in range(1, 5)])
+        self.assertEqual(self.calls[-1], ("next", {"handle": desk.HANDLE, "another": "1"}))
+        self.advance()
+        self.cmd("next-independent", release, code=2)
+
+    @patch.object(desk.upstream, "refresh", lambda _: desk.upstream.Accepted("a" * 40, False))
+    def test_independent_next_preserves_an_aliased_reply_for_recovery(self):
+        original, release = self.independent_next_fixture()
+        alias = receipt(2) | {"gap": receipt(1)["gap"]}
+        self.cmd("next-independent", release, response=reply(alias), code=2)
+        state = self.status()
+        extra, = [r for r in state["pending"] if r["id"] not in (original, release)]
+        self.assertEqual((extra["action"], extra["status"]), ("next", 200))
+        self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
+
+    @patch.object(desk.upstream, "refresh", lambda _: desk.upstream.Accepted("a" * 40, False))
+    def test_independent_next_blocks_at_conservative_capacity_and_does_not_retry_saturation(self):
+        for count in (4, 1):
+            with self.subTest(known=count), tempfile.TemporaryDirectory(dir=self.work) as path:
+                old_work, old_now = self.work, self.now
+                try:
+                    self.work = Path(path)
+                    self.authorize()
+                    _, release = self.independent_next_fixture(count)
+                    calls = len(self.calls)
+                    if count == 1:
+                        self.cmd("next-independent", release, response=reply({
+                            "gap": None, "note": "too many grants"
+                        }), code=1)
+                        calls += 1
+                        self.advance()
+                    self.cmd("next-independent", release, code=2)
+                    self.assertEqual(len(self.calls), calls)
+                finally:
+                    self.work, self.now = old_work, old_now
+
     def test_second_unanswered_next_fences_intake_and_manual_next_cannot_bypass_quarantine(self):
         start = self.now
         params = {"handle": desk.HANDLE}

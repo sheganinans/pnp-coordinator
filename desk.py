@@ -167,6 +167,9 @@ CREATE TABLE IF NOT EXISTS request (
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
+CREATE TABLE IF NOT EXISTS independent_next (
+    release_request TEXT PRIMARY KEY REFERENCES request(id),
+    next_request TEXT NOT NULL UNIQUE REFERENCES request(id));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -427,6 +430,20 @@ def _quarantine_next(db, rid, now):
         return False
     db.execute("INSERT OR IGNORE INTO intake_quarantine VALUES (?,?)", (rid, now))
     return True
+
+
+def _independent_release(db, release_id, active):
+    """One new ordinary request after a recorded release failure, not release recovery."""
+    req = db.execute(
+        "SELECT gap,lease,received,status,body FROM request "
+        "WHERE id=? AND action='release' AND outcome IS NULL", (release_id,)
+    ).fetchone()
+    require(req is not None and req["received"] is not None and req["status"] == 500
+            and req["body"] == b"error code: 1101\n"
+            and any((r["id"], r["gap"]) == (req["lease"], req["gap"]) for r in active),
+            "need an exact unresolved Worker 1101 release for a recorded holding")
+    require(not db.execute("SELECT 1 FROM independent_next WHERE release_request=?",
+                           (release_id,)).fetchone(), "independent next already attempted for this release")
 
 
 def _draining(db):
@@ -727,10 +744,15 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
     target = reason = gap = None
+    independent = getattr(args, "independent_release", None)
     if action == "next":
         quarantine = _quarantine_rows(db) if scheduled else []
+        if independent is not None:
+            require(scheduled and not args.hard and named_work is None, "independent intake is ordinary only")
+            _independent_release(db, independent, active)
         require(len(active) + len(quarantine) < CAPACITY, "five leases or reserved slots already held")
-        require(not _blocking_pending(db, quarantine), "reconcile pending requests first")
+        permitted = quarantine if independent is None else (*quarantine, independent)
+        require(not _blocking_pending(db, permitted), "reconcile other pending requests first")
         require(not quarantine or not args.hard, "only unqualified ordinary intake while a slot is reserved")
         params = {"handle": HANDLE}
         if active or quarantine:
@@ -783,9 +805,15 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
         elif _latched_stop(db):
             raise _UpstreamStopped(_STOPPED)
         if action == "next" and _draining(db):
-            if scheduled:
+            if scheduled and independent is None:
                 raise _ScheduleChanged
             raise DeskError("new grants paused for drain")
+        if independent is not None:
+            now = clock()
+            plan = _schedule_plan(status(args.work, now, _read_ref=False), now,
+                                  permitted_pending=(independent,))
+            require(plan.action is not None and plan.action.command == "next",
+                    f"independent intake blocked: {plan.blocker}")
         if intent is not None:
             # Local releases, authority and beat deadlines may have changed
             # during the Git probe. Recheck before reserving the transport.
@@ -807,6 +835,8 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
         if action == "next":
             intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
+            if independent is not None:
+                db.execute("INSERT INTO independent_next VALUES (?,?)", (independent, rid))
         # Transfer intent to the pending request atomically; recovery, not the
         # queue, owns it from here, even if the process dies before sending.
         if action == "release":
@@ -989,10 +1019,11 @@ class _SchedulePlan:
     gap: str | None = None
 
 
-def _schedule_plan(state, now):
+def _schedule_plan(state, now, *, permitted_pending=()):
     if state["authority"] != "authorized":
         return _SchedulePlan(blocker="standby")
     pending = {req["gap"] for req in state["pending"]}
+    permitted_expired = {req["gap"] for req in state["pending"] if req["id"] in permitted_pending}
     for row in state.get("queued_releases", ()):
         if row["gap"] not in pending:
             return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=row["gap"])
@@ -1006,7 +1037,8 @@ def _schedule_plan(state, now):
     for lease in active:
         gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
         if expiry <= now:
-            expired = expired or gap
+            if gap not in permitted_expired:
+                expired = expired or gap
         elif gap not in pending:
             due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
             if now >= min(due, expiry - REQUEST_TIMEOUT):
@@ -1015,7 +1047,7 @@ def _schedule_plan(state, now):
     if renew is not None and now >= turn:
         return _SchedulePlan(argparse.Namespace(command="beat", gap=renew[1]), "renewal_due", gap=renew[1])
     quarantine = state.get("quarantined_intake", ())
-    if any(req["id"] not in quarantine for req in state["pending"]):
+    if any(req["id"] not in quarantine and req["id"] not in permitted_pending for req in state["pending"]):
         return _SchedulePlan(blocker="pending_request")
     if expired:
         return _SchedulePlan(blocker="expired_lease", gap=expired)
@@ -1131,6 +1163,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    p = sub.add_parser("next-independent", help="operator-authorized one-shot ordinary intake after exact release failure")
+    p.add_argument("release_request", help="unresolved Worker 1101 release request ID (not a lease UUID)")
     check_step = sub.add_parser("check-step", help="public preflight: exit 3 on terminal step, 120 on upstream STOP")
     check_step.add_argument("gap")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
@@ -1195,6 +1229,17 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 _observe_stop(work, upstream.refresh(work))
                 with writer(work) as db:
                     code, message = dispatch(db, args, authority(work), clock, transport)
+        elif args.command == "next-independent":
+            authority(work)
+            refreshed = upstream.refresh(work)
+            require(refreshed is not None, "need fresh accepted upstream before independent intake")
+            _guard_stop(work, refreshed)
+            # Use the sole transport lock, even while the scheduler waits on
+            # the old release. This command does not start a scheduler or loop.
+            with writer(work) as db:
+                request = argparse.Namespace(command="next", hard=False, work=work,
+                                             independent_release=args.release_request)
+                code, message = dispatch(db, request, authority(work), clock, transport, scheduled=True)
         elif args.command == "arm":
             authority(work)
             _arm(work, upstream.refresh(work))
