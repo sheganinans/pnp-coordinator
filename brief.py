@@ -577,7 +577,12 @@ def brief(args):
     sections.extend(["## Nearby proofs to inspect",
                      "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
-                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Find the first differing hypothesis and replay the certificate, witness or transfer argument before formalizing. Record the source commit/path, changed parameters, passed checks and uncovered cases. A similar statement does not authorize copying proof bytes or importing its module.",
+                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
+                     "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
+                     "If a pinned accepted helper matches, you may port its necessary implementation into the "
+                     "assigned file's helper namespace; independent reimplementation is not required. Attribute the "
+                     "source commit and path, retain applicable notices, and identify adaptations in checker-safe "
+                     "comments. Use only the posted dependency list and check the exact posted theorem.",
                      f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
                      f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
                      f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
