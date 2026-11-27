@@ -87,7 +87,7 @@ For a planned Main restart with active leads, use `python3 desk.py drain` instea
 
 ### EC2 worker recovery
 
-The six `pnp-ec2-*.service` workers use transient user units. Linger keeps the user manager alive after SSH disconnect; it does not restore those units after a reboot. `bash ops/ec2-workers.sh status` shows expected units, process state, PID and restart count. `bash ops/ec2-workers.sh plan` prints the deployed commands; add a suffix such as `desk` to print only one. Neither command starts, stops, or arms anything. The Omp-service recipes below apply to non-EC2 supervision only.
+The `pnp-ec2-*.service` workers use transient user units. Linger keeps the user manager alive after SSH disconnect; it does not restore those units after a reboot. `bash ops/ec2-workers.sh status` shows expected units, process state, PID and restart count. `bash ops/ec2-workers.sh plan` prints the deployed commands; add a suffix such as `desk` to print only one. Neither command starts, stops, or arms anything. The Omp-service recipes below apply to non-EC2 supervision only.
 
 After an authorized outage, verify the sole owner, parked laptop, exact live transcript, pinned runtime/profile and trusted upstream STOP state. Reattach to the existing Main using `~/.local/state/pnp/runtime/tmux/bin/tmux -S "$XDG_RUNTIME_DIR/pnp-live/tmux" attach-session -t pnp-main`; if it is gone, use the exact saved session and the [native terminal recipe](#native-live-terminal), never a new transcript. Reconcile pending desk writes, remote publication and native attempts before replacing their workers; preserve every quarantine. Adopt any healthy unit. Run only the reviewed command for a missing unit, after confirming no legacy Omp replacement owns it. Check the current PID and startup journal for each unit (`journalctl --user -u pnp-ec2-NAME.service`); then check desk, dispatch, lifecycle and frontier status as in the resume checklist. The lifecycle runner must report two check slots unless a different bound was authorized.
 
@@ -401,9 +401,21 @@ Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS
 
 ## Frontier knowledge
 
-The Frontier collector, broad upstream PR monitoring, and Opportunities scouts and nominations are retired. The private `.workdir/frontier/` archive remains on disk: accepted Git objects, observed PR and publication versions, proof cards, and historical review and attempt records. Do not refresh or delete it to operate the proof loop. Fresh accepted pins still come from `proof.sh fetch`; exact own-PR confirmation and rejection repair are separate.
+The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. They do not feed proof briefs, agent tools, notifications or decisions. Opportunities, research summarizers, scout/helper dispatch, ranking and nominations remain retired. Fresh accepted proof pins still come from `proof.sh fetch`; exact own-PR feedback and repair remain separate.
 
 Use `python3 frontier.py status` for recorded checkpoints, `history GAP` or `history '#PR'` for retained versions, and `research [PATH]` or `hub [map|graveyard|papers]` for archived publications. Absence from the archive says nothing about current upstream. `core`, `notes`, `catalog`, `commits`, and `structure` provide bounded local lookup. Keep the returned pin when paging. The optional `frontier_lookup` tool provides these bounded views without network access or a model request.
+
+### Passive collection
+
+On EC2 use the three commands from `ops/ec2-workers.sh plan` with suffixes `frontier`, `desk-observe`, and `board-observe`. Start or stop these units independently without pausing intake or restarting Main. The collector locks exclude a second writer for the same source.
+
+| Source | What is retained | Inspect |
+|---|---|---|
+| Frontier | Bounded accepted Git checkpoints and path changes, sampled public PR identities and hub versions. The new archive resumes accepted history from the old checkpoint if available. | `python3 frontier_collector.py status` |
+| Our desk | An incremental copy of safe RPC timing, request mode, HTTP status, gap and outcome fields from the existing read-only journal connection. Revisit unresolved requests to capture late replies. No request IDs, payloads, receipts, or credentials are copied. | `python3 desk_observer.py status` → `desk_journal_source` |
+| Public desk board | Versioned, content-addressed snapshots of `/desk/board` via unauthenticated GET; this is advertised work, not what the scheduler was offered or granted. | `python3 desk_observer.py status` → `desk_board_source` |
+
+Inspect stored data on demand. Partial or stale observations do not establish an upstream change or absence. For rollback, stop only the affected collector and retain its archive and lock file.
 
 Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
 
@@ -437,7 +449,7 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/verifier.lock` | Coordinator proof wrappers share this inode for rotation and verification. Do not remove it while the verifier or a proof wrapper is in use. |
 | `.workdir/verifier-objects.git`, `.workdir/verifier-objects.lock` | Lifecycle-owned accepted-only object cache referenced by staged checkouts. No private refs or alternate object store. Retain while any stage may be used; rebuild from trusted accepted main only with the runner stopped and retained stages accounted for. |
 | `.workdir/upstream-fetch.lock` | Serializes the shared accepted-ref update for concurrent preparation and publication. Do not remove while a fetch might own it. |
-| `.workdir/frontier/` | Frozen public Git, indices, observations, historical Opportunities records, reviewed notes, proof cards and analysis. Preserve referenced pins and evidence; do not restart retired collectors or prune the archive wholesale. |
+| `.workdir/frontier/` | Historical public Git, indices, reviewed notes, proof cards, and Opportunities evidence. Keep referenced pins and records. Passive collection has a separate `collection/` directory; do not feed it to agents or prune the archive wholesale. |
 | `policy_version` and `policy_scan` in `.workdir/frontier/frontier.sqlite3`; `.workdir/frontier/policy-watch.lock` | Independent live upstream policy watcher and operator review journal. Retain exact versions and reasons. Keep the lock inode while a watcher or scan may own it. |
 | `.workdir/frontier/grants/` | Coordinator-derived posted-target projections, one latest safe copy per canonical gap. Not lease state. Rebuildable from live preparation; contains no raw receipts or tokens. May prune these copies when not in use without touching retained proof or research evidence. |
 | `.workdir/runs/`, `.workdir/verify/`, `.workdir/prepare.*` | Task-owned worktrees, briefs, evidence, checker logs and transient preparation. Remove completed trees with `git worktree remove` only after in-use checks and evidence/ref preservation. Do not discard unresolved negative results, ready bytes, or untracked work. |

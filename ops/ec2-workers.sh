@@ -12,6 +12,9 @@ workers=(
     'repair repair_inbox.py watch'
     'policy upstream_policy.py watch'
     'prune prune_runs.py watch'
+    'frontier frontier_collector.py watch'
+    'desk-observe desk_observer.py watch-desk'
+    'board-observe desk_observer.py watch-board'
 )
 
 usage() {

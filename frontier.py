@@ -15,6 +15,7 @@ from frontier_catalog import build as build_catalog, git_history, query as query
 
 WORK = Path(__file__).resolve().parent / '.workdir'
 DEFAULT = WORK / 'frontier'
+COLLECTION = DEFAULT / 'collection'
 HUB_RESOURCES = ('map', 'graveyard', 'papers')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 SHA = re.compile(r'[0-9a-f]{40}')
