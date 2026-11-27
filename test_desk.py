@@ -1215,7 +1215,7 @@ class DeskCommands(unittest.TestCase):
         original, release = self.independent_next_fixture(3)
         with desk.writer(self.work) as db, db:
             db.execute("UPDATE lease SET expiry=? WHERE gap='L-meta-1'", (self.now - 1,))
-        self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+        self.assertIsNone(self.status()["intake"]["blocker"])
         self.assertEqual(self.cmd("next-independent", release, response=reply(receipt(4))), "grant L-meta-4")
         state = self.status()
         self.assertEqual({r["id"] for r in state["pending"]}, {original, release})
@@ -1255,6 +1255,138 @@ class DeskCommands(unittest.TestCase):
                     self.assertEqual(len(self.calls), calls)
                 finally:
                     self.work, self.now = old_work, old_now
+
+    def test_schedule_allows_one_ordinary_next_for_an_ended_release_and_quarantine(self):
+        gap = self.acquire(1)
+        self.advance()
+        start = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        old = []
+
+        def checkpoints():
+            self.cmd("queue-release", gap, "other")
+            yield start + 1
+            old.extend(self.status()["pending"])
+            yield start + 14
+            yield start + 15
+            yield start + 30
+
+        self.run_schedule(ordinary_only=False, jumps=checkpoints(), requests=[
+            (start, "next", params, TimeoutError()),
+            (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+             desk.Reply(500, None, b"error code: 1101\n")),
+            (start + 15, "next", params, reply(receipt(2))),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], old)
+        self.assertEqual(state["undispatched"], [gap, "L-meta-2"])
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.cmd("dispatched", "L-meta-2")
+        self.run_schedule(ordinary_only=False, arm=False, jumps=[start + 45], requests=[])
+        self.cmd("arm", code=2)
+        self.assertEqual(self.status()["pending"], old)
+        self.assertEqual(self.status()["undispatched"], [gap])
+
+    def test_automatic_independent_next_replans_when_renewal_becomes_due_before_send(self):
+        gap, renewal = self.acquire(1), self.acquire(2)
+        self.advance()
+        start = self.now
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE lease SET expiry=?,beat=? WHERE gap=?",
+                       (start + 16 + desk.REQUEST_TIMEOUT, start, renewal))
+        params = {"handle": desk.HANDLE, "another": "1"}
+        original_dispatch = desk.dispatch
+
+        def dispatch(db, args, *rest, **kwargs):
+            if getattr(args, "independent_release", None) and self.now == start + 15:
+                self.now += 1
+            return original_dispatch(db, args, *rest, **kwargs)
+
+        def checkpoints():
+            self.cmd("queue-release", gap, "other")
+            yield from (start + 1, start + 15, start + 21, start + 36)
+
+        with patch.object(desk, "dispatch", dispatch):
+            self.run_schedule(jumps=checkpoints(), requests=[
+                (start, "next", params, TimeoutError()),
+                (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+                 desk.Reply(500, None, b"error code: 1101\n")),
+                (start + 16, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (start + 21, "next", params, reply(receipt(3))),
+            ])
+        self.assertIn("L-meta-3", self.status()["undispatched"])
+
+    def test_automatic_independent_next_does_not_repeat_or_promote_ambiguous_grants(self):
+        for release_reply, intake_reply, extra in (
+            (desk.Reply(500, None, b"other failure"), None, ()),
+            (TimeoutError(), None, ()),
+            (desk.Reply(500, None, b"error code: 1101\n"), TimeoutError(), (None,)),
+            (desk.Reply(500, None, b"error code: 1101\n"),
+             reply(receipt(2) | {"gap": receipt(1)["gap"]}), (200,)),
+            (desk.Reply(500, None, b"error code: 1101\n"),
+             reply(receipt(2) | {"lease": receipt(1)["lease"]}), (200,)),
+        ):
+            with self.subTest(release=type(release_reply).__name__, next=type(intake_reply).__name__), \
+                    tempfile.TemporaryDirectory(dir=self.work) as path:
+                old_work, old_now = self.work, self.now
+                try:
+                    self.work = Path(path)
+                    self.authorize()
+                    gap = self.acquire(1)
+                    self.advance()
+                    start = self.now
+                    params = {"handle": desk.HANDLE, "another": "1"}
+                    old = []
+
+                    def checkpoints():
+                        self.cmd("queue-release", gap, "other")
+                        yield start + 1
+                        old.extend(self.status()["pending"])
+                        yield start + 15
+                        yield start + 30
+
+                    expected = [
+                        (start, "next", params, TimeoutError()),
+                        (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"}, release_reply),
+                    ]
+                    if intake_reply is not None:
+                        expected.append((start + 15, "next", params, intake_reply))
+                    self.run_schedule(jumps=checkpoints(), requests=expected)
+                    state = self.status()
+                    self.assertEqual(state["pending"][:2], old)
+                    self.assertEqual(tuple(r["status"] for r in state["pending"][2:]), extra)
+                    self.assertEqual(state["quarantined_intake"], [old[0]["id"]])
+                    self.assertEqual(state["undispatched"], [gap])
+                    self.assertEqual(state["intake"]["blocker"], "pending_request")
+                finally:
+                    self.work, self.now = old_work, old_now
+
+    def test_automatic_independent_next_does_not_send_when_stop_latches_after_planning(self):
+        gap = self.acquire(1)
+        self.advance()
+        start = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        original_dispatch = desk.dispatch
+
+        def dispatch(db, args, *rest, **kwargs):
+            if getattr(args, "independent_release", None):
+                with desk._local_writer(self.work) as local:
+                    desk._latch_stop(local, "a" * 40)
+            return original_dispatch(db, args, *rest, **kwargs)
+
+        def checkpoints():
+            self.cmd("queue-release", gap, "other")
+            yield from (start + 1, start + 15, start + 30)
+
+        with patch.object(desk, "dispatch", dispatch):
+            self.run_schedule(jumps=checkpoints(), requests=[
+                (start, "next", params, TimeoutError()),
+                (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+                 desk.Reply(500, None, b"error code: 1101\n")),
+            ])
+        self.assertEqual(self.status()["intake"]["blocker"], "upstream_stop")
+        with desk.writer(self.work) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM independent_next").fetchone())
 
     def test_second_unanswered_next_fences_intake_and_manual_next_cannot_bypass_quarantine(self):
         start = self.now

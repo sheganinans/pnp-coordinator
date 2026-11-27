@@ -433,18 +433,37 @@ def _quarantine_next(db, rid, now):
     return True
 
 
-def _independent_release(db, release_id, active):
-    """One new ordinary request after a recorded release failure, not release recovery."""
+def _ended_worker_release(db, release_id, active):
     req = db.execute(
         "SELECT gap,lease,received,status,body FROM request "
         "WHERE id=? AND action='release' AND outcome IS NULL", (release_id,)
     ).fetchone()
-    require(req is not None and req["received"] is not None and req["status"] == 500
+    return (req is not None and req["received"] is not None and req["status"] == 500
             and req["body"] == b"error code: 1101\n"
-            and any((r["id"], r["gap"]) == (req["lease"], req["gap"]) for r in active),
+            and any((r["id"], r["gap"]) == (req["lease"], req["gap"]) for r in active))
+
+
+def _independent_attempted(db, release_id):
+    return db.execute("SELECT 1 FROM independent_next WHERE release_request=?", (release_id,)).fetchone() is not None
+
+
+def _independent_release(db, release_id, active):
+    """One new ordinary request after a recorded release failure, not release recovery."""
+    require(_ended_worker_release(db, release_id, active),
             "need an exact unresolved Worker 1101 release for a recorded holding")
-    require(not db.execute("SELECT 1 FROM independent_next WHERE release_request=?",
-                           (release_id,)).fetchone(), "independent next already attempted for this release")
+    require(not _independent_attempted(db, release_id), "independent next already attempted for this release")
+
+
+def _automatic_independent_release(db, pending, quarantine):
+    if len(pending) != 2 or len(quarantine) != 1:
+        return None
+    release, = (r for r in pending if r["id"] != quarantine[0])
+    if (release["action"] == "release" and release["status"] == 500
+            and db.execute("SELECT 1 FROM sqlite_master WHERE name='independent_next'").fetchone()
+            and _ended_worker_release(db, release["id"], held(db))
+            and not _independent_attempted(db, release["id"])):
+        return release["id"]
+    return None
 
 
 def _draining(db):
@@ -524,6 +543,8 @@ def status(work, now, *, _read_ref=True):
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
                 if quarantine := _quarantine_rows(db):
                     out["quarantined_intake"] = quarantine
+                    if release := _automatic_independent_release(db, out["pending"], quarantine):
+                        out["independent_release"] = release
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
                 out["queued_releases"] = [dict(r) for r in db.execute(
                     "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
@@ -749,7 +770,7 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
     if action == "next":
         quarantine = _quarantine_rows(db) if scheduled else []
         if independent is not None:
-            require(scheduled and not args.hard and named_work is None, "independent intake is ordinary only")
+            require(scheduled and not args.hard, "independent intake is ordinary only")
             _independent_release(db, independent, active)
         require(len(active) + len(quarantine) < CAPACITY, "five leases or reserved slots already held")
         permitted = quarantine if independent is None else (*quarantine, independent)
@@ -779,7 +800,7 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
             floor = max(floor, _poll_at(db))
         require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     intent = skipped = None
-    if action == "next" and not args.hard and named_work is not None and not quarantine:
+    if action == "next" and independent is None and not args.hard and named_work is not None and not quarantine:
         intent = _queued_named(db)
         if intent is not None:
             if not _fresh_named(intent, now):
@@ -811,10 +832,15 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
             raise DeskError("new grants paused for drain")
         if independent is not None:
             now = clock()
-            plan = _schedule_plan(status(args.work, now, _read_ref=False), now,
-                                  permitted_pending=(independent,))
-            require(plan.action is not None and plan.action.command == "next",
-                    f"independent intake blocked: {plan.blocker}")
+            state = status(named_work or args.work, now, _read_ref=False)
+            if named_work is None:
+                plan = _schedule_plan(state, now, permitted_pending=(independent,))
+                require(plan.action is not None and plan.action.command == "next",
+                        f"independent intake blocked: {plan.blocker}")
+            else:
+                plan = _schedule_plan(state, now, allow_independent=True)
+                if getattr(plan.action, "independent_release", None) != independent:
+                    raise _ScheduleChanged
         if intent is not None:
             # Local releases, authority and beat deadlines may have changed
             # during the Git probe. Recheck before reserving the transport.
@@ -1061,9 +1087,12 @@ class _SchedulePlan:
     gap: str | None = None
 
 
-def _schedule_plan(state, now, *, permitted_pending=()):
+def _schedule_plan(state, now, *, permitted_pending=(), allow_independent=False):
     if state["authority"] != "authorized":
         return _SchedulePlan(blocker="standby")
+    independent = state.get("independent_release") if allow_independent else None
+    if independent is not None:
+        permitted_pending = (independent,)
     pending = {req["gap"] for req in state["pending"]}
     permitted_expired = {req["gap"] for req in state["pending"] if req["id"] in permitted_pending}
     for row in state.get("queued_releases", ()):
@@ -1101,7 +1130,7 @@ def _schedule_plan(state, now, *, permitted_pending=()):
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
-    return _SchedulePlan(argparse.Namespace(command="next", hard=False))
+    return _SchedulePlan(argparse.Namespace(command="next", hard=False, independent_release=independent))
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
@@ -1147,7 +1176,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if reported.get(gap) != alerts[gap]:
                     print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
             reported = alerts
-            plan = _schedule_plan(state, now)
+            plan = _schedule_plan(state, now, allow_independent=True)
             if plan.action is None:
                 # State can change on arm/disarm, renewal, recovery or release.
                 # Recheck locally without holding the writer while asleep.
@@ -1169,11 +1198,11 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 a = authority(work)
                 now = clock()
                 state = status(work, now, _read_ref=plan.action.command != "release")
-                args = _schedule_plan(state, now).action
+                args = _schedule_plan(state, now, allow_independent=True).action
                 if args is None or (plan.action.command == "release" and args.command != "release"):
                     continue
                 if args.command == "next":
-                    args.hard = hard_next and not state.get("quarantined_intake")
+                    args.hard = hard_next and not state.get("quarantined_intake") and args.independent_release is None
                 try:
                     code, message = dispatch(db, args, a, clock, transport, named_work=work, scheduled=True)
                 except _QuarantinedRequest as exc:
@@ -1246,7 +1275,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
         if args.command == "status":
             now = clock()
             state = status(work, now)
-            plan = _schedule_plan(state, now)
+            plan = _schedule_plan(state, now, allow_independent=True)
             state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
             state["queued_releases"] = [
                 {"gap": row["gap"], "reason": row["reason"]}
