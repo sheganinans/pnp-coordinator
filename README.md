@@ -144,6 +144,8 @@ timeout 60s prlimit --as=268435456: --fsize=67108864: -- "$SAT_BIN/cadical" inpu
 "$SAT_BIN/python" -c 'from importlib.metadata import version; print(version("python-sat"))'
 ```
 
+Set search limits on the command (`prlimit`) or in a subshell (`(ulimit -v …; exec command)`). A bare `ulimit` in a persistent tool shell also caps later Lean builds and can make Lake fail to create threads.
+
 Apply the same bounds when running a PySAT script. Choose limits within the inherited hard limits (`ulimit -Hv` for virtual memory in KiB); the example allows 256 MiB of memory and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
 
 ## Launching the scheduler

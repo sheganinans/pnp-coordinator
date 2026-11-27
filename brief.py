@@ -538,7 +538,9 @@ def brief(args):
             fence(f"SAT_BIN={shlex.quote(str(solver_bin))}\n"
                   '"$SAT_BIN/cadical" --version\n'
                   '"$SAT_BIN/python" -c \'from pysat.card import CardEnc; from pysat.solvers import Solver\'', "sh"),
-            "Run searches in assigned scratch with time, memory and trace-size bounds. Save the command, "
+            "Run searches in assigned scratch with time, memory and trace-size bounds. Use `prlimit` on the "
+            "search command or set `ulimit` inside a subshell; never set it in the persistent tool shell, "
+            "where it can also cap later Lean builds. Save the command, "
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
