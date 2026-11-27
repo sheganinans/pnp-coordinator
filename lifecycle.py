@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import subprocess
 import time
 
 import desk
@@ -480,10 +481,25 @@ def submit(work, capability, filename, sha256, now=None):
         return _status(row, current)
 
 
-def retry_check(work, run, revision, now=None):
-    """Main may enqueue the frozen bytes again after a pre-publication checker fault."""
+def retry_check(work, run, revision, now=None, *, pin=None):
+    """Main may requeue the frozen bytes before any publication reservation."""
     work, run = _run_paths(work, run)
     desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    previous = None
+    if pin is not None:
+        accepted = desk.upstream.accepted(work)
+        desk.require(accepted is not None and not accepted.stopped and pin == accepted.sha,
+                     "expected the exact current accepted pin without STOP")
+        with _reader(work) as db:
+            prior = (db.execute("SELECT base FROM lead_job WHERE run=? AND revision=?",
+                                (str(run), revision)).fetchone() if _has_table(db) else None)
+        if prior is None or prior[0] == pin:
+            raise desk.DeskError("expected a different frozen base")
+        previous = prior[0]
+        try:
+            desk.upstream._git(desk.upstream._base(work), "merge-base", "--is-ancestor", previous, pin)
+        except (OSError, subprocess.SubprocessError):
+            raise desk.DeskError("new pin must descend from the frozen base") from None
     with desk._local_writer(work) as db:
         now = _now(now)
         row = (db.execute(SELECT_JOB + " WHERE j.run=?", (str(run),)).fetchone()
@@ -492,17 +508,22 @@ def retry_check(work, run, revision, now=None):
                      "expected a live dispatched run without a release decision")
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
-        # Every publication path keeps readiness, and a push is reserved with a
-        # commit before transport. A blocked row with any of these is not a checker retry.
-        desk.require(all(row[key] is None for key in ("ready", "commit_sha", "pr")),
+        # A pre-push compatibility block can discard old readiness only by
+        # starting a new isolated check. Never discard a remote reservation.
+        desk.require(row["commit_sha"] is None and row["pr"] is None,
                      "publication state exists; reconcile it without retrying the checker")
+        if pin is None:
+            desk.require(row["ready"] is None, "publication state exists; recheck on an accepted pin")
+        else:
+            desk.require(row["base"] == previous and row["ready"] is not None and not desk._latched_stop(db),
+                         "expected a locally checked, pre-push block without STOP")
         desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
                                    (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
         source = db.execute("SELECT source FROM lead_job WHERE lease=?", (row["lease"],)).fetchone()[0]
         desk.require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == row["source_sha"],
                      "frozen candidate bytes are missing or do not match their digest")
-        db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL
-                      WHERE lease=?""", (now, row["lease"]))
+        db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL,
+                      base=?,ready=NULL WHERE lease=?""", (now, pin or row["base"], row["lease"]))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 

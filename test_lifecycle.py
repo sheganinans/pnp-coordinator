@@ -297,6 +297,38 @@ class Lifecycle(unittest.TestCase):
         self.now += 13
         self.assertEqual(timings(), {"queue": 4, "checker": 7, "pass_to_pr": 13})
 
+    def test_forward_recheck_replaces_readiness_not_bytes_and_refuses_a_fork_reservation(self):
+        pin = "b" * 40
+        accepted = desk.upstream.Accepted(pin, False)
+        for reserved in (False, True):
+            with (self.subTest(reserved=reserved), tempfile.TemporaryDirectory(dir=self.work) as work,
+                  patch.object(self, "work", Path(work))):
+                authority = self.work / "authority.json"
+                authority.write_text(json.dumps(self.auth))
+                authority.chmod(0o600)
+                _, _, run, cap = self.issue()
+                candidate = self.write_candidate(run)
+                self.submit(cap)
+                self.assertTrue(self.transition(self.job(), "checking"))
+                self.assertTrue(self.transition(self.job(), "ready", ready={"base": BASE}))
+                if reserved:
+                    self.assertTrue(self.transition(self.job(), "push_pending", commit_sha="c" * 40))
+                self.assertTrue(self.transition(self.job(), "blocked"))
+                candidate.unlink()
+                with (patch.object(desk.upstream, "accepted", return_value=accepted),
+                      patch.object(desk.upstream, "_git", return_value=b"")):
+                    with self.assertRaisesRegex(desk.DeskError, "exact current accepted pin"):
+                        lifecycle.retry_check(self.work, run, 1, now=self.now, pin="d" * 40)
+                    if reserved:
+                        with self.assertRaisesRegex(desk.DeskError, "publication state exists"):
+                            lifecycle.retry_check(self.work, run, 1, now=self.now, pin=pin)
+                        self.assertEqual(self.inspect(cap)["revision"], 1)
+                    else:
+                        lifecycle.retry_check(self.work, run, 1, now=self.now, pin=pin)
+                        job = self.job()
+                        self.assertEqual((job["phase"], job["revision"], job["base"], job["ready"], job["source"]),
+                                         ("queued", 2, pin, None, SOURCE))
+
     def test_accepted_path_skips_checker_or_push_and_queues_exact_release(self):
         for stage in ("verify", "preflight"):
             with (self.subTest(stage=stage), tempfile.TemporaryDirectory(dir=self.work) as work,

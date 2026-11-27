@@ -311,6 +311,7 @@ def main():
     retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
+    retry.add_argument('--pin', help='forward recheck of a locally ready candidate before a fork write')
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -320,7 +321,7 @@ def main():
             print(json.dumps(lifecycle.inventory(desk.WORK)))
             return
         if args.command == 'retry-check':
-            print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision)))
+            print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision, pin=args.pin)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':
