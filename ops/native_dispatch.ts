@@ -19,13 +19,14 @@ export interface NativeDispatchOptions {
 }
 
 type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
-  'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record';
+  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record';
 
 export type NativeDispatchReport =
   | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
   | ({ state: 'fault'; gap?: never } & NativeExplorationFault)
   | ({ state: 'opportunity-settled'; gap?: never } & NativeExplorationSettled)
   | ({ state: 'dispatched' | 'stale'; gap: string; run: string } & Receipt)
+  | { state: 'policy'; revision: string }
   | { state: 'detached'; reason: 'stopped' | 'owner-changed' };
 
 export interface NativeDispatchAttachment {
@@ -44,7 +45,7 @@ interface Binding { gap: string; run: string; ref: string }
 interface Reservation extends Binding { attempt: string }
 interface Receipt { job: string; agent: string }
 type Pending = Reservation & Receipt;
-interface Held extends Binding { attempt?: string; invoking: boolean }
+interface Held extends Binding { expiry: number; attempt?: string; invoking: boolean }
 interface Status { armed: boolean; held: unknown[] }
 interface BridgeTool {
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
@@ -73,8 +74,14 @@ const POLL_MS = 1000;
 const CLI_MS = 5000;
 const EVAL_SECONDS = 8;
 const ADMISSION_MS = 12000;
-const PRIOR_LIMIT = 3;
 const PROOF_CAPACITY = 5; // Keep room for the ordinary desk capacity, even before grants arrive.
+
+interface ProofPolicy {
+  readonly order: 'ledger' | 'expiry';
+  readonly retainedNotes: number;
+  readonly guidance: string;
+  readonly revision: string;
+}
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -111,24 +118,26 @@ function readHeld(value: unknown, runs: string, sessionId: string): Held | undef
   const row = object(value);
   if (!row || typeof row.state !== 'string') throw new Error('invalid held row');
   if (row.state !== 'ready' && row.state !== 'dispatch-reserved' && row.state !== 'dispatch-invoking') return;
-  const { gap, run, ref } = row;
+  const { gap, run, ref, expiry } = row;
   if (!matches(gap, GAP) || gap.length > 160 || !absolute(run) || dirname(run) !== runs ||
-      !matches(basename(run), RUN_NAME) || UUID.test(basename(run)) || !matches(ref, SHA)) {
+      !matches(basename(run), RUN_NAME) || UUID.test(basename(run)) || !matches(ref, SHA) ||
+      typeof expiry !== 'number' || !Number.isFinite(expiry)) {
     throw new Error('invalid held binding');
   }
   if (row.state === 'ready') {
     if (row.claim !== undefined) throw new Error('ready binding has a claim');
-    return { gap, run, ref, invoking: false };
+    return { gap, run, ref, expiry, invoking: false };
   }
   const claim = object(row.claim);
   const invoking = row.state === 'dispatch-invoking';
   if (!claim || !matches(claim.attempt, ATTEMPT) || !matches(claim.session, NATIVE_ID) ||
       claim.phase !== (invoking ? 'invoking' : 'reserved')) throw new Error('invalid native claim');
   if (claim.session !== sessionId) return;
-  return { gap, run, ref, attempt: claim.attempt, invoking };
+  return { gap, run, ref, expiry, attempt: claim.attempt, invoking };
 }
 
-async function previousNotes(binding: Binding): Promise<string[]> {
+async function previousNotes(binding: Binding, limit: number): Promise<string[]> {
+  if (limit === 0) return [];
   const runs = dirname(binding.run);
   const prefix = `${binding.gap}-`;
   const suffix = /^(\d{1,12})-[A-Za-z0-9_]+$/;
@@ -149,18 +158,19 @@ async function previousNotes(binding: Binding): Promise<string[]> {
     }
     dirs.sort((a, b) => b.epoch - a.epoch || b.name.localeCompare(a.name));
     const notes: string[] = [];
-    for (const { name } of dirs.slice(0, 4 * PRIOR_LIMIT)) {
+    for (const { name } of dirs.slice(0, 4 * limit)) {
       const path = join(runs, name, 'work.md');
       try {
         if ((await lstat(path)).isFile() && await realpath(path) === path) notes.push(path);
       } catch { /* Older context is advisory. */ }
-      if (notes.length === PRIOR_LIMIT) break;
+      if (notes.length === limit) break;
     }
     return notes;
   } catch { return []; }
 }
 
-function assignment(binding: Binding, root: string, scope: string, frontier: boolean, notes: string[], helpers: boolean): string {
+function assignment(binding: Binding, root: string, scope: string, frontier: boolean, notes: string[],
+    helpers: boolean, guidance: string): string {
   const { gap, run, ref } = binding;
   return [
     `Own the exact prepared assignment for ${gap}. Read ${JSON.stringify(join(run, 'brief.md'))} for the posted statement, mode, assumptions, authorized bounds or shard, and pinned examples. Accepted pin: ${ref}.`,
@@ -173,7 +183,7 @@ function assignment(binding: Binding, root: string, scope: string, frontier: boo
     ...(helpers ? [
       `Only for a complete or imminently PR-ready ordinary proof: if a private helper could be useful, use ${scope} assist_status to check for existing advisory work. If needed, use assist with evidence giving only the standalone abstract statement and assumptions. Keep working, and never wait for help or delay checking, submission or release. Replay any useful result yourself and submit through the normal scoped tool. Do not give the helper the posted target, checkout, credentials or tool access.`,
     ] : []),
-    'Choose a checked method or a concrete route to the whole target and test its load-bearing premise against the posted hypotheses. Stay within the exact posted shard on search work and distinguish a bounded exclusion from a theorem or refutation. If no feasible route remains, give the exact blocker via finish or return the evidence to Main for modes outside the tool. Use specialists only for independent checks that could close a missing premise; give them their own scratch and no completion capability. Do not treat an open competing PR as settlement.',
+    guidance,
     ...(frontier ? ['Use the optional local frontier_lookup at the accepted pin when applicable; a miss does not establish absence. Pass relevant evidence, not the tool, to specialists.'] : []),
   ].join('\n\n');
 }
@@ -218,11 +228,17 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
     retained = { sessionId, sessionFile: options.sessionFile, active: false, pending: new Map(),
       proofJobs: new Set(), uncertain: new Set() };
   }
-  const host = new DispatchHost(session, root, options.python, mode, retained, options.report);
-  const attached = host.attach(options.opportunityExploration === true);
+  // Own the attachment before reading policy asynchronously; session-start
+  // callbacks must not race into a second host for the same job manager.
   retained.active = true;
   retainedBySession.set(session, retained);
-  return attached;
+  try {
+    return await new DispatchHost(session, root, options.python, mode, retained, options.report)
+      .attach(options.opportunityExploration === true);
+  } catch (error) {
+    retained.active = false;
+    throw error;
+  }
 }
 
 class DispatchHost {
@@ -236,6 +252,7 @@ class DispatchHost {
   readonly #mode: NativeMode;
   readonly #retained: Retained;
   readonly #report: NativeDispatchOptions['report'];
+  #policy: ProofPolicy | undefined;
   #helpers = false;
   #finished = false;
 
@@ -249,8 +266,33 @@ class DispatchHost {
     this.#report = report;
   }
 
-  attach(explore: boolean): NativeDispatchAttachment {
-    if (!this.#tools()) throw new Error('Main does not have retained eval and native background task mode');
+  async #loadPolicy(): Promise<ProofPolicy> {
+    try {
+      const row = object(await this.#cli('native_dispatch.py', ['policy'], this.#stop.signal));
+      if (row?.version !== 1 || (row.order !== 'ledger' && row.order !== 'expiry') ||
+          typeof row.retained_notes !== 'number' || !Number.isInteger(row.retained_notes) ||
+          row.retained_notes < 0 || row.retained_notes > 5 || typeof row.guidance !== 'string' ||
+          !row.guidance.trim() || row.guidance.length > 16 * 1024 || CONTROL.test(row.guidance) ||
+          !matches(row.revision, /^[0-9a-f]{64}$/)) {
+        throw new Error('incompatible proof policy proposal');
+      }
+      const next = { order: row.order, retainedNotes: row.retained_notes, guidance: row.guidance,
+        revision: row.revision } satisfies ProofPolicy;
+      if (this.#policy?.revision !== next.revision) {
+        this.#emit({ state: 'policy', revision: next.revision });
+      }
+      this.#policy = next;
+      this.#reported.delete('policy\0');
+    } catch (error) {
+      if (!this.#policy) throw error;
+      this.#fault('policy');
+    }
+    return this.#policy;
+  }
+
+  async attach(explore: boolean): Promise<NativeDispatchAttachment> {
+    await this.#loadPolicy();
+    if (!this.#canStart() || !this.#tools()) throw new Error('Main no longer owns retained task mode');
     const unregister = this.#session.registerSessionChangeCallback(() => this.#stop.abort());
     const proof = this.#loop();
     const stopExploration = explore ? this.#attachExploration() : undefined;
@@ -476,7 +518,7 @@ class DispatchHost {
     } catch { this.#fault('cancel', binding); }
   }
 
-  async #dispatch(held: Held, frontier: boolean): Promise<void> {
+  async #dispatch(held: Held, frontier: boolean, policy: ProofPolicy): Promise<void> {
     let operation: Operation = 'reserve';
     let binding: Reservation | undefined;
     let canCancel = true;
@@ -493,7 +535,7 @@ class DispatchHost {
       if (!this.#canStart()) return;
       operation = 'mount';
       const scope = await this.#mount(binding);
-      const notes = await previousNotes(binding);
+      const notes = await previousNotes(binding, policy.retainedNotes);
       const params = {
         context: 'Own this exact prepared P vs NP proof; the prepared brief defines the target.',
         tasks: [{
@@ -501,13 +543,15 @@ class DispatchHost {
           agent: 'task',
           solutionSpace: 'The exact conclusion, bounds and allowed proof modes are fixed by the brief. The lead chooses the method.',
           tools: frontier ? [scope, 'frontier_lookup'] : [scope],
-          task: assignment(binding, this.#root, scope, frontier, notes, this.#helpers),
+          task: assignment(binding, this.#root, scope, frontier, notes, this.#helpers, policy.guidance),
         }],
       };
       if (!this.#canStart() || !this.#tools()) return;
       operation = 'begin';
       canCancel = false; // After an ambiguous begin, read the durable claim again; do not guess its phase.
-      const result = object(await this.#action('begin', binding, [attempt, this.#retained.sessionId]));
+      const result = object(await this.#action('begin', binding, [
+        attempt, this.#retained.sessionId, '--policy-revision', policy.revision,
+      ]));
       if (result?.state === 'ineligible') { canCancel = true; return; }
       if (result?.state !== 'invoking') throw new Error('invalid start response');
       operation = 'invoke';
@@ -603,12 +647,14 @@ class DispatchHost {
       } catch { this.#fault('binding'); }
     }
     if (bindings.length === 0 || !this.#canStart()) return;
+    const policy = await this.#loadPolicy();
+    if (policy.order === 'expiry') bindings.sort((a, b) => a.expiry - b.expiry);
     if (!this.#tools()) { this.#fault('mode'); return; }
     if (!await this.#setup('lead')) return;
     const frontier = await this.#setup('frontier');
     for (const held of bindings) {
       if (!this.#canStart()) break;
-      await this.#dispatch(held, frontier);
+      await this.#dispatch(held, frontier, policy);
     }
   }
 

@@ -1,11 +1,13 @@
 """Local reservation and receipt journal for native Main-owned proof dispatch."""
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import time
 
@@ -24,6 +26,22 @@ CREATE TABLE IF NOT EXISTS native_dispatch (
 """
 _ATTEMPT = re.compile(r'[0-9a-f]{32}')
 _NATIVE_ID = re.compile(r'[A-Za-z0-9_.-]{1,160}')
+_POLICY_BYTES = 16 * 1024
+
+
+def _policy(work):
+    path = work.parent / 'ops' / 'native-proof-policy.json'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+        desk.require(stat.S_ISREG(os.fstat(handle.fileno()).st_mode), 'invalid proof policy file')
+        raw = handle.read(_POLICY_BYTES + 1)
+    desk.require(0 < len(raw) <= _POLICY_BYTES, 'invalid proof policy size')
+    data = json.loads(raw)
+    desk.require(isinstance(data, dict) and data.keys() == {'version', 'order', 'retained_notes', 'guidance'}
+                 and type(data['version']) is int and data['version'] == 1
+                 and data['order'] in ('ledger', 'expiry') and type(data['retained_notes']) is int
+                 and 0 <= data['retained_notes'] <= 5 and isinstance(data['guidance'], str)
+                 and data['guidance'].strip() and data['guidance'].isprintable(), 'unsupported proof policy')
+    return data | {'revision': sha256(raw).hexdigest()}
 
 
 def _has_table(db):
@@ -80,13 +98,20 @@ def _reserve(db, work, run, ref, session, now, observed_stop):
     return {'state': 'reserved', 'attempt': attempt} if inserted else {'state': 'ineligible'}
 
 
-def _begin(db, work, claim, now, observed_stop):
+def _begin(db, work, claim, now, observed_stop, policy_revision):
     if claim['phase'] != 'reserved':
         raise desk.DeskError('native dispatch attempt is no longer reserved')
     lease = _eligible_lease(db, work, claim['run'], claim['ref'], now, observed_stop)
     if lease != claim['lease']:
         return {'state': 'ineligible'}
-    db.execute("UPDATE native_dispatch SET phase='invoking' WHERE attempt=?", (claim['attempt'],))
+    if policy_revision is not None:
+        desk.require(re.fullmatch(r'[0-9a-f]{64}', policy_revision), 'expected a proof policy revision')
+        if 'policy_revision' not in claim.keys():
+            db.execute("ALTER TABLE native_dispatch ADD COLUMN policy_revision TEXT")
+        db.execute("UPDATE native_dispatch SET phase='invoking',policy_revision=? WHERE attempt=?",
+                   (policy_revision, claim['attempt']))
+    else:
+        db.execute("UPDATE native_dispatch SET phase='invoking' WHERE attempt=?", (claim['attempt'],))
     return {'state': 'invoking'}
 
 
@@ -153,7 +178,7 @@ def _execute(args, work, clock):
             return _reserve(db, work, str(run), args.ref, args.session, now, observed_stop)
         claim = _claim(db, str(run), args.attempt, args.session)
         if args.command == 'begin':
-            return _begin(db, work, claim, now, observed_stop)
+            return _begin(db, work, claim, now, observed_stop, args.policy_revision)
         if args.command == 'cancel':
             return _cancel(db, claim)
         return _record(db, work, claim, args.job, args.agent, now, observed_stop)
@@ -167,11 +192,14 @@ class _Parser(argparse.ArgumentParser):
 def main(argv=None, *, work=desk.WORK, clock=time.time):
     parser = _Parser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('policy', help='read the bounded proposal for future dispatch only')
     for command in ('reserve', 'begin', 'cancel', 'record'):
         action = sub.add_parser(command)
         action.add_argument('run')
         action.add_argument('ref' if command == 'reserve' else 'attempt')
         action.add_argument('session')
+        if command == 'begin':
+            action.add_argument('--policy-revision')
         if command == 'record':
             action.add_argument('job')
             action.add_argument('agent')
@@ -181,11 +209,11 @@ def main(argv=None, *, work=desk.WORK, clock=time.time):
     helper.add_argument('session')
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(_execute(args, work, clock)))
+        print(json.dumps(_policy(work) if args.command == 'policy' else _execute(args, work, clock)))
     except desk.DeskError as exc:
         print(exc, file=sys.stderr)
         return 2
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, sqlite3.Error, RecursionError):
         print('could not access or update the native dispatch journal', file=sys.stderr)
         return 2
     return 0
