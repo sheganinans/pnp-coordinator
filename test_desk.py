@@ -1382,6 +1382,23 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["intake"]["blocker"], "pending_request")
         self.assertEqual([r["beat"] for r in state["active"]], [first, floor])
 
+    def test_captured_failed_beat_fences_the_generation_but_not_fresh_ordinary_intake(self):
+        self.acquire(1)
+        self.advance()
+        self.cmd("beat", "L-meta-1", response=desk.Reply(500, None, b"error code: 1101\n"), code=2)
+        incident, = self.status()["pending"]
+        self.now += desk.SPACING
+        start = self.now
+        self.run_schedule(ordinary_only=False, jumps=[start + 15], requests=[
+            (start, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(2))),
+            (start + 15, "next", {"handle": desk.HANDLE, "another": "1"}, reply({"gap": None})),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], [incident])
+        self.assertEqual(state["fenced_beats"], [incident["id"]])
+        self.assertEqual([row["gap"] for row in state["active"]], ["L-meta-1", "L-meta-2"])
+        self.cmd("beat", "L-meta-1", code=2)
+
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
         expiry = self.now + 1000
         data = receipt(1)

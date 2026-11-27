@@ -137,7 +137,8 @@ class Lifecycle(unittest.TestCase):
 
     def test_two_queued_checks_overlap_and_leave_publication_free(self):
         caps = {}
-        for n, gap in enumerate((GAP, "L-meta-43", "L-meta-44"), 1):
+        fenced = "L-meta-40"
+        for n, gap in enumerate((fenced, GAP, "L-meta-43", "L-meta-44"), 1):
             lease, _ = self.grant(n, gap)
             run = self.run_dir(gap)
             caps[gap] = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
@@ -150,6 +151,10 @@ class Lifecycle(unittest.TestCase):
         ready = {"git_blob": "f" * 40}
         self.assertTrue(self.transition(next(j for j in self.jobs() if j["gap"] == prior), "checking"))
         self.assertTrue(self.transition(next(j for j in self.jobs() if j["gap"] == prior), "ready", ready=ready))
+        for phase in ("checking", "ready", "push_pending", "pushed", "pr_wait"):
+            self.assertTrue(self.transition(next(j for j in self.jobs() if j["gap"] == fenced), phase))
+        with self.assertRaises(desk.DeskError):
+            self.dispatch("beat", lambda *_: desk.Reply(500, None, b"error code: 1101\n"), gap=fenced)
 
         both = Barrier(2, timeout=5)
         published = Event()
@@ -169,7 +174,7 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 runner.run(2)
         self.assertEqual({gap: self.inspect(cap)["phase"] for gap, cap in caps.items()},
-                         {GAP: "ready", "L-meta-43": "ready", prior: "pushed"})
+                         {fenced: "pr_wait", GAP: "ready", "L-meta-43": "ready", prior: "pushed"})
         self.assertEqual(calls.verify.call_count, 2)
 
     def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):

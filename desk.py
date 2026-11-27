@@ -427,20 +427,25 @@ def _quarantine_next(db, rid, now):
     return True
 
 
-def _release_fences(db):
+def _lease_fences(db):
     # A pending request still fences its exact generation. The sole transport
     # lock prevents a fresh send until the previous call has ended.
     return {r["lease"]: r for r in db.execute("""
-        SELECT r.id,r.lease,r.gap,r.sent FROM request r JOIN lease l ON l.id=r.lease AND l.gap=r.gap
-        WHERE r.action='release' AND r.outcome IS NULL AND (l.closed IS NULL OR l.closed='superseded')
-          AND ((r.status IS NULL AND r.received IS NULL AND r.body IS NULL)
+        SELECT r.id,r.lease,r.gap,r.sent,r.action,l.expiry FROM request r JOIN lease l ON l.id=r.lease AND l.gap=r.gap
+        WHERE r.action IN ('beat','release') AND r.outcome IS NULL
+          AND (l.closed IS NULL OR l.closed='superseded')
+          AND ((r.action='release' AND r.status IS NULL AND r.received IS NULL AND r.body IS NULL)
             OR (r.status=500 AND r.received IS NOT NULL AND r.body=?))
         ORDER BY r.sent,r.id
     """, (b"error code: 1101\n",))}
 
 
-def _isolated_requests(db, release_fences):
-    return set(_quarantine_rows(db)) | {r["id"] for r in release_fences.values()}
+def _isolated_requests(db, fences):
+    return set(_quarantine_rows(db)) | {r["id"] for r in fences.values()}
+
+
+def _uses_slot(fence, now):
+    return fence is None or (fence["action"] == "beat" and fence["expiry"] > now)
 
 
 def _draining(db):
@@ -463,7 +468,7 @@ def _arm(work, refreshed):
             _latch_stop(db, noticed.sha)
         else:
             require(not _latched_stop(db) or (current is not None and refreshed == current), _STOPPED)
-            require(not _blocking_pending(db, _isolated_requests(db, _release_fences(db))),
+            require(not _blocking_pending(db, _isolated_requests(db, _lease_fences(db))),
                     "reconcile pending requests first")
             db.execute("DELETE FROM upstream_stop")
             db.execute("UPDATE intake SET armed=1")
@@ -545,19 +550,21 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                     out["not_before"] = out["turn_at"]
                 if _intake_detail:
                     out["last_intake"] = _intake_summary(latest, body)
-                releases = _release_fences(db)
+                fences = _lease_fences(db)
                 out["active"] = []
                 for row in db.execute("SELECT id,gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap"):
                     lease = {key: row[key] for key in ("gap", "expiry", "beat")}
-                    if fence := releases.get(row["id"]):
-                        lease["release_fenced"] = fence["id"]
+                    if fence := fences.get(row["id"]):
+                        lease[f"{fence['action']}_fenced"] = fence["id"]
                     out["active"].append(lease)
                 out["pending_on_active"] = [r[0] for r in db.execute("""
                     SELECT l.gap FROM lease l WHERE l.closed IS NULL
                     AND EXISTS (SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
                 """)]
-                if releases:
-                    out["fenced_releases"] = [r["id"] for r in releases.values()]
+                for action in ("beat", "release"):
+                    incidents = [r["id"] for r in fences.values() if r["action"] == action]
+                    if incidents:
+                        out[f"fenced_{action}s"] = incidents
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatched'").fetchone():
                     out["undispatched"] = [r[0] for r in db.execute(
                         "SELECT l.gap FROM lease l LEFT JOIN dispatched d ON d.lease=l.id "
@@ -687,7 +694,7 @@ def held(db):
 def close_lease(db, req, why):
     changes = db.execute("""
         UPDATE lease SET closed=? WHERE id=? AND gap=?
-        AND (closed IS NULL OR (?='release' AND closed='superseded'))
+        AND (closed IS NULL OR (? IN ('beat','release') AND closed='superseded'))
     """, (why, req["lease"], req["gap"], req["action"] if "action" in req.keys() else None)).rowcount
     require(changes == 1, "target no longer held; cannot apply reply")
     db.execute("DELETE FROM release_queue WHERE lease=?", (req["lease"],))
@@ -731,17 +738,18 @@ def apply_reply(db, req, reply, received, a, now):
         require(token not in a["retired"] and not db.execute(
             "SELECT id FROM lease WHERE id=? UNION ALL SELECT id FROM retired WHERE id=?", (token, token)).fetchone(),
             "duplicate or retired lease identity")
-        releases = _release_fences(db)
+        fences = _lease_fences(db)
         active = held(db)
-        require(sum(r["id"] not in releases for r in active) < CAPACITY, "confirmed lease capacity exceeded")
+        require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
+                "confirmed lease capacity exceeded")
         for old in active:
             if old["gap"].replace("-", "_") != gap.replace("-", "_"):
                 continue
-            fence = releases.get(old["id"])
+            fence = fences.get(old["id"])
             # A fresh generation can replace the old local binding without
             # resolving its old request or claiming the remote release landed.
-            require(old["gap"] == gap and fence is not None and expiry > now and requested is None
-                    and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
+            require(old["gap"] == gap and fence is not None and not _uses_slot(fence, now) and expiry > now
+                    and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         if requested is not None:
@@ -754,6 +762,9 @@ def apply_reply(db, req, reply, received, a, now):
         require(token == req["lease"], "beat acknowledged a different lease")
         changes = db.execute("UPDATE lease SET expiry=?,beat=? WHERE id=? AND gap=? AND closed IS NULL",
                              (expiry, received, token, req["gap"])).rowcount
+        if not changes and db.execute("SELECT 1 FROM lease WHERE id=? AND gap=? AND closed='superseded'",
+                                      (token, req["gap"])).fetchone():
+            return "superseded_renewal", 1
         require(changes == 1, "target no longer held; cannot apply beat")
         return (f"renewed {req['gap']} until {expiry:.0f}", 0) if expiry > now else ("renewal_expired", 1)
     require(body.get("released") == req["gap"] and body.get("reason") == req["reason"],
@@ -802,9 +813,10 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
     target = reason = gap = None
     isolated = set()
     if action == "next":
-        fences = _release_fences(db) if scheduled else {}
+        fences = _lease_fences(db) if scheduled else {}
         isolated = _isolated_requests(db, fences) if scheduled else set()
-        require(sum(r["id"] not in fences for r in active) < CAPACITY, "five confirmed leases already held")
+        require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
+                "five confirmed leases already held")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
         require(not isolated or not args.hard, "only ordinary intake while a request is isolated")
         params = {"handle": HANDLE}
@@ -1120,7 +1132,7 @@ def _schedule_plan(state, now):
     for lease in active:
         gap, expiry, beat = lease["gap"], lease["expiry"], lease["beat"]
         if expiry <= now:
-            if not lease.get("release_fenced"):
+            if not lease.get("release_fenced") and not lease.get("beat_fenced"):
                 expired = expired or gap
         elif gap not in pending:
             due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
@@ -1129,7 +1141,7 @@ def _schedule_plan(state, now):
                 renew = candidate if renew is None else min(renew, candidate)
     if renew is not None and now >= turn:
         return _SchedulePlan(argparse.Namespace(command="beat", gap=renew[1]), "renewal_due", gap=renew[1])
-    isolated = set(state.get("quarantined_intake", ())) | set(state.get("fenced_releases", ()))
+    isolated = {rid for key in ("quarantined_intake", "fenced_releases", "fenced_beats") for rid in state.get(key, ())}
     if any(req["id"] not in isolated for req in state["pending"]):
         return _SchedulePlan(blocker="pending_request")
     if expired:
@@ -1138,7 +1150,8 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="disarmed")
     if state.get("intake_draining"):
         return _SchedulePlan(blocker="draining")
-    if sum(not lease.get("release_fenced") for lease in active) >= CAPACITY:
+    if sum(not lease.get("release_fenced") and (not lease.get("beat_fenced") or lease["expiry"] > now)
+           for lease in active) >= CAPACITY:
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])

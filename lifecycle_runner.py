@@ -276,7 +276,9 @@ class Runner:
                     jobs = lifecycle.jobs(self.work, now=now)
                     active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
                     recovery = {key: until for key, until in recovery.items() if key in active}
-                    stopped = desk.status(self.work, now)['upstream_stop'] if jobs else None
+                    state = desk.status(self.work, now) if jobs else {}
+                    stopped = state.get('upstream_stop')
+                    pending = set(state.get('pending_on_active', ()))
                     if stopped and stopped != previous_stop:
                         desk._observe_stop(self.work)
                     previous_stop = stopped
@@ -290,6 +292,7 @@ class Runner:
                         job = None
                         if not stopped:
                             job = next((job for job in jobs if job['phase'] not in (*decoder, *UNCERTAIN)
+                                        and job['gap'] not in pending
                                         and job['lease'] not in checking and not self._parked(job)), None)
                         if job is None:
                             job = next((job for job in jobs if job['phase'] in UNCERTAIN and
