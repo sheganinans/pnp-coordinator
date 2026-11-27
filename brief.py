@@ -545,10 +545,6 @@ def brief(args):
             "find a witness meeting a bound, or rule out a specific route. Give the exact hypotheses, mode, pin, "
             "writable scratch and stop condition; ask for evidence and what it establishes. "
             "Keep tightly coupled work with the lead. Do not pass completion tools.",
-            "## Optional frontier lookup",
-            f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
-            "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
-            "Pass relevant excerpts and their limits to specialists, not the tool.",
         ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
         solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
