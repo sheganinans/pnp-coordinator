@@ -162,7 +162,7 @@ class Runner:
 
     def _create(self, job, state):
         if (self._parked(job) or state['turn_at'] > self.clock()
-                or any(row['gap'] == job['gap'] for row in state['pending'])):
+                or job['gap'] in state.get('pending_on_active', ())):
             return
         self.publish.preflight(self.work, job, job['ready'], self.stage(job))
         commit = job['commit_sha']

@@ -204,6 +204,17 @@ class Lifecycle(unittest.TestCase):
         runner.advance(self.job())
         calls.beat.assert_not_called()
         self.now = sent + 5
+        # A still-unresolved release for the superseded generation of this
+        # same gap must not fence this generation's final beat and PR.
+        old = str(UUID(int=2))
+        with desk._local_writer(self.work) as db:
+            previous = json.loads(db.execute("SELECT receipt FROM lease WHERE id=?", (lease,)).fetchone()[0])
+            previous["lease"]["id"] = old
+            db.execute("INSERT INTO lease(id,gap,receipt,expiry,closed) VALUES (?,?,?,?,'superseded')",
+                       (old, GAP, json.dumps(previous), self.now - 60))
+            db.execute("""INSERT INTO request(id,action,gap,lease,reason,sent,floor)
+                          VALUES (?,'release',?,?,'other',?,?)""",
+                       ("2" * 24, GAP, old, self.now - 60, self.now - 60))
         runner.advance(self.job())
         self.assertEqual([call[0] for call in calls.mock_calls], [
             "verify", "preflight", "make_commit", "push", "preflight", "find_pr",
