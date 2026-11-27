@@ -313,7 +313,7 @@ class _FrontierNote:
     anchors: tuple[tuple[str, str, str], ...]
 
 
-def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
+def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic, root=None):
     # The frontier writer imports this module. Neither that import nor the
     # journal is needed to validate the receipt or build a proof.
     from contextlib import closing
@@ -326,7 +326,7 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
     newer = ("EXISTS (SELECT 1 FROM proof_card newer WHERE newer.gap=c.gap "
              "AND newer.method=c.method AND newer.note>c.note)")
     try:
-        path = DEFAULT / "frontier.sqlite3"
+        path = (DEFAULT if root is None else root) / "frontier.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.execute("BEGIN")
             has_cards = db.execute(
@@ -384,12 +384,12 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
     return selected, auto, pin
 
 
-def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
-    section = ["## Reviewed Frontier at preparation"]
-    if pin is None:
-        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
-    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
-                   "These notes are advisory; recheck their applicability and limits.")
+def _allows_automatic_cards(gap):
+    return (gap.get("kind", "check") == "check" and "search_assignment" not in gap
+            and only_core_imports(gap["imports"]))
+
+
+def _compatible_cards(checkout, commit, ids, notes, blobs, limit):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
     deadline = monotonic() + 0.75
@@ -418,8 +418,19 @@ def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit)
                 if len(selected) == limit:
                     break
         except (OSError, subprocess.TimeoutExpired):
-            section.append("Optional model comparison unavailable; no unchecked note was added.")
-            break
+            return selected, False
+    return selected, True
+
+
+def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
+    section = ["## Reviewed Frontier at preparation"]
+    if pin is None:
+        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
+    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
+                   "These notes are advisory; recheck their applicability and limits.")
+    selected, complete = _compatible_cards(checkout, commit, ids, notes, blobs, limit)
+    if not complete:
+        section.append("Optional model comparison unavailable; no unchecked note was added.")
     if selected:
         section.extend(_frontier_section(selected, notes, blobs)[1:])
     else:
@@ -460,8 +471,7 @@ def brief(args):
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
-    automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
-                 and "search_assignment" not in gap and only_core_imports(gap["imports"]))
+    automatic = len(note_ids) < 3 and _allows_automatic_cards(gap)
     notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
                                      if note_ids or automatic else ({}, (), None))
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}

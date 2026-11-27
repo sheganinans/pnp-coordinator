@@ -1,6 +1,7 @@
 """Replay the public frontier offline through the production Git and journal readers."""
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -11,9 +12,13 @@ import unittest
 from unittest.mock import patch
 
 import brief
+import desk
 import frontier
 import frontier_grants
 import frontier_read
+import lifecycle
+import native_dispatch
+import proof_hints
 from frontier_catalog import ACCEPTED_REF, build as build_catalog
 
 
@@ -222,6 +227,69 @@ class FrontierReplay(unittest.TestCase):
         unavailable = render(directory=self.root / 'missing-frontier')
         self.assertIn('Local reviewed snapshot unavailable', unavailable)
         self.assertIn('## Submission goal', unavailable)
+
+    def test_exact_hint_targets_live_receipt_and_skips_cards_in_brief(self):
+        pin, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
+        self.archive_tip()
+        work = self.root / 'work'
+        run = work / 'runs/exact'
+        (run / 'scratch').mkdir(parents=True, mode=0o700)
+        (work / 'proofs').symlink_to(self.store, target_is_directory=True)
+        (work / 'frontier').symlink_to(self.root, target_is_directory=True)
+        gap = 'L-meta-102'
+        secret = '10000000-0000-0000-0000-000000000002'
+        session = '10000000-0000-0000-0000-000000000001'
+        now = 1_700_000_000
+        auth = dict(handle=desk.HANDLE, retired=[], handoff='offline hint fixture', not_before=0)
+        auth_file = work / 'authority.json'
+        auth_file.write_text(json.dumps(auth))
+        auth_file.chmod(0o600)
+        receipt = dict(gap=dict(id=gap, module='PEqualNP.Outside.L_meta_102', file=BETA,
+                                statement='True', imports=[]),
+                       lease=dict(id=secret, expires_at=datetime.fromtimestamp(now + 600, timezone.utc).isoformat()))
+        with desk.writer(work) as db, db:
+            desk.apply_reply(db, {'action': 'next'}, desk.Reply(200, None, json.dumps(receipt).encode()), now, auth, now)
+            db.execute('UPDATE intake SET armed=1')
+        cap = lifecycle.issue(work, gap, secret, run, pin, now)
+        args = ['--gap', gap, '--source', f'{pin}:{ALPHA}']
+        note_file = self.root / 'live-card.txt'
+
+        def card(text, method, statement='True'):
+            note_file.write_text(text)
+            return json.loads(self.command('record', text, note_file, *args, '--method', method,
+                                           '--statement-sha', brief.digest(statement.encode())))['note']
+
+        receipt_file = self.root / 'test-receipt.json'
+        receipt_file.write_text(json.dumps(receipt))
+        old = card('Old but already briefed.', 'early-method')
+        with patch.object(frontier, 'DEFAULT', self.root):
+            handoff = brief.brief(Namespace(receipt=receipt_file, checkout=self.store, ref=pin,
+                                             evidence=None, frontier_note=()))
+        self.assertIn(f'### Frontier note {old}', handoff)
+        (run / 'brief.md').write_text(handoff)
+        card('Same gap but wrong statement.', 'wrong-statement', 'False')
+        late = card('New checked transport premise.', 'late-method')
+        def collect(owner=session):
+            return proof_hints.collect(work, owner, clock=lambda: now)
+
+        with desk._local_writer(work) as db:
+            reserved = native_dispatch._reserve(db, work, str(run), pin, session, now, None)
+            claim = native_dispatch._claim(db, str(run), reserved['attempt'], session)
+            native_dispatch._begin(db, work, claim, now, None, 'a' * 64)
+        self.assertEqual(collect(), [])
+        with desk._local_writer(work) as db:
+            claim = native_dispatch._claim(db, str(run), reserved['attempt'], session)
+            native_dispatch._record(db, work, claim, 'proof-job-102', 'proof-agent-102', now, None)
+        [result] = collect()
+        self.assertEqual((result['run'], result['job'], result['agent']),
+                         (str(run), 'proof-job-102', 'proof-agent-102'))
+        [hint] = result['hints']
+        self.assertEqual(hint['note'], str(late))
+        self.assertIn('New checked transport premise.', hint['body'])
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(collect('another-session'), [])
+        lifecycle.finish(work, cap, 'missing_lemma', 'fixture disposition', now)
+        self.assertEqual(collect(), [])
 
     def test_core_and_separately_archived_catalog_pins_are_retrievable(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'

@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { AgentSession } from '@oh-my-pi/pi-coding-agent';
+import type { AgentRegistryApi } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
 
 export interface NativeDispatchOptions {
   readonly root: string;
@@ -15,12 +16,13 @@ export interface NativeDispatchOptions {
 }
 
 type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
-  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record';
+  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record' | 'proof-hint';
 
 export type NativeDispatchReport =
   | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
   | ({ state: 'dispatched' | 'stale'; gap: string; run: string } & Receipt)
   | { state: 'policy'; revision: string }
+  | ({ state: 'proof-hint'; run: string; note: string } & Receipt)
   | { state: 'detached'; reason: 'stopped' | 'owner-changed' };
 
 export interface NativeDispatchAttachment {
@@ -30,6 +32,7 @@ export interface NativeDispatchAttachment {
 
 interface NativeMode {
   readonly main: string;
+  readonly registry: AgentRegistryApi;
   readonly enabled: (session: AgentSession) => boolean;
 }
 interface Binding { gap: string; run: string; ref: string }
@@ -49,6 +52,7 @@ interface Retained {
   frontier?: boolean;
   pending: Map<string, Pending>;
   uncertain: Set<string>;
+  hintsAttempted?: Map<string, Set<string>>;
 }
 
 const retainedBySession = new WeakMap<AgentSession, Retained>();
@@ -185,11 +189,12 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
   const sessionId = session.sessionManager.getSessionId();
   const load = (name: string) => import(Bun.resolveSync(`@oh-my-pi/pi-coding-agent${name}`, options.runtime));
   const [{ MAIN_AGENT_ID: main }, { cfgEvalToolsEnabled, cfgEvalAutoBackgroundEnabled, cfgPythonKernelMode },
-    { cfgTaskBatch }, { cfgAsyncEnabled }] = await Promise.all([
-    load(''), load('/eval/settings'), load('/task/settings'), load('/tools/settings'),
+    { cfgTaskBatch }, { cfgAsyncEnabled }, { AgentRegistry }] = await Promise.all([
+    load(''), load('/eval/settings'), load('/task/settings'), load('/tools/settings'), load('/registry/agent-registry'),
   ]);
   const mode: NativeMode = {
     main,
+    registry: AgentRegistry.global(),
     enabled: ({ settings }) => cfgAsyncEnabled.get(settings) && cfgTaskBatch.get(settings) &&
       cfgEvalToolsEnabled.get(settings) && !cfgEvalAutoBackgroundEnabled.get(settings) &&
       cfgPythonKernelMode.get(settings) === 'session',
@@ -227,6 +232,9 @@ class DispatchHost {
   readonly #mode: NativeMode;
   readonly #retained: Retained;
   readonly #report: NativeDispatchOptions['report'];
+  #hintStamp = '';
+  #hintEpoch = 0;
+  #hintScan?: Promise<void>;
   #policy: ProofPolicy | undefined;
   #finished = false;
 
@@ -304,7 +312,7 @@ class DispatchHost {
       ...(receipt ? { job: receipt.job, agent: receipt.agent } : {}) });
   }
 
-  #cli(script: 'dispatch_sweep.py' | 'native_dispatch.py', args: readonly string[], signal?: AbortSignal): Promise<unknown> {
+  #cli(script: 'dispatch_sweep.py' | 'native_dispatch.py' | 'proof_hints.py', args: readonly string[], signal?: AbortSignal): Promise<unknown> {
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     execFile(this.#python, ['-B', join(this.#root, script), ...args], {
       cwd: this.#root, timeout: CLI_MS, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal,
@@ -492,6 +500,7 @@ class DispatchHost {
             result.job !== receipt.job || result.agent !== receipt.agent) throw new Error('invalid dispatch acknowledgement');
         this.#retained.pending.delete(receipt.run);
         if (result.state === 'stale') this.#session.asyncJobManager?.cancel(receipt.job, { ownerId: this.#mode.main });
+        else ++this.#hintEpoch;
         this.#emit({ state: result.state, gap: receipt.gap, run: receipt.run, job: receipt.job, agent: receipt.agent });
       } catch {
         this.#fault('record', receipt, receipt);
@@ -528,12 +537,75 @@ class DispatchHost {
     }
   }
 
+  async #scanHints(): Promise<void> {
+    const manager = this.#session.asyncJobManager;
+    if (!manager || !this.#canStart()) return;
+    const live = (id: string, agent: string) => {
+      const job = manager.getJob(id);
+      if (!job || job.ownerId !== this.#mode.main || job.type !== 'task' || job.status !== 'running' ||
+          job.queued || job.abortController.signal.aborted || job.agentId !== agent) return;
+      const ref = this.#mode.registry.get(agent);
+      if (ref?.parentId === this.#mode.main && ref.status === 'running') return ref.session ?? undefined;
+    };
+    const jobs = manager.getRunningJobs({ ownerId: this.#mode.main })
+      .filter(job => job.agentId && live(job.id, job.agentId)).map(job => job.id).sort();
+    const attempted = this.#retained.hintsAttempted ??= new Map();
+    if (attempted.size) {
+      for (const jobId of attempted.keys()) {
+        if (manager.getJob(jobId)?.status !== 'running') attempted.delete(jobId);
+      }
+    }
+    if (!jobs.length) { this.#hintStamp = ''; return; }
+    const journal = join(this.#root, '.workdir/frontier/frontier.sqlite3');
+    const revision = async (path: string) => {
+      const file = await stat(path, { bigint: true }).catch(() => undefined);
+      return file ? `${file.ino}:${file.mtimeNs}:${file.size}` : '';
+    };
+    const [db, wal] = await Promise.all([revision(journal), revision(journal + '-wal')]);
+    if (!db) return;
+    const stamp = JSON.stringify([db, wal, jobs, this.#hintEpoch]);
+    if (stamp === this.#hintStamp) return;
+    const rows = await this.#cli('proof_hints.py', [this.#retained.sessionId], this.#stop.signal);
+    if (!Array.isArray(rows)) throw new Error('invalid proof hint response');
+    this.#hintStamp = stamp;
+    for (const value of rows) {
+      const row = object(value);
+      if (!row || !absolute(row.run) || !matches(row.job, NATIVE_ID) || !matches(row.agent, NATIVE_ID) ||
+          typeof row.expiry !== 'number' || !Number.isFinite(row.expiry) || !Array.isArray(row.hints)) continue;
+      const { job, agent, run, expiry } = row;
+      for (const raw of row.hints) {
+        const hint = object(raw);
+        if (!hint || !matches(hint.note, /^[1-9][0-9]{0,18}$/) ||
+            typeof hint.body !== 'string' || !hint.body || hint.body.length > 16384) continue;
+        if (!this.#canStart() || expiry <= Date.now() / 1000) break;
+        const target = live(job, agent);
+        if (!target) break;
+        let seen = attempted.get(job);
+        if (!seen) attempted.set(job, seen = new Set());
+        if (seen.has(hint.note)) continue;
+        seen.add(hint.note); // Ambiguous delivery is never replayed.
+        try {
+          // Deliver into the live session, not through the IRC bus's revival path.
+          await target.deliverIrcMessage({ id: randomUUID(), ts: Date.now(), from: this.#mode.main, to: agent,
+            progress: true, body: 'Optional exact reviewed proof hint; no reply is expected.\n\n' + hint.body });
+          this.#emit({ state: 'proof-hint', run, job, agent, note: hint.note });
+        } catch { this.#fault('proof-hint'); }
+      }
+    }
+    this.#reported.delete('proof-hint\0');
+  }
+
   async #loop(): Promise<void> {
     try {
       while (!this.#stop.signal.aborted && this.#pinned()) {
         // Receipt acknowledgment has no launch gate: the Python guard records
         // the exact native receipt as stale if eligibility has since changed.
         for (const receipt of this.#retained.pending.values()) void this.#record(receipt);
+        if (!this.#hintScan) {
+          this.#hintScan = this.#scanHints().catch(() => {
+            if (!this.#stop.signal.aborted) this.#fault('proof-hint');
+          }).finally(() => { this.#hintScan = undefined; });
+        }
         try { await this.#scan(); } catch { if (!this.#stop.signal.aborted) this.#fault('status'); }
         if (!this.#pinned()) break;
         await sleep(POLL_MS, undefined, { signal: this.#stop.signal }).catch(() => {});

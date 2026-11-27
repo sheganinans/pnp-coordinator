@@ -430,6 +430,8 @@ Inspect stored data on demand. Partial or stale observations do not establish an
 
 Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
 
+The native host sends exact reviewed cards not already in the brief directly to the running proof lead. It checks the posted gap and statement digest, accepted source bytes and model at the run's pin, the live undisposed lease, and the exact local job. It neither starts nor resumes leads, wakes Main for a match, nor waits for an acknowledgment. `proof-hint` in the native event journal records the delivered card ID and run; a delivery fault does not delay dispatch. Non-exact cards stay pull-only through optional Frontier lookup.
+
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
 
 ## Upstream policy review
