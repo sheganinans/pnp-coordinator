@@ -96,6 +96,15 @@ After an authorized outage, verify the sole owner, parked laptop, exact live tra
 
 When the scheduler starts on a restored owner, keep intake disarmed or explicitly draining until Main, worker readiness and held jobs are reconciled. `arm` while draining permits known held work to prepare and publish while keeping `next` stopped. Verify actual native receipts before clearing the drain. Do not enable any unit for boot or run the whole plan over an existing cohort.
 
+**Unexpected desk restart:** An active systemd unit can be disarmed after an automatic restart. Renewals and checks can continue while ready proofs cannot publish. In live EC2 Main, adopt or start one read-only Omp bash job (`async: true`, `timeout: 0`) for the desk journal:
+
+```sh
+exec journalctl --user --unit=pnp-ec2-desk.service --lines=0 --follow --no-pager --output=cat \
+  --grep='^(scheduler ready \(intake disarmed;|invalid private file or state I/O failure;|pnp-ec2-desk\.service: Main process exited,)'
+```
+
+Use the same regex for `notify`. Check existing journal and live status first: the follower only reports future lines. A restart alert is not permission to arm. Reconcile the exact held runs and pending writes; if the current owner remains authorized, follow the drain → fresh arm → undrain recovery above. Confirm the first exact publication or intake result and preserve all uncertainty fences.
+
 **Scheduler-only update:** Stage and test changes in a separate code worktree while production runs; do not copy or open the live ledger there. Prepare the rollback revision. At cutover, use `desk.py drain` to gate only new grants. Reconcile the exact in-flight transport and check renewal headroom, promote the verified code into the live checkout in one step, and restart only `pnp-ec2-desk.service`. Keep its working directory and state path unchanged. In the same deployment, verify the new PID, readiness line, authority, STOP and preserved arm state, then immediately `desk.py undrain`. Leave the gate closed if readiness fails; never roll back the live journal. Do not wait for proof leads to finish or stop dispatch, lifecycle or Main. Verify the next exact desk result and, for a grant, its native receipt.
 
 ## Proof environment
