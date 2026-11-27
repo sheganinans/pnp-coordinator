@@ -490,24 +490,65 @@ def brief(args):
     else:
         sections.extend([
             "## Submission goal",
-            "Produce a complete Lean candidate for the exact assigned statement, mode and canonical file, "
-            "suitable for an upstream checker-accepted PR. Start with an applicable checked method or a concrete "
-            "route to the whole target. Test the first changed hypothesis or bound early. Use a partial lemma, "
-            "search result or near-witness only to advance that route; name the remaining bridge before investing "
-            "further. If the first route fails and a viable alternative is evident, pursue it. On a reoffer, "
-            "use the prior result instead of repeating the same attempt.",
-            "If a complete or imminently PR-ready retained candidate matches this assignment, carry it into the "
-            "normal pinned checker and publication path. As soon as its reusable premises are clear, implement "
-            "them as private helpers in the same assigned file; do not publish them as separate unleased PRs.",
-            "Scale effort with leased points and the likelihood the next step closes the proof. For higher "
-            "credit, test a distinct credible route or delegate an independent load-bearing premise. For "
-            "lower credit, favor an applicable checked method or a direct witness. Points can justify deeper "
-            "work, not waiting, repeating failed searches, or lowering the proof standard.",
-            "Once the available evidence supports an unresolved disposition and no concrete, feasible route to a "
-            "complete candidate remains on this run, finish promptly with the honest desk reason and exact blocker. "
-            "Do not run another search or formalize a paper-only partial result just to strengthen the disposition. "
-            "Preserve what was checked and what remains open. A bounded exclusion or a search with no verdict does "
-            "not prove the statement false. Stop on lease loss or confirmed settlement.",
+            "Close the exact posted statement and mode with a complete one-file Lean candidate. "
+            "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
+            "input or bound before formalizing. On a reoffer, compare the prior run to this statement and "
+            "reuse its applicable evidence; do not rerun excluded searches or retry an unchanged near-witness. "
+            "Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
+            "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
+            "the chance the next check will close the proof, not with tool use or time spent.",
+            "Submit a complete candidate promptly. If no concrete route remains, finish with the honest desk "
+            "reason and exact blocker before nonessential work. Record what was checked and its limits; a "
+            "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
+            "not merely because a competing PR is open.",
+        ])
+    if args.evidence:
+        with args.evidence.open("rb") as src:
+            data = src.read(65537)
+        if len(data) > 65536:
+            raise BriefError("evidence exceeds 64 KiB; select a shorter credential-free note")
+        sections.extend(["## Operator-selected prior evidence (not independently verified)",
+                         "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
+    if note_ids:
+        sections.extend(_frontier_section(note_ids, notes, note_blobs))
+    if automatic:
+        sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
+                                                    notes, note_blobs, min(2, 3 - len(note_ids))))
+    sections.extend(["## Nearby proofs to inspect",
+                     "Start with the closest applicable proof at this pin, if any. Matches are leads, not equivalences.",
+                     "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
+                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
+                     "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
+                     "If a pinned accepted helper matches, you may port its necessary implementation into the "
+                     "assigned file's helper namespace; independent reimplementation is not required. Attribute the "
+                     "source commit and path, retain applicable notices, and identify adaptations in checker-safe "
+                     "comments. Use only the posted dependency list and check the exact posted theorem.",
+                     f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
+                     f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
+                     f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
+                     ])
+    sections.append("## Desk notes (advisory, not additional hypotheses)")
+    for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
+        value = gap.get(key)
+        if value not in (None, "", [], {}):
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+            sections.append(label + ":\n" + fence(clip(text, 900)))
+    if not any(gap.get(key) for key in ("context", "dead", "sketch")):
+        sections.append("None posted.")
+    if not present:
+        sections.extend([
+            "## Optional delegation",
+            ("On hard/open work, consider an independent specialist when it could close the proof. "
+             if gap.get("level") in ("hard", "open") else "") +
+            "Delegate a question only if its answer could change your next move: verify one transfer premise, "
+            "find a witness meeting a bound, or rule out a specific route. Give the exact hypotheses, mode, pin, "
+            "writable scratch and stop condition; ask for evidence and what it establishes. "
+            "Keep tightly coupled work with the lead. Do not pass completion tools.",
+            "## Optional frontier lookup",
+            f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
+            "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
+            "Pass relevant excerpts and their limits to specialists, not the tool.",
         ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
         solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
@@ -534,7 +575,6 @@ def brief(args):
             ])
         sections.extend([
             "## Optional local search tools",
-            "Prefer a checked lemma or direct construction when it closes the exact statement. "
             "Use search only when it can resolve a specific blocker on a viable proof route; it is not a required step.",
             "Leads and specialists may use these shared tools from scratch without asking Main. "
             "Pass the relevant path and scratch limits to any specialist who needs them. "
@@ -553,64 +593,12 @@ def brief(args):
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
         ])
-    sections.append("## Desk notes (advisory, not additional hypotheses)")
-    for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
-        value = gap.get(key)
-        if value not in (None, "", [], {}):
-            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
-            sections.append(label + ":\n" + fence(clip(text, 900)))
-    if not any(gap.get(key) for key in ("context", "dead", "sketch")):
-        sections.append("None posted.")
-    if args.evidence:
-        with args.evidence.open("rb") as src:
-            data = src.read(65537)
-        if len(data) > 65536:
-            raise BriefError("evidence exceeds 64 KiB; select a shorter credential-free note")
-        sections.extend(["## Operator-selected prior evidence (not independently verified)",
-                         "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
-    if note_ids:
-        sections.extend(_frontier_section(note_ids, notes, note_blobs))
-    if automatic:
-        sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
-                                                    notes, note_blobs, min(2, 3 - len(note_ids))))
-    sections.extend(["## Nearby proofs to inspect",
-                     "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
-                     "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
-                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
-                     "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
-                     "If a pinned accepted helper matches, you may port its necessary implementation into the "
-                     "assigned file's helper namespace; independent reimplementation is not required. Attribute the "
-                     "source commit and path, retain applicable notices, and identify adaptations in checker-safe "
-                     "comments. Use only the posted dependency list and check the exact posted theorem.",
-                     f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
-                     f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
-                     f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
-                     "## Optional frontier lookup",
-                     "If mounted, `frontier_lookup` is read-only. For `structure`, `catalog`, and `commits`, use the exact proof "
-                     f"pin `{commit}`, not a newer default. A proof card may be historical or bound to a different statement. "
-                     "Continue without it if unavailable or unindexed; never "
-                     "delay proof work for a lookup or summarizer, or request a new summary. When delegating, give "
-                     "specialists only the relevant reviewed excerpt with its provenance, first premise and scope "
-                     "limits by default, not the lookup tool."])
-    if not present and gap.get("level") in ("hard", "open"):
-        sections.extend([
-            "## Hard/open delegation",
-            "Identify the premise that controls whether the whole proof can close. Consider specialists "
-            "for independent checks of that premise or a distinct route to a complete candidate; "
-            "integrate their results yourself.",
-        ])
     sections.extend(["## Return condition",
-                     "The proof lead owns this run's private `work.md` after dispatch: record your actual omp job ID, "
-                     "current phase, evidence links, next check, and actual completion or loss. Specialists do not edit it. "
-                     "Do not put credentials, binding tokens, or lease UUIDs in the note. All other work belongs in assigned "
-                     "scratch. Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. From the proof "
-                     "tree's `lean/`, use `../tools/build.sh --lake env lean \"$CANDIDATE\"` with the supplied environment and "
-                     "absolute path. A successful build is not submission acceptance.",
-                     "Use the exact-run completion tool as soon as you have a complete candidate; own routine build and proof "
-                     "repairs. Local preflight is not an upstream checker verdict. If unresolved, record the supported disposition before "
-                     "nonessential notes. Never give the tool to a specialist. Without it, return the complete candidate "
-                     "and actual check result, or the exact blocker and applicable bounds, to Main. "
-                     "No raw desk or GitHub actions."])
+                     "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
+                     "tool supplied in the launch when available. Without it, use the pinned diagnostic command "
+                     "from the handoff, record the evidence in `work.md`, and return the complete candidate and "
+                     "actual check result, or the exact blocker and bounds, to Main. "
+                     "A diagnostic build is not checker acceptance. No raw desk or GitHub actions."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
