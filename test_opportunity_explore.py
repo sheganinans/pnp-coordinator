@@ -27,6 +27,11 @@ REPORT = {'disposition': 'promising', 'finding': 'The induction parameter may tr
 PREMISE = {'finding': 'For finite α, a strict subset has smaller cardinality.',
            'first_check': 'Try the statement for Fin 2.', 'limits': 'Finite types with decidable equality.'}
 PREMISE_CAPSULE = json.dumps(PREMISE, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def scout_with_helper(report, helper):
+    return {**report, **{field: f'{report[field]}\n--- standalone helper ---\n{text}'
+                         for field, text in helper.items()}}
 # Exact schema and enqueue SQL from the still-running pre-execution watcher.
 _OLD_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS opportunity_explore (
@@ -347,7 +352,7 @@ class ExplorationJournal(unittest.TestCase):
         scout = json.dumps({'public_proposition': 'theorem specialGoal : F 4 = 9',
                             'accepted_shapes': [{'path': 'lean/Special.lean'}],
                             'target_binding': {'statement_sha256': 'a' * 64}, 'gap': GAP})
-        report = {'disposition': 'promising', **PREMISE}
+        report = scout_with_helper({**REPORT, 'finding': 'The accepted header lean/Special.lean uses induction.'}, PREMISE)
         parent = self.scout_report('promising', report=report, capsule=scout)
         replay = json.dumps(report, indent=2).encode()
         self.assertEqual(self.cli('settle', SESSION, parent, f'scout-job-{parent}', 'completed', stdin=replay),
@@ -360,13 +365,18 @@ class ExplorationJournal(unittest.TestCase):
                                'capsule': PREMISE_CAPSULE})
         self.cli('record', SESSION, ident, f'scout-job-{parent}', 'Executor', code=2)
         self.cli('record', SESSION, ident, 'execute-job', 'Executor')
-        self.assertEqual(self.cli('settle', SESSION, ident, 'execute-job', 'completed', stdin=replay),
+        helper_result = {'disposition': 'promising', **PREMISE}
+        self.assertEqual(self.cli('settle', SESSION, ident, 'execute-job', 'completed',
+                                  stdin=json.dumps(helper_result).encode()),
                          {'state': 'completed'})
         self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})
         receipt = next(item for item in self.cli('inbox')['items'] if item['id'] == ident)
         self.assertEqual((receipt['lane'], receipt['parent_id'], receipt['origin'], receipt['outcome']),
                          ('execute', parent, 'scout-report', 'completed'))
-        self.assertEqual(receipt['report'], report)
+        self.assertEqual(receipt['report'], helper_result)
+        scout_record = next(item for item in self.cli('inbox')['items'] if item['id'] == parent)
+        self.assertEqual(scout_record['report'], report)
+        self.assertEqual(scout_record['helper_route'], {'decision': 'queued', 'id': ident})
         self.assertEqual(explore.previous_outcome(self.root, GAP)['attempt'], parent)
 
     def test_reusable_read_matches_exact_posted_context_and_excludes_private_held_reports(self):
@@ -376,7 +386,8 @@ class ExplorationJournal(unittest.TestCase):
         promising = {'disposition': 'promising', **PREMISE}
 
         def complete(name, context, result):
-            parent = self.scout_report(name, capsule=json.dumps({'target_binding': context}))
+            scout_report = scout_with_helper(REPORT, {**PREMISE, 'first_check': f'Independent check: {name}.'})
+            parent = self.scout_report(name, report=scout_report, capsule=json.dumps({'target_binding': context}))
             claim = self.cli('claim', SESSION, '--lane', 'execute')
             self.cli('record', SESSION, claim['id'], name, 'Executor')
             self.cli('settle', SESSION, claim['id'], name, 'completed', stdin=json.dumps(result).encode())
@@ -427,9 +438,33 @@ class ExplorationJournal(unittest.TestCase):
             self.scout_report(n, report=report, capsule=capsule, outcome=outcome)
         self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 0)
         self.assertEqual(self.cli('claim', SESSION, '--lane', 'execute'), {'state': 'idle'})
+        routes = {item['id']: item.get('helper_route', {}).get('decision')
+                  for item in self.cli('inbox')['items']}
+        self.assertEqual([routes[n] for n in range(1, 7)],
+                         ['not-promising', 'not-promising', None, 'not-standalone', 'not-standalone', 'exact-target'])
+
+    def test_identical_standalone_premise_reuses_execution_only_for_same_binding(self):
+        bound = {'mode': 'check', 'statement_sha256': 'a' * 64, 'imports_sha256': 'b' * 64}
+        report = scout_with_helper(REPORT, PREMISE)
+        duplicate = scout_with_helper({**REPORT, 'finding': 'A newer citation with the same premise.'}, PREMISE)
+        changed = scout_with_helper(REPORT, {**PREMISE, 'limits': 'Requires a changed premise.'})
+        parents = [
+            self.scout_report('first', report=report, capsule=json.dumps({'target_binding': bound})),
+            self.scout_report('duplicate', report=duplicate, capsule=json.dumps({'target_binding': bound})),
+            self.scout_report('new premise', report=changed, capsule=json.dumps({'target_binding': bound})),
+            self.scout_report('new binding', report=report, capsule=json.dumps({
+                'target_binding': {**bound, 'imports_sha256': 'c' * 64}})),
+        ]
+        inbox = self.cli('inbox')
+        self.assertEqual(inbox['lanes']['execute']['queued'], 3)
+        routes = {r['id']: r['helper_route'] for r in inbox['items'] if r['lane'] == 'scout'}
+        first, second, third, fourth = (routes[n] for n in parents)
+        self.assertEqual(second, {'decision': 'duplicate', 'id': first['id']})
+        self.assertEqual(len({first['id'], third['id'], fourth['id']}), 3)
 
     def test_promises_survive_backlog_without_backpressuring_scouts(self):
-        parents = [self.scout_report(n) for n in range(18)]
+        parents = [self.scout_report(n, report={**REPORT, 'first_check': f'Check distinct case {n}.'})
+                   for n in range(18)]
         self.clear_fences()
         self.assertEqual(self.cli('inbox')['lanes']['execute']['queued'], 18)
         first = self.cli('claim', SESSION, '--lane', 'execute')['id']

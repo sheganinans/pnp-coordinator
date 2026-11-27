@@ -30,6 +30,7 @@ _MAX_REPORT_WIRE = 12 * 1024
 _OUTCOMES = ('completed', 'failed', 'cancelled')
 _DISPOSITIONS = ('promising', 'no-route', 'needs-evidence')
 _TEXT_FIELDS = ('finding', 'first_check', 'limits')
+_HELPER_SEPARATOR = '\n--- standalone helper ---\n'
 _BINDING_FIELDS = ('statement_sha256', 'imports_sha256')
 _KEY = re.compile(r'[0-9a-f]{64}')
 _NATIVE_ID = re.compile(r'[A-Za-z0-9_.-]{1,160}')
@@ -70,6 +71,12 @@ CREATE TABLE IF NOT EXISTS {table} (
 _OPEN_INDEX = '''
 CREATE INDEX IF NOT EXISTS {table}_open ON {table}(phase,id)
  WHERE phase IN ('queued','invoking','running')
+'''
+_SCOUT_ROUTE = '''
+CREATE TABLE IF NOT EXISTS opportunity_scout_route (
+    scout INTEGER PRIMARY KEY REFERENCES opportunity_explore(id),
+    execution INTEGER REFERENCES opportunity_execute(id),
+    decision TEXT NOT NULL CHECK(decision IN ('queued','duplicate','not-promising','no-report','not-standalone','exact-target')))
 '''
 _IDLE = {'state': 'idle'}
 _FENCE_ERRORS = (OSError, sqlite3.Error, RuntimeError, subprocess.SubprocessError, desk.DeskError)
@@ -397,31 +404,57 @@ def _report(report, outcome, lane):
     return frontier.encode(report)
 
 
+def _scout_target(capsule):
+    try:
+        decoded = json.loads(capsule)
+    except (ValueError, RecursionError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
 def _queue_from_scout(db, row, encoded, stamp):
+    table = _TABLES['execute']
+    _ensure_table(db, 'execute')
+    db.execute(_SCOUT_ROUTE)
+
+    def record_route(decision, execution=None):
+        db.execute("INSERT INTO opportunity_scout_route VALUES (?,?,?)", (row['id'], execution, decision))
+
+    if encoded is None:
+        return record_route('no-report')
     report = json.loads(encoded)
     if report['disposition'] != 'promising':
-        return
+        return record_route('not-promising')
     fields = {field: report[field] for field in _TEXT_FIELDS}
+    parts = {field: text.split(_HELPER_SEPARATOR) for field, text in fields.items()}
+    if any(len(pair) != 1 for pair in parts.values()):
+        # Framing is additive to the native four-field report contract.
+        if any(len(pair) != 2 or not pair[0].strip() for pair in parts.values()):
+            return record_route('not-standalone')
+        fields = {field: pair[1].strip() for field, pair in parts.items()}
     try:
         capsule = _premise(fields)
     except ValueError:
-        # Retain a scout observation that does not stand alone, but do not
-        # replay public paths or exact target identifiers as helper work.
-        return
-    try:
-        scout = json.loads(row['capsule'])
-    except (ValueError, RecursionError):
-        scout = None
-    if isinstance(scout, dict) and isinstance(scout.get('public_proposition'), str):
-        exact = ' '.join(scout['public_proposition'].split())
+        return record_route('not-standalone')
+    scout = _scout_target(row['capsule'])
+    proposition = scout.get('public_proposition')
+    if isinstance(proposition, str):
+        exact = ' '.join(proposition.split())
         if exact and any(exact in ' '.join(text.split()) for text in fields.values()):
-            return
-    table = _TABLES['execute']
-    _ensure_table(db, 'execute')
-    db.execute(f'''
+            return record_route('exact-target')
+    target = scout.get('target_binding')
+    for existing in db.execute(f'''
+        SELECT e.id,s.capsule FROM {table} e JOIN {_TABLES['scout']} s ON s.id=e.parent_id
+         WHERE e.gap=? AND e.capsule=? AND e.phase NOT IN ('withdrawn','resolved')
+         ORDER BY e.id DESC
+    ''', (row['gap'], capsule)):
+        if _scout_target(existing['capsule']).get('target_binding') == target:
+            return record_route('duplicate', existing['id'])
+    execution = db.execute(f'''
         INSERT INTO {table}(gap,key,capsule,queued_at,phase,parent_id)
-        VALUES (?,?,?,?,'queued',?) ON CONFLICT(parent_id) DO NOTHING
-    ''', (row['gap'], _execution_key('scout', row['id']), capsule, stamp, row['id']))
+        VALUES (?,?,?,?,'queued',?)
+    ''', (row['gap'], _execution_key('scout', row['id']), capsule, stamp, row['id'])).lastrowid
+    record_route('queued', execution)
 
 
 def settle(root, session, ident, job, outcome, report=None, *, work=None):
@@ -441,7 +474,7 @@ def settle(root, session, ident, job, outcome, report=None, *, work=None):
             db.execute(f'''
                 UPDATE {table} SET phase=?,report=?,settled_at=? WHERE id=?
             ''', (outcome, encoded, stamp, ident))
-            if lane == 'scout' and outcome == 'completed' and encoded is not None:
+            if lane == 'scout' and outcome == 'completed':
                 _queue_from_scout(db, row, encoded, stamp)
         elif (row['phase'], row['report']) != (outcome, encoded):
             raise ValueError('exploration settlement is stale or conflicts')
@@ -560,11 +593,19 @@ def inbox(root, *, limit=8, before=None):
             query += ' WHERE (queued_at,id) < (?,?)'
             params.extend((stamp['queued_at'], before))
         rows = db.execute(query + ' ORDER BY queued_at DESC,id DESC LIMIT ?', (*params, limit + 1)).fetchall()
+        has_scout_routes = _has_table(db, 'opportunity_scout_route')
         for row in rows[:limit]:
             item = dict(row)
             if item['report'] is not None:
                 item['report'] = json.loads(item['report'])
             item['outcome'] = item['phase'] if item['phase'] in _OUTCOMES else None
+            if item['lane'] == 'scout' and has_scout_routes:
+                route = db.execute('SELECT execution,decision FROM opportunity_scout_route WHERE scout=?',
+                                   (item['id'],)).fetchone()
+                if route is not None:
+                    execution, decision = route
+                    item['helper_route'] = {'decision': decision,
+                                            'id': _wire_id('execute', execution) if execution is not None else None}
             result['items'].append(item)
         if len(rows) > limit:
             result['next_before'] = rows[limit - 1]['id']
