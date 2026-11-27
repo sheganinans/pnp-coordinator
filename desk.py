@@ -36,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 import fcntl
 from hashlib import sha256
 import http.client
@@ -865,18 +866,13 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
 
-def _recover_empty_holding(db, req, path, now):
-    require(req["action"] == "next" and req["status"] == 500 and req["received"] is not None
-            and req["body"] == b"error code: 1101\n", "board recovery requires a captured Worker 1101 next reply")
-    require(not held(db) and not db.execute(
-        "SELECT 1 FROM request WHERE outcome IS NULL AND id!=?", (req["id"],)
-    ).fetchone(), "board recovery requires no open leases or other pending requests")
+def _empty_board(path, after, now):
     raw = _private_bytes(path)
     board = json.loads(raw)
     require(isinstance(board, dict), "expected a board object")
     try:
         updated = datetime.fromisoformat(board["updated_at"])
-        require(updated.tzinfo is not None and req["received"] < updated.timestamp() <= now,
+        require(updated.tzinfo is not None and after < updated.timestamp() <= now,
                 "board must postdate the failed response")
     except (KeyError, ValueError, TypeError, OverflowError, OSError):
         raise DeskError("invalid board timestamp") from None
@@ -898,13 +894,59 @@ def _recover_empty_holding(db, req, path, now):
             require(name.casefold() != HANDLE.casefold(), "board still reports a holding for this handle")
         counted += count
     require(counted == held_now, "board holder total does not reconcile")
-    evidence = {"source": "https://pequalnp.com/desk/board", "handle": HANDLE, "path": str(path.resolve()),
-                "sha256": sha256(raw).hexdigest(), "updated_at": board["updated_at"],
-                "open_gaps": open_gaps, "held_now": held_now}
+    return {"source": "https://pequalnp.com/desk/board", "handle": HANDLE, "path": str(path.resolve()),
+            "sha256": sha256(raw).hexdigest(), "updated_at": board["updated_at"],
+            "open_gaps": open_gaps, "held_now": held_now}
+
+
+def _recover_empty_holding(db, req, path, now):
+    require(req["action"] == "next" and req["status"] == 500 and req["received"] is not None
+            and req["body"] == b"error code: 1101\n", "board recovery requires a captured Worker 1101 next reply")
+    require(not held(db) and not db.execute(
+        "SELECT 1 FROM request WHERE outcome IS NULL AND id!=?", (req["id"],)
+    ).fetchone(), "board recovery requires no open leases or other pending requests")
+    evidence = _empty_board(path, req["received"], now)
     with db:
         db.execute("UPDATE request SET outcome='empty_holding',evidence=? WHERE id=?",
                    (json.dumps(evidence), req["id"]))
     return 0, "reconciled: empty_holding"
+
+
+def _recover_expired_release_and_quarantine(db, args, now):
+    pending = {row["id"]: row for row in db.execute("SELECT * FROM request WHERE outcome IS NULL")}
+    require(args.request != args.release_request and pending.keys() == {args.request, args.release_request}
+            and _quarantine_rows(db) == [args.request], "pending requests do not match the exact quarantined pair")
+    release = pending[args.release_request]
+    require(release["action"] == "release" and release["status"] == 500 and release["received"] is not None
+            and release["body"] == b"error code: 1101\n", "need the exact captured Worker 1101 release")
+    leases = db.execute("SELECT id,gap,expiry FROM lease WHERE closed IS NULL").fetchall()
+    require(len(leases) == 1 and (leases[0]["id"], leases[0]["gap"]) == (release["lease"], release["gap"])
+            and not _publication_busy(db, release["lease"]), "unexpected holding or publication in progress")
+    raw = _private_bytes(args.headers)
+    lines = raw.decode("latin-1").splitlines()
+    require(bool(lines) and re.fullmatch(r"HTTP/\S+ 200(?: .*)?", lines[0]) is not None,
+            "need the HTTP 200 headers from the same no-store capture")
+    fields = [(key.lower(), value.strip()) for key, _, value in (line.partition(":") for line in lines[1:])]
+    dates = [value for key, value in fields if key == "date"]
+    cache = [value.lower() for key, value in fields if key == "cache-control"]
+    require(len(dates) == 1 and cache == ["no-store"], "need a dated, noncached board response")
+    try:
+        date = parsedate_to_datetime(dates[0])
+        require(date.tzinfo is not None, "board response date must include a time zone")
+        observed = date.timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        raise DeskError("invalid board response date") from None
+    last = db.execute("SELECT max(coalesce(received,sent)) FROM request").fetchone()[0]
+    require(max(leases[0]["expiry"], last) < observed <= now and now - observed <= 60,
+            "board response must be fresh and postdate the recorded expiry and last desk call")
+    evidence = _empty_board(args.board, release["received"], observed)
+    evidence.update(headers=str(args.headers.resolve()), headers_sha256=sha256(raw).hexdigest(),
+                    observed_at=observed)
+    close_lease(db, release, "inactive")
+    db.execute("INSERT OR IGNORE INTO retired(id) VALUES(?)", (release["lease"],))
+    db.execute("UPDATE request SET outcome='empty_holding',evidence=? WHERE id IN (?,?)",
+               (json.dumps(evidence), args.request, args.release_request))
+    return 0, "reconciled both requests: empty_holding"
 
 
 def recover(db, args, a, now):
@@ -1192,6 +1234,11 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     proof = p.add_mutually_exclusive_group()
     proof.add_argument("--evidence", type=Path, metavar="FILE")
     proof.add_argument("--board", type=Path, metavar="FILE", help="reconcile from a full, fresh public board snapshot")
+    pair = sub.add_parser("recover-empty-board", help="reconcile an exact expired release and ordinary quarantine")
+    pair.add_argument("request", help="quarantined ordinary request ID")
+    pair.add_argument("release_request", help="disputed Worker 1101 release request ID")
+    pair.add_argument("--board", required=True, type=Path, help="complete public board JSON")
+    pair.add_argument("--headers", required=True, type=Path, help="headers from the same HTTPS no-store response")
     quarantine = sub.add_parser("quarantine-next", help="reserve one slot for a known completed unanswered unqualified next")
     quarantine.add_argument("request", help="exact request ID from the scheduler's completed transport failure")
     args = parser.parse_args(argv)
@@ -1286,6 +1333,10 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     code, message = 0, "reserved one intake slot; request remains pending"
                 elif args.command == "recover":
                     code, message = recover(db, args, a, clock())
+                elif args.command == "recover-empty-board":
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        code, message = _recover_expired_release_and_quarantine(db, args, clock())
                 else:
                     code, message = dispatch(db, args, authority(work) if args.command == "beat" else a, clock, transport)
         print(message)

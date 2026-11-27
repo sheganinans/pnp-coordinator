@@ -1490,6 +1490,43 @@ class DeskCommands(unittest.TestCase):
         self.acquire(2)
         self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-2"])
 
+    def test_expired_release_and_quarantine_require_fresh_zero_holding_board(self):
+        quarantine, release = self.independent_next_fixture()
+        expiry = self.now
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE lease SET expiry=? WHERE gap='L-meta-1'", (expiry,))
+        self.now += 120
+        board = {"updated_at": datetime.fromtimestamp(expiry + 1, timezone.utc).isoformat(),
+                 "open_gaps": 0, "held_now": 0, "gaps": []}
+        headers = self.work / "headers.txt"
+        headers.touch(mode=0o600)
+        command = ("recover-empty-board", quarantine, release, "--board", str(self.work / "board.json"),
+                   "--headers", str(headers))
+        our_row = {"id": "L-meta-1", "held": 1, "holders": [{"handle": desk.HANDLE}]}
+        now = self.now
+        for date, cache, body in (
+            (expiry, "no-store", board),
+            (expiry + 2, "no-store", board),
+            (now, "public, max-age=15", board),
+            (now, "no-store", board | {"held_now": 1, "open_gaps": 1, "gaps": [our_row]}),
+        ):
+            with self.subTest(date=date, cache=cache, held=body["held_now"]):
+                headers.write_text(f"HTTP/2 200\nDate: {formatdate(date, usegmt=True)}\nCache-Control: {cache}\n")
+                self.file("board.json", body)
+                self.cmd(*command, code=2)
+                self.assertEqual({r["id"] for r in self.status()["pending"]}, {quarantine, release})
+                self.assertEqual(self.status()["active"][0]["gap"], "L-meta-1")
+        headers.write_text(f"HTTP/2 200\nDate: {formatdate(now, usegmt=True)}\nCache-Control: no-store\n")
+        self.file("board.json", board)
+        calls = len(self.calls)
+        self.assertEqual(self.cmd(*command), "reconciled both requests: empty_holding")
+        self.assertEqual(len(self.calls), calls)
+        state = self.status()
+        self.assertEqual((state["pending"], state.get("quarantined_intake"), state["active"]), ([], None, []))
+        self.assertIsNone(state["intake"]["blocker"])
+        self.acquire(2)
+        self.assertEqual([r["gap"] for r in self.status()["active"]], ["L-meta-2"])
+
     def test_board_does_not_override_a_timeout_or_a_recorded_lease(self):
         for response in (TimeoutError(), desk.Reply(500, None, b"error code: 1101\n")):
             with self.subTest(response=response):
