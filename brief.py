@@ -14,6 +14,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+from time import monotonic
 
 
 OUTSIDE = "lean/PEqualNP/Outside/"
@@ -312,34 +313,48 @@ class _FrontierNote:
     anchors: tuple[tuple[str, str, str], ...]
 
 
-def _reviewed_notes(ids, secret, gap, statement_sha):
+def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
     # The frontier writer imports this module. Neither that import nor the
-    # journal is needed for an ordinary brief.
+    # journal is needed to validate the receipt or build a proof.
     from contextlib import closing
     import sqlite3
     from frontier import DEFAULT, SHA, sources
 
-    selected = {}
+    selected, auto, pin = {}, (), None
+    bounds = ("length(CAST(n.title AS BLOB))<=560 AND length(CAST(n.text AS BLOB))<=8192 "
+              "AND length(CAST(n.evidence AS BLOB))<=8192")
+    newer = ("EXISTS (SELECT 1 FROM proof_card newer WHERE newer.gap=c.gap "
+             "AND newer.method=c.method AND newer.note>c.note)")
     try:
         path = DEFAULT / "frontier.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            placeholders = ",".join("?" for _ in ids)
-            card_filter = ''
-            args = ids
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone():
+            db.execute("BEGIN")
+            has_cards = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone() is not None
+            rows = []
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
                 card_filter = (
-                    ' AND NOT EXISTS (SELECT 1 FROM proof_card c WHERE c.note=n.id '
-                    'AND (c.gap<>? OR c.statement_sha<>? OR EXISTS (SELECT 1 FROM proof_card newer '
-                    'WHERE newer.gap=c.gap AND newer.method=c.method AND newer.note>c.note)))'
+                    " AND NOT EXISTS (SELECT 1 FROM proof_card c WHERE c.note=n.id "
+                    f"AND (c.gap<>? OR c.statement_sha<>? OR {newer}))" if has_cards else ""
                 )
-                args = (*ids, gap, statement_sha)
-            rows = db.execute(
-                f"SELECT id,title,text,evidence FROM note n WHERE id IN ({placeholders}) "
-                "AND length(CAST(title AS BLOB))<=560 AND length(CAST(text AS BLOB))<=8192 "
-                "AND length(CAST(evidence AS BLOB))<=8192" + card_filter, args,
-            ).fetchall()
-    except (OSError, sqlite3.Error):
-        return selected
+                rows.extend(db.execute(
+                    f"SELECT n.id,n.title,n.text,n.evidence FROM note n WHERE n.id IN ({placeholders}) "
+                    f"AND {bounds}" + card_filter, (*ids, gap, statement_sha) if has_cards else ids))
+            if automatic:
+                state = db.execute("SELECT value FROM state WHERE name='accepted_tip'").fetchone()
+                candidate = json.loads(state[0]) if state else None
+                if isinstance(candidate, str) and candidate != "0" * 40 and SHA.fullmatch(candidate):
+                    pin = candidate
+                if has_cards and pin is not None:
+                    candidates = db.execute(
+                        "SELECT n.id,n.title,n.text,n.evidence FROM proof_card c JOIN note n ON n.id=c.note "
+                        f"WHERE c.gap=? AND c.statement_sha=? AND NOT {newer} AND {bounds} "
+                        "ORDER BY c.note DESC LIMIT 12", (gap, statement_sha)).fetchall()
+                    auto = tuple(row[0] for row in candidates if row[0] not in ids)
+                    rows.extend(row for row in candidates if row[0] not in ids)
+    except (OSError, sqlite3.Error, ValueError, RecursionError):
+        return selected, (), None
 
     for note_id, title, text, encoded in rows:
         if not all(isinstance(value, str) and value.strip() for value in (title, text, encoded)):
@@ -366,7 +381,50 @@ def _reviewed_notes(ids, secret, gap, statement_sha):
             # Free-form notes can mix claims from multiple sources. Do not
             # drop an advisory citation and then present the prose as accepted-backed.
             selected[note_id] = _FrontierNote(title, text, tuple(dict.fromkeys(anchors)))
-    return selected
+    return selected, auto, pin
+
+
+def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
+    section = ["## Reviewed Frontier at preparation"]
+    if pin is None:
+        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
+    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
+                   "These notes are advisory; recheck their applicability and limits.")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+    deadline = monotonic() + 0.75
+    model_matches = {commit: True}
+    selected = []
+    for ident in ids:
+        note = notes.get(ident)
+        if note is None or any(blobs.get(path) != blob for _, path, blob in note.anchors):
+            continue
+        try:
+            for anchor, _, _ in note.anchors:
+                if anchor not in model_matches:
+                    # Reject changed local definitions, Lean toolchain, or dependencies.
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    model_matches[anchor] = subprocess.run(
+                        ["git", "-C", str(checkout), "diff", "--quiet", "--no-ext-diff", anchor, commit,
+                         "--", "lean", ":(exclude)lean/PEqualNP/Outside"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=remaining,
+                    ).returncode == 0
+                if not model_matches[anchor]:
+                    break
+            else:
+                selected.append(ident)
+                if len(selected) == limit:
+                    break
+        except (OSError, subprocess.TimeoutExpired):
+            section.append("Optional model comparison unavailable; no unchecked note was added.")
+            break
+    if selected:
+        section.extend(_frontier_section(selected, notes, blobs)[1:])
+    else:
+        section.append("No compatible reviewed card was selected for this exact statement.")
+    return section
 
 
 def _frontier_section(ids, notes, blobs):
@@ -402,7 +460,10 @@ def brief(args):
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
-    notes = _reviewed_notes(note_ids, secret, gap["id"], statement_sha) if note_ids else {}
+    automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
+                 and "search_assignment" not in gap and only_core_imports(gap["imports"]))
+    notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
+                                     if note_ids or automatic else ({}, (), None))
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
     replay = (pair_promise.match_statement(statement)
               if gap.get("kind", "check") == "check" and "search_assignment" not in gap
@@ -499,6 +560,9 @@ def brief(args):
                          "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
     if note_ids:
         sections.extend(_frontier_section(note_ids, notes, note_blobs))
+    if automatic:
+        sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
+                                                    notes, note_blobs, min(2, 3 - len(note_ids))))
     if choice := getattr(args, "frontier_premise", None):
         note_arg, premise = choice
         chosen = notes.get(int(note_arg)) if note_arg.isascii() and note_arg.isdecimal() and len(note_arg) <= 19 else None

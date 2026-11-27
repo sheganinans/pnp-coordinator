@@ -70,14 +70,18 @@ class FrontierReplay(unittest.TestCase):
         return subprocess.run(['git', '--git-dir', str(self.store), *args], input=data,
                               capture_output=True, check=True, env=env, timeout=10).stdout.decode().strip()
 
-    def commit(self, proofs, *, note=None):
+    def commit(self, proofs, *, note=None, toolchain=None):
         blobs = {path: self.git('hash-object', '-w', '--stdin', data=content)
                  for path, content in proofs.items()}
         leaves = ''.join(f'100644 blob {blob}\t{path.removeprefix(OUTSIDE)}\n' for path, blob in blobs.items())
         tree = self.git('mktree', data=leaves.encode())
         if leaves:
             for directory in ('Outside', 'PEqualNP', 'lean'):
-                tree = self.git('mktree', data=f'040000 tree {tree}\t{directory}\n'.encode())
+                data = f'040000 tree {tree}\t{directory}\n'
+                if directory == 'PEqualNP' and toolchain is not None:
+                    blob = self.git('hash-object', '-w', '--stdin', data=toolchain)
+                    data += f'100644 blob {blob}\tlean-toolchain\n'
+                tree = self.git('mktree', data=data.encode())
         parents = ['-p', self.tip] if self.tip else []
         if note is not None:
             note_blob = self.git('hash-object', '-w', '--stdin', data=note)
@@ -731,6 +735,47 @@ class FrontierReplay(unittest.TestCase):
             self.assertNotIn('Old approach', handoff)
             receipt.write_text(json.dumps({'lease': {'id': 'fixture-token'}, 'gap': {**posted, 'statement': 'False'}}))
             self.assertNotIn(method.read_text(), brief.brief(args))
+
+    def test_ordinary_brief_selects_latest_reviewed_compatible_cards_without_operator_ids(self):
+        proofs = {ALPHA: b'theorem L_meta_101 : True := by trivial\n'}
+        anchor, _ = self.commit(proofs, toolchain=b'fixture:version-a\n')
+        self.scan()
+        note = self.root / 'auto-card.txt'
+        base = ['--source', f'{anchor}:{ALPHA}']
+        gap = ['--gap', 'L-meta-102']
+        digest = ['--statement-sha', brief.digest(b'True')]
+
+        def record(text, *fields):
+            note.write_text(text)
+            return json.loads(self.command('record', text, note, *base, *fields))['note']
+
+        record('Superseded card.', *gap, '--method', 'matching-method', *digest)
+        good = record('Latest exact card.', *gap, '--method', 'matching-method', *digest)
+        record('Mismatch statement card.', *gap, '--method', 'different-statement',
+               '--statement-sha', brief.digest(b'False'))
+        record('Unbound note.')
+        target = {'id': 'L-meta-102', 'module': 'PEqualNP.Outside.L_meta_102',
+                  'file': BETA, 'statement': 'True', 'imports': ['PEqualNP.Defs']}
+        receipt = self.root / 'fixture-receipt.json'
+
+        def render(*, posted=target, ref=anchor, directory=self.root):
+            receipt.write_text(json.dumps({'lease': {'id': 'fixture-token'}, 'gap': posted}))
+            args = Namespace(receipt=receipt, checkout=self.store, ref=ref, evidence=None, frontier_note=())
+            with patch.object(frontier, 'DEFAULT', directory):
+                return brief.brief(args)
+
+        handoff = render()
+        self.assertIn(f'Reviewed snapshot: `{anchor}`', handoff)
+        self.assertIn(f'### Frontier note {good}', handoff)
+        self.assertIn('Latest exact card.', handoff)
+        for text in ('Superseded card.', 'Mismatch statement card.', 'Unbound note.'):
+            self.assertNotIn(text, handoff)
+        self.assertNotIn('Latest exact card.', render(posted={**target, 'kind': 'refute'}))
+        changed, _ = self.commit(proofs, toolchain=b'fixture:version-b\n')
+        self.assertNotIn('Latest exact card.', render(ref=changed))  # Same proof blob, changed model.
+        unavailable = render(directory=self.root / 'missing-frontier')
+        self.assertIn('Local reviewed snapshot unavailable', unavailable)
+        self.assertIn('## Submission goal', unavailable)
 
     def test_bootstrap_core_and_incremental_catalog_are_separately_retrievable(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'
