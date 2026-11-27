@@ -502,19 +502,46 @@ def _poll_delay(body):
     return SLOW_POLL_INTERVAL if body and body.get("retry_after_s") == SLOW_SIGNAL else POLL_INTERVAL
 
 
-def _poll_at(db):
-    row = db.execute("SELECT sent,received,body,evidence FROM request WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
+def _latest_next(db):
+    return db.execute("SELECT sent,received,status,body,evidence,outcome FROM request "
+                      "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
+
+
+def _next_observation(row):
     if row is None:
-        return 0
+        return 0, None
     evidence = response_object(row["evidence"])
     if evidence and evidence.get("outcome") == "reply":
         body = evidence["body"]
-        return evidence["observed_at"] + _poll_delay(body if isinstance(body, dict) else None)
+        return evidence["observed_at"], body if isinstance(body, dict) else None
     received = row["received"] if row["received"] is not None else row["sent"]
-    return received + _poll_delay(response_object(row["body"]))
+    return received, response_object(row["body"])
 
 
-def status(work, now, *, _read_ref=True):
+def _poll_at(db):
+    row = _latest_next(db)
+    if row is None:
+        return 0
+    observed, body = _next_observation(row)
+    return observed + _poll_delay(body)
+
+
+def _intake_summary(row, body):
+    if row is None:
+        return None
+    outcome = row["outcome"]
+    gap = None
+    if outcome is None:
+        outcome = "unresolved"
+    elif outcome == "empty":
+        outcome = "checker_pressure" if _poll_delay(body) == SLOW_POLL_INTERVAL else "no_offer"
+    elif outcome.startswith("grant "):
+        gap = outcome.removeprefix("grant ")
+        outcome = "grant"
+    return {"outcome": outcome, "gap": gap, "sent_at": row["sent"], "http_status": row["status"]}
+
+
+def status(work, now, *, _read_ref=True, _intake_detail=False):
     try:
         a = authority(work)
         mode, floor = "authorized", a["not_before"]
@@ -522,6 +549,8 @@ def status(work, now, *, _read_ref=True):
         mode, floor = str(exc), 0
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
            "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None}
+    if _intake_detail:
+        out["last_intake"] = None
     path = work / "desk" / "state.sqlite3"
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -530,7 +559,14 @@ def status(work, now, *, _read_ref=True):
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
                 out["turn_at"] = _turn_at(db, floor)
-                out["not_before"] = max(out["turn_at"], _poll_at(db))
+                latest = _latest_next(db)
+                observed, body = _next_observation(latest)
+                if latest is not None:
+                    out["not_before"] = max(out["turn_at"], observed + _poll_delay(body))
+                else:
+                    out["not_before"] = out["turn_at"]
+                if _intake_detail:
+                    out["last_intake"] = _intake_summary(latest, body)
                 out["active"] = [dict(r) for r in db.execute(
                     "SELECT gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap")]
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatched'").fetchone():
@@ -1274,7 +1310,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     try:
         if args.command == "status":
             now = clock()
-            state = status(work, now)
+            state = status(work, now, _intake_detail=True)
             plan = _schedule_plan(state, now, allow_independent=True)
             state["intake"] = {"blocker": plan.blocker, "reconsider_at": plan.reconsider_at, "gap": plan.gap}
             state["queued_releases"] = [

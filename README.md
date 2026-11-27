@@ -165,6 +165,8 @@ Successful renewals remain in the service log and ledger; they do not send notif
 
 `desk.py status` reports `not_before`, the intake time floor, and `turn_at`, the time floor for a beat. These are Unix timestamps, not scheduled request times or promises of a grant or renewal. `intake.blocker` explains what prevents intake now (`standby`, `pending_request`, `expired_lease`, `disarmed`, `at_capacity`, `retry_floor`, `release_queued`, `renewal_due`, or `null` if eligible). `intake.gap` identifies the affected gap when known. `intake.reconsider_at` is the next timing check for `retry_floor`, not a promise to send `next`. Status does not attest that the scheduler is live.
 
+`last_intake` is the previous journaled `next` attempt, not the current admission decision. It distinguishes `no_offer`, `checker_pressure` (numeric `retry_after_s: 600`), and `unresolved` from a confirmed `grant`; it includes the original HTTP status, or `null` if no reply was captured. `intake.blocker: at_capacity` describes the local five-slot budget, not a server denial. A grant outcome does not imply a proof lead started: check `undispatched` and the exact run in `dispatch_sweep.py status` for preparation and launch state.
+
 The top-level `undispatched` list contains gap IDs of registered leases without a dispatch marker, including expired-but-registered leases that still need reconciliation. Markers survive restart and apply to a specific lease identity; a regrant with a new UUID is undispatched again.
 
 ### Local dispatch sweep

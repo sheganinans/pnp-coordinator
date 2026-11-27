@@ -1124,6 +1124,27 @@ class DeskCommands(unittest.TestCase):
             "blocker": "renewal_due", "reconsider_at": None, "gap": "L-meta-1",
         })
 
+    def test_status_distinguishes_latest_desk_outcome_from_the_current_intake_gate(self):
+        self.assertIsNone(self.status()["last_intake"])
+        self.cmd("arm")
+        cases = (
+            (reply({"gap": None, "retry_after_s": 300}), 1, "no_offer", None, 200, "retry_floor"),
+            (reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 500}}),
+             1, "checker_pressure", None, 200, "retry_floor"),
+            (reply(receipt(1)), 0, "grant", "L-meta-1", 200, "retry_floor"),
+            (desk.Reply(500, None, b"error code: 1101\n"), 2, "unresolved", None, 500, "pending_request"),
+        )
+        for response, code, outcome, gap, http, blocker in cases:
+            with self.subTest(outcome=outcome):
+                self.advance()
+                self.cmd("next", response=response, code=code)
+                state = self.status()
+                self.assertEqual(state["intake"]["blocker"], blocker)
+                self.assertEqual(state["last_intake"], {
+                    "outcome": outcome, "gap": gap, "http_status": http, "sent_at": self.now,
+                })
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
+
     def test_schedule_renews_30_seconds_before_expiry_if_normal_beat_would_expire(self):
         expiry = self.now + 15 + desk.BEAT_INTERVAL
         data = receipt(1)
