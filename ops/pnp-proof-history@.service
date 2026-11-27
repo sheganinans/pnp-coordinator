@@ -1,0 +1,19 @@
+[Unit]
+Description=PNP read-only proof history query
+
+[Service]
+User=ace
+ExecStart=/usr/local/lib/pnp-coordination/runtime/python/bin/python3 -IB /usr/local/lib/pnp-coordination/proof-history.py serve
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/ace/src/pnp/brief.py /home/ace/src/pnp/frontier_grants.py
+BindReadOnlyPaths=/home/ace/src/pnp/.workdir/desk /home/ace/src/pnp/.workdir/runs /home/ace/src/pnp/.workdir/retirement/checkouts
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RuntimeMaxSec=20s
+MemoryMax=128M
+Nice=10

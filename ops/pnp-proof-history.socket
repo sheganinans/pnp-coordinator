@@ -1,0 +1,13 @@
+[Unit]
+Description=PNP completed proof history for Project Lead
+
+[Socket]
+ListenStream=/var/lib/pnp-coordination/history.sock
+Accept=yes
+SocketUser=root
+SocketGroup=pnp-lead
+SocketMode=0660
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target
