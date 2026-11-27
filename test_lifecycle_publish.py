@@ -201,7 +201,7 @@ class PublicationBoundaries(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('git'), 'local Git required')
 class LocalCommit(unittest.TestCase):
-    def test_ordinary_submission_uses_accepted_git_not_competing_prs(self):
+    def test_preflight_checks_the_exact_accepted_path_and_readiness_pin(self):
         scratch = race.ROOT / '.workdir' / 'verify'
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch, prefix='publication-race.') as tmp:
@@ -222,18 +222,13 @@ class LocalCommit(unittest.TestCase):
             receipt.write_bytes(candidate(pin)['receipt'])
             ready.write_text(json.dumps(readiness(pin)))
             args = Namespace(receipt=receipt, cut=None, ref=pin, ready=None)
-            competing = {'pr': URL, 'head': COMMIT, 'state': 'OPEN',
-                         'bot_comment': {'reported_result': 'ACCEPTED', 'head_relation': 'exact-head'}}
-            with (patch.object(race, 'BASE', base), patch.object(race, 'ROOT', root),
-                  patch.object(race, 'public_evidence',
-                               side_effect=lambda _, __, report: report['matching_prs'].append(competing)) as search):
+            with patch.object(race, 'BASE', base), patch.object(race, 'ROOT', root):
                 dispatch = race.preflight(args)
-                self.assertEqual(dispatch['matching_prs'], [competing])
+                self.assertEqual(dispatch, {'gap': GAP, 'path': PATH, 'upstream': pin, 'present': False})
                 args.ready = ready
                 submit = race.preflight(args)
                 self.assertFalse(submit['present'])
                 self.assertEqual(submit['checked_base'], pin)
-                self.assertEqual(search.call_count, 1)
 
                 target = base / PATH
                 target.parent.mkdir(parents=True)

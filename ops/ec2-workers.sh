@@ -9,9 +9,7 @@ workers=(
     'desk desk.py schedule'
     'dispatch dispatch_sweep.py watch'
     'lifecycle lifecycle_runner.py run'
-    'frontier frontier.py watch'
     'repair repair_inbox.py watch'
-    'opportunities opportunity_watch.py watch --admit --explore'
     'policy upstream_policy.py watch'
     'prune prune_runs.py watch'
 )

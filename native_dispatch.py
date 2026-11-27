@@ -140,28 +140,10 @@ def _record(db, work, claim, job, agent, now, observed_stop):
     return {'state': phase, 'job': job, 'agent': agent}
 
 
-def _helper_route(work, run, revision, session, now):
-    """Read the exact live lead receipt; no reservation or desk transport."""
-    desk.require(0 <= revision <= (1 << 53) - 1, 'expected an exact helper revision')
-    with lifecycle._reader(work) as db:
-        if db is not None and _has_table(db):
-            row = db.execute(lifecycle.SELECT_JOB + ' WHERE j.run=? AND j.revision=?',
-                             (str(run), revision)).fetchone()
-            if row is not None and lifecycle._helper_target(work, db, row, now) is not None:
-                native = db.execute("SELECT job,agent FROM native_dispatch WHERE lease=? AND run=? "
-                                    "AND session=? AND phase='dispatched'",
-                                    (row['lease'], str(run), session)).fetchone()
-                if native is not None:
-                    return {'state': 'current', 'job': native['job'], 'agent': native['agent']}
-    return {'state': 'ineligible'}
-
-
 def _execute(args, work, clock):
     desk.require(Path(args.run).is_absolute(), 'expected an absolute prepared run')
     work, run = lifecycle._run_paths(work, args.run)
     desk.require(_NATIVE_ID.fullmatch(args.session), 'expected a native Main session identity')
-    if args.command == 'helper-route':
-        return _helper_route(work, run, args.revision, args.session, clock())
     if args.command == 'reserve':
         desk.require(lifecycle.BASE_SHA.fullmatch(args.ref), 'expected a full accepted base SHA')
         if not (work / 'desk' / 'state.sqlite3').exists():
@@ -203,10 +185,6 @@ def main(argv=None, *, work=desk.WORK, clock=time.time):
         if command == 'record':
             action.add_argument('job')
             action.add_argument('agent')
-    helper = sub.add_parser('helper-route', help='read the exact live native lead receipt')
-    helper.add_argument('run')
-    helper.add_argument('revision', type=int)
-    helper.add_argument('session')
     args = parser.parse_args(argv)
     try:
         print(json.dumps(_policy(work) if args.command == 'policy' else _execute(args, work, clock)))

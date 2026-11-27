@@ -319,51 +319,6 @@ def inspect(work, capability, now=None):
         return _status(_known(db, cap_hash), _now(now))
 
 
-def _helper_target(work, db, row, now):
-    if (row is None or row["phase"] not in LEAD_PHASES or desk._latched_stop(db)
-            or not _live_worker(row, now, _authorization(work))):
-        return None
-    receipt = _posted(row)
-    gap = receipt["gap"]
-    if (gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
-            and receipt.get("shard") is None and receipt.get("shards") is None):
-        return gap
-    return None
-
-
-def helper_route_is_current(work, run, revision, *, now=None):
-    """Check an exact lead run and revision without revealing the lease or holding its writer."""
-    with _reader(work) as db:
-        row = (db.execute(SELECT_JOB + " WHERE j.run=? AND j.revision=?", (str(run), revision)).fetchone()
-               if _has_table(db) else None)
-        return row is not None and _helper_target(work, db, row, _now(now)) is not None
-
-
-def helper_assist(work, capability, premise=None, *, now=None):
-    """Optional near-PR help scoped to a live lead. Never changes proof or desk phase."""
-    import opportunity_explore
-
-    with _reader(work) as db:
-        row = _known(db, _cap_hash(capability))
-        current = _now(now)
-        posted = _helper_target(work, db, row, current)
-        if posted is None:
-            return {"state": "unavailable"}
-        run, revision, gap = row["run"], row["revision"], row["gap"]
-    if premise is None:
-        result = opportunity_explore.held_status(work, run=run, revision=revision)
-        if result["state"] == "idle":
-            prior = opportunity_explore.reusable_for(work, gap=gap, binding=desk.target_binding(posted))
-            if prior is not None:
-                return {"state": "reusable", **prior}
-        return result
-    return opportunity_explore.enqueue_held(work, gap=gap, run=run, revision=revision, now=current, premise={
-        "finding": premise,
-        "first_check": "Give the smallest local proof replay for the standalone premise.",
-        "limits": "Report only the reusable helper; do not assert the assigned theorem or checker verdict.",
-    })
-
-
 def inventory(work, now=None):
     """List recent redacted runs and the lifecycle timings recorded by Main."""
     with _reader(work) as db:
@@ -383,23 +338,6 @@ def inventory(work, now=None):
             active = not status["stale"] and status["release"] is None
             result.append({"run": row["run"], **status, "timings_s": _timings(row, now, active, tracked)})
         return result
-
-
-def has_ready_candidate(work, gap, binding):
-    """Project one exact readiness bit; never expose receipt or candidate contents."""
-    phases = (*PUBLICATION_PHASES, "submitted")
-    slots = ",".join("?" for _ in phases)
-    with _reader(work) as db:
-        if db is None or not _has_table(db):
-            return False
-        return db.execute(f"""
-            SELECT 1 FROM lease l JOIN lead_job j ON j.lease=l.id
-             WHERE l.gap=? AND j.phase IN ({slots}) AND j.ready IS NOT NULL
-               AND json_extract(j.ready, '$.gap')=l.gap
-               AND json_extract(j.ready, '$.mode')=?
-               AND json_extract(j.ready, '$.statement_sha256')=?
-             LIMIT 1
-        """, (gap, *phases, binding["mode"], binding["statement_sha256"])).fetchone() is not None
 
 
 def finish(work, capability, reason, evidence, now=None):

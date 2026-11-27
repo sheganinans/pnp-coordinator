@@ -10,7 +10,7 @@ engine=$state/runtime/omp/lib/omp/omp
 runtime=$work/native-runtime
 pin=a7135b8f31826c878734388b648f52bed8da436e
 
-if [[ ${1:-} == run-local || ${1:-} == run-local-explore || ${1:-} == check-local ]]; then
+if [[ ${1:-} == run-local || ${1:-} == check-local ]]; then
     omp=$(realpath -e "$(command -v omp)") || exit 1
     engine=${omp%/bin/omp}/lib/omp/omp
 fi
@@ -62,7 +62,7 @@ case ${1:-} in
         trap - EXIT
         printf 'Pinned native main SDK prepared: %s\n' "$runtime"
         ;;
-    run|run-local|run-local-explore|check-local)
+    run|run-local|check-local)
         [[ $# == 2 ]] || fail 'expected the exact saved Main session file'
         [[ -f $work/authority.json && ! -L $work/authority.json ]] || fail 'no live desk authority; do not start the live owner'
         [[ -d $runtime/node_modules/@oh-my-pi/pi-coding-agent ]] || fail 'prepare the pinned SDK first'
@@ -83,5 +83,5 @@ case ${1:-} in
         exec flock --nonblock --close "$work/native-dispatch.owner.lock" \
             env "OMP_PROFILE=$profile" BUN_BE_BUN=1 "${args[@]}"
         ;;
-    *) fail 'expected prepare, run SESSION_FILE, run-local SESSION_FILE, run-local-explore SESSION_FILE, or check-local SESSION_FILE' ;;
+    *) fail 'expected prepare, run SESSION_FILE, run-local SESSION_FILE, or check-local SESSION_FILE' ;;
 esac

@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,26 @@ import upstream_policy as policy
 
 
 class PolicyVersions(unittest.TestCase):
+    def test_policy_snapshot_uses_the_trusted_proof_checkout_without_a_frontier_collector(self):
+        with tempfile.TemporaryDirectory(prefix='policy-git.') as directory:
+            work = Path(directory).resolve()
+            repo = work / 'proofs'
+            repo.mkdir()
+
+            def git(*args, data=None):
+                return subprocess.check_output(['git', '-C', repo, *args], input=data).strip()
+
+            body = b'Keep the lease through submission.\n'
+            git('init', '-q', '--object-format=sha1', '--template=')
+            blob = git('hash-object', '-w', '--stdin', data=body)
+            tree = git('mktree', data=b'100644 blob ' + blob + b'\tCONTRIBUTING.md\n')
+            pin = git('-c', 'user.name=Policy Fixture', '-c', 'user.email=fixture@example.invalid',
+                      'commit-tree', tree.decode(), '-m', 'Accepted rules').decode()
+            git('update-ref', 'refs/remotes/upstream/main', pin)
+            (repo / 'CONTRIBUTING.md').write_text('Untrusted working copy.')
+            self.assertEqual(policy._git_snapshot(work / 'frontier'),
+                             (pin, {'git:CONTRIBUTING.md': (f'{pin}:CONTRIBUTING.md', body)}))
+
     def test_changes_and_removals_survive_unavailable_sources_and_review(self):
         scratch = frontier.WORK / 'verify'
         scratch.mkdir(parents=True, exist_ok=True)

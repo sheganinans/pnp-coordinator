@@ -68,13 +68,11 @@ BEAT_INTERVAL = 600
 POLL_INTERVAL = 15
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
-NAMED_REVIEW_MAX_AGE = 180  # From nomination after Main's public preflight.
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
 STOP_REFRESH_INTERVAL = 60
 _STOP_TABLE = "CREATE TABLE IF NOT EXISTS upstream_stop (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL)"
-_NAMED_QUEUED = "request IS NULL AND skipped IS NULL"
 _STOPPED = "upstream STOP is latched; inspect status and explicitly arm after removal"
 
 
@@ -161,6 +159,7 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
+-- Keep the historical named mode distinguishable from ordinary and hard.
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
@@ -170,15 +169,6 @@ CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
 CREATE TABLE IF NOT EXISTS intake_drain (id INTEGER PRIMARY KEY CHECK(id=1));
-CREATE TABLE IF NOT EXISTS named_intent (
-    id INTEGER PRIMARY KEY, gap TEXT NOT NULL, queued_at REAL NOT NULL, review TEXT NOT NULL,
-    request TEXT UNIQUE REFERENCES request(id), skipped TEXT,
-    granted_lease TEXT UNIQUE REFERENCES lease(id),
-    CHECK(request IS NULL OR skipped IS NULL),
-    CHECK(granted_lease IS NULL OR request IS NOT NULL));
-CREATE INDEX IF NOT EXISTS named_by_gap ON named_intent(gap,id);
-CREATE UNIQUE INDEX IF NOT EXISTS one_named_queued ON named_intent((1))
-    WHERE request IS NULL AND skipped IS NULL;
 """ + _STOP_TABLE + ";"
 
 
@@ -222,138 +212,12 @@ def writer(work, *, blocking=False):
 
 
 @contextmanager
-def _local_writer(work, *, create=False):
+def _local_writer(work):
     # Local decisions only need a short SQLite transaction. The network lock
     # can be held across transport, after the request transaction has committed.
-    with _journal(_desk_directory(work), create=create) as db, db:
+    with _journal(_desk_directory(work)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         yield db
-
-
-def _has_named(db):
-    return db.execute("SELECT 1 FROM sqlite_master WHERE name='named_intent'").fetchone() is not None
-
-
-def _queued_named(db):
-    return db.execute(f"SELECT id,gap,queued_at,review FROM named_intent WHERE {_NAMED_QUEUED}").fetchone()
-
-
-def _skip_named(db, intent_id, outcome):
-    db.execute(f"UPDATE named_intent SET skipped=? WHERE id=? AND {_NAMED_QUEUED}", (outcome, intent_id))
-
-
-def _fresh_named(intent, now):
-    return 0 <= now - intent["queued_at"] < NAMED_REVIEW_MAX_AGE
-
-
-def target_binding(posted):
-    """Stable identity of the proof context, independent of grant price and time."""
-    return {"statement_sha256": sha256(posted["statement"].encode()).hexdigest(),
-            "imports_sha256": sha256(json.dumps(posted["imports"], separators=(",", ":")).encode()).hexdigest(),
-            "mode": posted.get("kind", "check")}
-
-
-def queue_named(work: Path, gap: str, review: dict, now: float) -> int:
-    """Record Main's exact sanitized review, after its Git and official step preflight."""
-    require(valid_gap(gap) and number(now), "invalid named intake gap or time")
-    core = {"desk_version", "note", "premise", "proof_pin"}
-    require(isinstance(review, dict) and review.keys() in (core, core | {"target"}),
-            "invalid named intake review fields")
-    premise = review["premise"]
-    require(isinstance(review["desk_version"], str) and re.fullmatch(r"[0-9a-f]{64}", review["desk_version"])
-            and type(review["note"]) is int and 0 < review["note"] < 2**63
-            and isinstance(premise, str) and 0 < len(premise) <= 512 and premise.strip() and premise.isprintable()
-            and not re.search(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", premise, re.I)
-            and isinstance(review["proof_pin"], str) and re.fullmatch(r"[0-9a-f]{40}", review["proof_pin"]),
-            "invalid named intake review")
-    if "target" in review:
-        binding = review["target"]
-        require(isinstance(binding, dict) and binding.keys() == {"statement_sha256", "imports_sha256", "mode"}
-                and binding["mode"] == "check"
-                and all(isinstance(binding[field], str) and re.fullmatch(r"[0-9a-f]{64}", binding[field])
-                        for field in ("statement_sha256", "imports_sha256")),
-                "invalid named intake target binding")
-    authority(work)
-    review_json = json.dumps(review, sort_keys=True)
-    with _local_writer(work, create=True) as db:
-        require(not _latched_stop(db), _STOPPED)
-        require(not _quarantine_rows(db), "named intake is blocked by a quarantined ordinary request")
-        require(not db.execute("SELECT 1 FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone(),
-                "named intake gap is already held")
-        require(not db.execute(
-            "SELECT 1 FROM named_intent n JOIN request r ON r.id=n.request WHERE r.outcome IS NULL"
-        ).fetchone(), "reconcile pending named intake first")
-        if intent := _queued_named(db):
-            if _fresh_named(intent, now):
-                require(intent["gap"] == gap and intent["review"] == review_json,
-                        "different named intake already queued")
-                return intent["id"]
-            _skip_named(db, intent["id"], "review_expired")
-        cursor = db.execute("INSERT INTO named_intent(gap,queued_at,review) VALUES(?,?,?)",
-                            (gap, now, review_json))
-        assert cursor.lastrowid is not None
-        return cursor.lastrowid
-
-
-def _reply_gap(raw):
-    gap = (response_object(raw) or {}).get("gap")
-    if isinstance(gap, dict) and valid_gap(gap.get("id")):
-        return gap["id"]
-    return None
-
-
-def named_history(work: Path, gap: str | None = None, limit: int = 16) -> list[dict]:
-    """Return recent sanitized decisions without request IDs or private reconciliation evidence."""
-    require(gap is None or valid_gap(gap), "invalid named intake gap")
-    require(type(limit) is int and 1 <= limit <= 64, "named intake history limit must be 1..64")
-    path = work / "desk" / "state.sqlite3"
-    if not path.exists():
-        return []
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
-        if not _has_named(db):
-            return []
-        result = []
-        for row in db.execute(
-            "SELECT n.id,n.gap,n.queued_at,n.review,n.request,n.skipped,r.outcome,r.body "
-            "FROM named_intent n LEFT JOIN request r ON r.id=n.request "
-            + ("WHERE n.gap=? " if gap is not None else "") + "ORDER BY n.id DESC LIMIT ?",
-            (gap, limit) if gap is not None else (limit,)
-        ):
-            observed = _reply_gap(row["body"])
-            outcome = row["skipped"] if row["skipped"] is not None else row["outcome"]
-            if row["skipped"] is not None:
-                state = "skipped"
-            elif row["outcome"] is not None:
-                state = "resolved"
-            elif row["request"] is not None:
-                state = "pending"
-                if observed is not None and observed != row["gap"]:
-                    outcome = "mismatched_grant"
-            else:
-                state = "queued"
-            result.append({"id": row["id"], "gap": row["gap"], "queued_at": row["queued_at"],
-                           "review": json.loads(row["review"]), "state": state,
-                           "outcome": outcome, "observed_gap": observed})
-    return result
-
-
-def named_review_for_lease(work: Path, token: str) -> dict | None:
-    """Return the reviewed source only for the exact current named grant generation."""
-    require(uuid_ok(token), "invalid lease identity")
-    path = work / "desk" / "state.sqlite3"
-    if not path.exists():
-        return None
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        if not _has_named(db):
-            return None
-        row = db.execute(
-            "SELECT n.review FROM named_intent n JOIN lease l ON l.id=n.granted_lease "
-            "WHERE l.id=? AND l.closed IS NULL", (token,)
-        ).fetchone()
-        return json.loads(row[0]) if row is not None else None
 
 
 def _latched_stop(db):
@@ -368,8 +232,6 @@ def _latch_stop(db, sha):
     db.execute(_STOP_TABLE)
     db.execute("INSERT OR IGNORE INTO upstream_stop(id,sha) VALUES(1,?)", (sha,))
     db.execute("UPDATE intake SET armed=0 WHERE armed=1")
-    if _has_named(db):
-        db.execute(f"UPDATE named_intent SET skipped='upstream_stop' WHERE {_NAMED_QUEUED}")
 
 
 def _observed_stop(work):
@@ -753,6 +615,7 @@ def apply_reply(db, req, reply, received, a, now):
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         if requested is not None:
+            # A historical named request can still be recovered in place.
             changed = db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?",
                                  (token, req["id"])).rowcount
             require(changed == 1, "named request has no linked review")
@@ -784,30 +647,9 @@ def finish(db, req, reply, received, a, now, evidence=None):
     return code, message
 
 
-def _named_proof_status(work, gap):
-    """Use local Git only; a moved/unknown ref cannot authorize the named request."""
-    accepted = upstream.accepted(work)
-    if accepted is None:
-        return "git_unavailable", None
-    if accepted.stopped:
-        return "upstream_stop", accepted.sha
-    path = _proof_path(gap)
-    try:
-        skipped = "accepted_proof" if path in upstream.pinned_proof_blobs(work, accepted.sha, (path,)) else None
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        skipped = "git_unavailable"
-    current = upstream.accepted(work)
-    if current is None:
-        return "git_unavailable", None
-    if current.stopped:
-        return "upstream_stop", current.sha
-    if current != accepted:
-        return "accepted_ref_changed", None
-    return skipped, None
-
-
-def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False):
+def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     action, now = args.command, clock()
+    scheduled = schedule_work is not None
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
     target = reason = gap = None
@@ -842,21 +684,6 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
         if action == "next":
             floor = max(floor, _poll_at(db))
         require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
-    intent = skipped = None
-    if action == "next" and not args.hard and named_work is not None and not isolated:
-        intent = _queued_named(db)
-        if intent is not None:
-            if not _fresh_named(intent, now):
-                skipped = "review_expired"
-            elif any(row["gap"] == intent["gap"] for row in active):
-                skipped = "already_held"
-            else:
-                skipped, stopped = _named_proof_status(named_work, intent["gap"])
-                if stopped is not None:
-                    with db:
-                        db.execute("BEGIN IMMEDIATE")
-                        _latch_stop(db, stopped)
-                    raise _UpstreamStopped(_STOPPED)
     rid = secrets.token_hex(12)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -875,31 +702,17 @@ def dispatch(db, args, a, clock, transport, *, named_work=None, scheduled=False)
             raise DeskError("new grants paused for drain")
         if scheduled and action == "next":
             now = clock()
-            plan = _schedule_plan(status(named_work, now, _read_ref=False), now)
+            plan = _schedule_plan(status(schedule_work, now, _read_ref=False), now)
             if plan.action is None or plan.action.command != "next":
                 raise _ScheduleChanged
-        if intent is not None:
-            # The Git probe can outlive the reviewed nomination or local ownership.
-            queued = _queued_named(db)
-            if authority(named_work) != a or queued is None or queued["id"] != intent["id"]:
-                raise _ScheduleChanged
-            if not _fresh_named(intent, now):
-                skipped = "review_expired"
-            if skipped is not None:
-                _skip_named(db, intent["id"], skipped)
-            else:
-                gap = params["gap"] = intent["gap"]
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
         if action == "next":
-            intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
+            intake_mode = "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
-        # Transfer intent to the pending request atomically; recovery, not the
-        # queue, owns it from here, even if the process dies before sending.
+        # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
-        elif intent is not None and skipped is None:
-            db.execute("UPDATE named_intent SET request=? WHERE id=?", (rid, intent["id"]))
     req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
     try:
         reply = transport(action, params)
@@ -1228,7 +1041,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args.command == "next":
                     args.hard = hard_next and not args.ordinary_only
                 try:
-                    code, message = dispatch(db, args, a, clock, transport, named_work=work, scheduled=True)
+                    code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
                     hard_next = False
                     print(exc, file=sys.stderr, flush=True)

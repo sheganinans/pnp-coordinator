@@ -94,7 +94,7 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
       registerSessionChangeCallback: () => () => {}, getPlanModeState: () => undefined,
       hasBuiltInTool: () => true,
       getToolForEvalBridge: (tool: string) => ({
-        async execute(_key: string, params: { code: string; tasks: { name: string; task: string; tools: string[] }[] }) {
+        async execute(_key: string, params: { code: string; tasks: { name: string; agent: string; task: string; tools: string[] }[] }) {
           if (tool === 'eval') {
             if (params.code.startsWith('%load ')) return { content: [] };
             const match = /mount_lead\((".*")\)\)$/.exec(params.code);
@@ -104,9 +104,13 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
             mounts.set(scope, run);
             return { content: [{ type: 'text', text: 'PNP_NATIVE_LEAD=' + scope }] };
           }
+          expect(params.tasks).toHaveLength(1);
           const item = params.tasks[0];
           const id = item.name.split('x')[0].replace('Proof', '');
           const scope = item.tools[0];
+          expect(item.agent).toBe('task');
+          expect(mounts.get(scope)).toBeDefined();
+          expect(item.tools).toEqual([scope, 'frontier_lookup']);
           if (invoked.some(x => x.id === id)) throw new Error('duplicate proof invocation');
           const completion = Promise.withResolvers<AsyncJobRunResult>();
           work.set(id, completion);

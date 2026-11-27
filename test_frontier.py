@@ -9,23 +9,19 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
 
 import brief
 import frontier
 import frontier_grants
 import frontier_read
-import frontier_sources as sources
+from frontier_catalog import ACCEPTED_REF, build as build_catalog
 
 
 OUTSIDE = 'lean/PEqualNP/Outside/'
 ALPHA = OUTSIDE + 'L_meta_101.lean'
 BETA = OUTSIDE + 'L_meta_102.lean'
-VALUE_CUT = OUTSIDE + 'V_meta_9507__k4.lean'
 CUT = OUTSIDE + 'R_meta_102_1.lean'
 RESEARCH = 'notes/note-1-proof-method.md'
-HEAD_A, HEAD_B = 'a' * 40, 'b' * 40
-BLOB_A, BLOB_B = '1' * 40, '2' * 40
 RAW = 'untrusted-frontier-prose'
 
 
@@ -39,24 +35,6 @@ class FrontierReplay(unittest.TestCase):
         self.store = self.root / 'main.git'
         self.git('init', '--bare', '--quiet', '--object-format=sha1', '--template=')
         self.tip = None
-        self.now = 1_800_000_000
-        self.main_unavailable = False
-        self.pr_unavailable = False
-        self.listed = []
-        self.prs = {}
-        self.files = {}
-        self.comments = {}
-        self.hub_result = [], {'status': 'unavailable'}
-        self.hub_known = []
-        self.start_patch(frontier, 'hub_snapshot', self.hub_snapshot)
-        self.start_patch(sources, '_fetch_main', self.fetch_main)
-        self.start_patch(sources, '_pr_get', self.pr_get)
-        self.start_patch(frontier.time, 'time', lambda: self.now)
-
-    def start_patch(self, target, name, value):
-        mocked = patch.object(target, name, value)
-        mocked.start()
-        self.addCleanup(mocked.stop)
 
     def git(self, *args, data=b''):
         env = dict(PATH=os.environ.get('PATH', os.defpath), HOME='/dev/null', LC_ALL='C',
@@ -66,7 +44,7 @@ class FrontierReplay(unittest.TestCase):
         return subprocess.run(['git', '--git-dir', str(self.store), *args], input=data,
                               capture_output=True, check=True, env=env, timeout=10).stdout.decode().strip()
 
-    def commit(self, proofs, *, note=None, toolchain=None):
+    def commit(self, proofs, *, toolchain=None):
         blobs = {path: self.git('hash-object', '-w', '--stdin', data=content)
                  for path, content in proofs.items()}
         leaves = ''.join(f'100644 blob {blob}\t{path.removeprefix(OUTSIDE)}\n' for path, blob in blobs.items())
@@ -79,60 +57,14 @@ class FrontierReplay(unittest.TestCase):
                     data += f'100644 blob {blob}\tlean-toolchain\n'
                 tree = self.git('mktree', data=data.encode())
         parents = ['-p', self.tip] if self.tip else []
-        if note is not None:
-            note_blob = self.git('hash-object', '-w', '--stdin', data=note)
-            note_tree = self.git('mktree', data=f'100644 blob {note_blob}\t{Path(RESEARCH).name}\n'.encode())
-            lean_tree = self.git('ls-tree', tree)
-            tree = self.git('mktree', data=(lean_tree + '\n' if lean_tree else '').encode()
-                            + f'040000 tree {note_tree}\tnotes\n'.encode())
         self.tip = self.git('commit-tree', tree, *parents, '-m', 'Fixture main')
         self.git('update-ref', 'refs/heads/main', self.tip)
         return self.tip, blobs
 
-    def fetch_main(self, store):
-        self.assertEqual(store, self.store)
-        if self.main_unavailable:
-            raise sources.SourceError('fixture main transport unavailable')
-        return self.git('rev-parse', '--verify', 'refs/heads/main')
-
-    def hub_snapshot(self, known):
-        self.hub_known.append(known)
-        return self.hub_result
-
-    def set_pr(self, number, path, head, blob, *, merged=False):
-        stem = Path(path).stem
-        self.prs[number] = {
-            'number': number, 'state': 'closed' if merged else 'open', 'merged': merged,
-            'changed_files': 1, 'comments': 0, 'updated_at': '2026-01-01T00:00:00Z',
-            'title': f'{stem} {RAW}', 'body': RAW,
-            'base': {'ref': 'main', 'sha': self.tip, 'repo': {'full_name': sources.REPO}},
-            'head': {'ref': f'{stem}-{RAW}', 'sha': head},
-        }
-        self.files[number] = [{'filename': path, 'status': 'added', 'sha': blob, 'patch': RAW}]
-
-    def pr_get(self, endpoint, _):
-        if self.pr_unavailable:
-            raise sources._PRFailure()
-        url = urlsplit(endpoint)
-        if url.path == '/pulls':
-            if parse_qs(url.query).get('page', ['1']) != ['1']:
-                return []
-            fields = ('number', 'state', 'title', 'body', 'base', 'head', 'updated_at')
-            return [{field: self.prs[number][field] for field in fields} for number in self.listed]
-        parts = url.path.strip('/').split('/')
-        if parts[0] == 'pulls' and len(parts) == 2:
-            return self.prs[int(parts[1])]
-        if parts[0] == 'pulls' and parts[2:] == ['files']:
-            return self.files[int(parts[1])]
-        if parts[0] == 'issues' and parts[2:] == ['comments']:
-            return self.comments.get(int(parts[1]), [])
-        self.fail(f'unexpected public API route: {endpoint}')
-
-    def scan(self, elapsed=601):
-        self.now += elapsed
-        frontier.scan(self.root)
-        with frontier.journal(self.root) as db:
-            return frontier.inbox(db, 32)
+    def archive_tip(self):
+        self.git('update-ref', ACCEPTED_REF, self.tip)
+        with frontier.journal(self.root, write=True) as db:
+            frontier.put(db, 'accepted_tip', self.tip)
 
     def command(self, *args, exit_code=0):
         out, err = io.StringIO(), io.StringIO()
@@ -150,116 +82,6 @@ class FrontierReplay(unittest.TestCase):
             os.umask(previous_umask)
         return out.getvalue()
 
-    def rows(self, inbox, kind):
-        return [row for row in inbox['observations'] if row['kind'] == kind]
-
-    def assert_identity(self, row, **expected):
-        self.assertEqual({key: row[key] for key in expected}, expected)
-
-    def test_passive_watch_collects_without_emitting_wakes(self):
-        pin, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
-        with (patch.object(frontier, 'time', wraps=frontier.time) as clock,
-              redirect_stdout(io.StringIO()) as output, self.assertRaises(InterruptedError)):
-            clock.sleep.side_effect = InterruptedError
-            frontier.run(self.root, watch=True)
-        self.assertEqual(output.getvalue().splitlines()[0], 'frontier ready')
-        self.assertNotRegex(output.getvalue(), r'(?m)^frontier (wake|budget|significant) ')
-        with frontier.journal(self.root) as db:
-            accepted, = self.rows(frontier.inbox(db, 32), 'accepted')
-        self.assert_identity(accepted, path=ALPHA, tip=pin)
-
-    def test_accepted_progress_is_independent_of_advisory_availability(self):
-        tip_a, blobs_a = self.commit({ALPHA: f'-- {RAW}\n'.encode()})
-        self.pr_unavailable = True
-        inbox = self.scan()
-        self.assertEqual(inbox['advisory']['status'], 'unavailable')
-        self.assertEqual(inbox['accepted']['status'], 'current')
-        accepted, = self.rows(inbox, 'accepted')
-        self.assert_identity(accepted, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
-        advisory_attempt = inbox['advisory']['attempt']
-
-        tip_b, blobs_b = self.commit({ALPHA: b'-- modified\n'})
-        inbox = self.scan(elapsed=180)
-        self.assertEqual(inbox['advisory']['status'], 'unavailable')
-        self.assertEqual(inbox['advisory']['attempt'], advisory_attempt)
-        accepted, = self.rows(inbox, 'accepted')
-        self.assert_identity(accepted, path=ALPHA, blob=blobs_b[ALPHA], tip=tip_b, change='modified')
-        self.assertEqual(self.rows(inbox, 'advisory'), [])
-
-        tip_c, blobs_c = self.commit({ALPHA: b'-- modified\n', VALUE_CUT: b'-- accepted by main\n'})
-        self.main_unavailable = True
-        self.pr_unavailable = False
-        self.set_pr(77, VALUE_CUT, HEAD_A, BLOB_A, merged=True)
-        self.listed = [77]
-        inbox = self.scan()
-        self.assert_identity(inbox['accepted'], status='stale', tip=tip_b)
-        self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), tip_b)
-        stale, = self.rows(inbox, 'accepted')
-        self.assertEqual(stale, accepted)
-        advisory, = self.rows(inbox, 'advisory')
-        self.assert_identity(advisory, path=VALUE_CUT, number=77, head=HEAD_A, blob=BLOB_A, state='merged')
-
-        self.main_unavailable = False
-        self.pr_unavailable = True
-        inbox = self.scan()
-        self.assert_identity(inbox['accepted'], status='current', tip=tip_c)
-        self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), tip_c)
-        self.assertEqual(inbox['advisory']['status'], 'unavailable')
-        by_path = {row['path']: row for row in self.rows(inbox, 'accepted')}
-        self.assertEqual(set(by_path), {ALPHA, VALUE_CUT})
-        self.assertEqual(by_path[ALPHA], accepted)
-        self.assert_identity(by_path[VALUE_CUT], blob=blobs_c[VALUE_CUT], tip=tip_c, change='added')
-        self.assertNotIn(RAW, json.dumps(inbox))
-        with frontier.journal(self.root) as db:
-            current, original = frontier.history(db, 'L-meta-101', None, 8)['observations']
-        self.assertEqual(current, accepted)
-        self.assert_identity(original, current=False, path=ALPHA, blob=blobs_a[ALPHA], tip=tip_a)
-
-    def test_backlog_advances_through_exact_catalog_checkpoints(self):
-        def proof(path, proposition):
-            return f'theorem {Path(path).stem} : {proposition} := by trivial\n'.encode()
-
-        alpha = proof(ALPHA, 'True')
-        beta = proof(BETA, 'True')
-        cut = proof(CUT, 'True')
-        value = proof(VALUE_CUT, 'True')
-        self.commit({ALPHA: alpha})
-        self.scan()
-        self.command('bootstrap')
-
-        pin_a, blobs_a = self.commit({ALPHA: proof(ALPHA, '1 = 1'), BETA: beta})
-        pin_b, blobs_b = self.commit({ALPHA: proof(ALPHA, '2 = 2'), BETA: beta, CUT: cut})
-        pin_c, _ = self.commit({ALPHA: proof(ALPHA, '2 = 2'), BETA: beta, CUT: cut,
-                                VALUE_CUT: value})
-        final, _ = self.commit({ALPHA: proof(ALPHA, '2 = 2'), CUT: cut, VALUE_CUT: value})
-        # Model interruption after recording the verified Git ref but before
-        # the journal advances. Replaying older slices must not rewind it.
-        self.git('update-ref', 'refs/frontier/accepted-main', pin_c)
-        with patch.multiple(sources, MAIN_BATCH_COMMITS=4, MAIN_BATCHES_PER_SCAN=2,
-                            MAIN_CHANGE_LIMIT=2):
-            partial = self.scan()
-            self.assert_identity(partial['accepted'], status='catching-up', tip=pin_b,
-                                 fetched_tip=final, remaining_first_parent=2, checkpoints=2)
-            self.assert_identity(partial['catalog'], status='current', pin=pin_b)
-            self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), pin_c)
-            historical = frontier.lookup(self.root, 'catalog', 'L-meta-101', pin=pin_a)
-            self.assertEqual(historical['rows'][0]['blob'], blobs_a[ALPHA])
-            latest = frontier.lookup(self.root, 'catalog', 'L-meta-101')
-            self.assertEqual(latest['rows'][0]['blob'], blobs_b[ALPHA])
-
-            complete = self.scan()
-            self.assert_identity(complete['accepted'], status='current', tip=final,
-                                 fetched_tip=final, remaining_first_parent=0)
-            self.assert_identity(complete['catalog'], status='current', pin=final)
-            self.assertEqual(self.git('rev-parse', 'refs/frontier/accepted-main'), final)
-            current = frontier.lookup(self.root, 'catalog', 'L-meta-102')['rows']
-            self.assertEqual([row['path'] for row in current], [CUT])
-            historical = frontier.lookup(self.root, 'catalog', 'L-meta-102', pin=pin_b)['rows']
-            self.assertEqual({row['path']: row['blob'] for row in historical},
-                             {BETA: blobs_b[BETA], CUT: blobs_b[CUT]})
-            history = frontier.lookup(self.root, 'history', 'L-meta-101')['observations']
-            self.assertEqual([row['tip'] for row in history[:2]], [pin_b, pin_a])
-
     def test_only_sol_lookup_can_read_prepared_grant_fields(self):
         pin, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
         with frontier.journal(self.root, write=True):
@@ -269,7 +91,9 @@ class FrontierReplay(unittest.TestCase):
                   'kind': 'refute', 'statement': '∀ n : Nat, n = n', 'imports': ['PEqualNP.Defs'],
                   'level': 'hard', 'lease': token, 'sketch': RAW, 'search_assignment': {'shard': 9}}
         self.assertTrue(frontier_grants.publish(self.root, posted, pin, token))
-        projection = frontier_read.read_grant(self.root, posted['id'])['grant']
+        page = frontier_read.read_grant(self.root, posted['id'])
+        self.assertEqual(set(page), {'grant'})
+        projection = page['grant']
         self.assertEqual((projection['kind'], projection['statement'], projection['proof_pin']),
                          ('refute', posted['statement'], pin))
         self.assertEqual(projection['source'], 'prepared-posted-target-not-lease-status')
@@ -282,8 +106,7 @@ class FrontierReplay(unittest.TestCase):
 
     def test_cold_status_and_worker_lookup_do_not_need_a_model_session(self):
         pin, blobs = self.commit({ALPHA: b'theorem L_meta_101 : True := by trivial\n'})
-        self.pr_unavailable = True
-        self.scan()
+        self.archive_tip()
         self.command('bootstrap')
         method = self.root / 'reviewed.txt'
         method.write_text('Transfer only when the target is closed and its proposition is True.', encoding='utf-8')
@@ -302,7 +125,7 @@ class FrontierReplay(unittest.TestCase):
         raw_status = subprocess.check_output(cli + ['status'], text=True)
         status = json.loads(raw_status)
         self.assertEqual(status['bootstrap']['pin'], pin)
-        self.assertEqual(status['advisory']['status'], 'unavailable')
+        self.assertEqual(status['state'], 'archived')
         self.assertNotIn(report['headline'], raw_status)
         self.assertEqual(json.loads(update.read_text()), report)
         page = frontier_read.read_page(self.root, 'catalog', 'L-meta-101', pin=pin)
@@ -316,50 +139,21 @@ class FrontierReplay(unittest.TestCase):
             'statement': 'True', 'imports': [],
         }}))
         args = Namespace(receipt=receipt, checkout=self.store, ref=pin, evidence=None,
-                         frontier_note=(result['note'],),
-                         frontier_premise=(str(result['note']), 'Check that the proposition is closed.'))
+                         frontier_note=(result['note'],))
         with patch.object(frontier, 'DEFAULT', self.root):
             handoff = brief.brief(args)
             self.assertIn(method.read_text(), handoff)
-            self.assertIn('Check that the proposition is closed.', handoff)
             self.assertIn(blobs[ALPHA], handoff)
             self.assertNotIn(token, handoff)
             args.ref, _ = self.commit({ALPHA: b'theorem L_meta_101 : True := True.intro\n'})
             stale = brief.brief(args)
         self.assertNotIn(method.read_text(), stale)
-        self.assertNotIn('Check that the proposition is closed.', stale)
         self.assertIn('source missing or changed at this proof pin', stale)
-
-    def test_publications_seed_across_cutover_and_keep_exact_revisions(self):
-        proofs = {ALPHA: b'theorem L_meta_101 : True := by trivial\n'}
-        old, _ = self.commit(proofs, note=RAW.encode())
-        # Simulate the existing cursor already past the publication.
-        with frontier.journal(self.root, write=True) as db:
-            frontier.put(db, 'accepted_tip', old)
-        one = {'resource': 'map', 'ref': 'data/map/overview.111111111111.json',
-               'summary': {'programs': []}}
-        self.hub_result = [one], {'status': 'current'}
-        self.scan()
-        a, = frontier_read.read_page(self.root, 'research', RESEARCH)['observations']
-        self.assert_identity(a, tip=old, change='present', artifact='research-note')
-        self.assertNotIn(RAW, json.dumps(a))
-        self.assertEqual(self.hub_known, [{}])
-        self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], one['ref'])
-
-        changed, _ = self.commit(proofs, note=b'revised method')
-        self.hub_result = [], {'status': 'unavailable', 'failed': ['map']}
-        self.scan()
-        publications = json.loads(self.command('research', RESEARCH))['observations']
-        self.assert_identity(publications[0], tip=changed, change='modified')
-        self.assert_identity(publications[1], seq=a['seq'], current=False)
-        self.assertEqual(self.hub_known[-1], {'map': one['ref']})
-        self.assertEqual(json.loads(self.command('status'))['hub']['status'], 'unavailable')
-        self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], one['ref'])
 
     def test_card_handoff_checks_exact_statement_and_current_revision(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'
         pin, blobs = self.commit({ALPHA: alpha, CUT: b'-- accepted reduction\n'})
-        self.scan()
+        self.archive_tip()
         self.command('bootstrap')
         method = self.root / 'card.txt'
         card = ['--gap', 'L-meta-102', '--method', 'case-separation', '--source', f'{pin}:{ALPHA}']
@@ -391,7 +185,7 @@ class FrontierReplay(unittest.TestCase):
     def test_ordinary_brief_selects_latest_reviewed_compatible_cards_without_operator_ids(self):
         proofs = {ALPHA: b'theorem L_meta_101 : True := by trivial\n'}
         anchor, _ = self.commit(proofs, toolchain=b'fixture:version-a\n')
-        self.scan()
+        self.archive_tip()
         note = self.root / 'auto-card.txt'
         base = ['--source', f'{anchor}:{ALPHA}']
         gap = ['--gap', 'L-meta-102']
@@ -429,12 +223,11 @@ class FrontierReplay(unittest.TestCase):
         self.assertIn('Local reviewed snapshot unavailable', unavailable)
         self.assertIn('## Submission goal', unavailable)
 
-    def test_bootstrap_core_and_incremental_catalog_are_separately_retrievable(self):
+    def test_core_and_separately_archived_catalog_pins_are_retrievable(self):
         alpha = b'theorem L_meta_101 : True := by trivial\n'
         beta = b'theorem L_meta_102 : True := by trivial\n'
         seed, seed_blobs = self.commit({ALPHA: alpha})
-        self.pr_unavailable = True
-        self.scan()
+        self.archive_tip()
         indexed = json.loads(self.command('bootstrap'))
         self.assertEqual(indexed['pin'], seed)
         self.assertEqual(indexed['counts']['declaration'], 1)
@@ -445,7 +238,10 @@ class FrontierReplay(unittest.TestCase):
         self.assertEqual(json.loads(self.command('bootstrap', '--caught-up'))['phase'], 'incremental')
 
         new, new_blobs = self.commit({ALPHA: alpha, BETA: beta})
-        self.scan(elapsed=180)
+        self.archive_tip()
+        indexed = build_catalog(self.root, new)
+        with frontier.journal(self.root, write=True) as db:
+            frontier.put(db, 'catalog_source', indexed)
         self.command('record', 'Later elaboration', note, '--source', f'{new}:{BETA}')
         current = json.loads(self.command('catalog', '--limit', 1))
         self.assertEqual(current['pin'], new)
@@ -463,86 +259,26 @@ class FrontierReplay(unittest.TestCase):
         prior = json.loads(self.command('notes', 'fixture', '--cursor', notes['next_before']))
         self.assertEqual(prior['notes'][0]['title'], 'Original method')
 
-    def test_tracked_head_recurrence_path_move_and_exact_ack(self):
-        self.commit({})
-        self.command('targets', 'L-meta-101', 'L-meta-102')
-        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
-        self.listed = [77]
-        first, = self.rows(self.scan(), 'advisory')
-        self.assert_identity(first, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A, state='open')
-
-        self.listed = []  # Direct refresh, not rediscovery from the recent PR list.
-        self.set_pr(77, ALPHA, HEAD_B, BLOB_B)
-        second, = self.rows(self.scan(), 'advisory')
-        self.assert_identity(second, number=77, path=ALPHA, head=HEAD_B, blob=BLOB_B, state='open')
-        self.assertLess(first['seq'], second['seq'])
-
-        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
-        third, = self.rows(self.scan(), 'advisory')
-        self.assert_identity(third, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A, state='open')
-        self.assertLess(second['seq'], third['seq'])
-        self.command('ack', 'retained', first['seq'], exit_code=1)
-        with frontier.journal(self.root) as db:
-            self.assertEqual(self.rows(frontier.inbox(db, 32), 'advisory'), [third])
-        self.command('ack', 'retained', third['seq'])
-        self.assertEqual(self.rows(self.scan(), 'advisory'), [])
-
-        self.set_pr(77, BETA, HEAD_B, BLOB_B)
-        by_path = {row['path']: row for row in self.rows(self.scan(), 'advisory')}
-        self.assertEqual(set(by_path), {ALPHA, BETA})
-        self.assert_identity(by_path[ALPHA], number=77, head=HEAD_B, blob=None, state='invalidated')
-        self.assert_identity(by_path[BETA], number=77, head=HEAD_B, blob=BLOB_B, state='open')
-
-        # Close and reopen the journal instead of checking the writer's transaction.
-        with frontier.journal(self.root) as db:
-            page_one = frontier.history(db, '#77', None, 2)
-            self.assertIsNotNone(page_one['next_before'])
-            page_two = frontier.history(db, '#77', page_one['next_before'], 8)
-            alpha_history = frontier.history(db, ALPHA, None, 8)['observations']
-        recent = {row['seq']: row for row in page_one['observations']}
-        self.assertEqual(set(recent), {row['seq'] for row in by_path.values()})
-        self.assertTrue(all(row['current'] for row in recent.values()))
-        history = {row['seq']: row for row in page_two['observations']}
-        self.assertEqual(set(history), {first['seq'], second['seq'], third['seq']})
-        self.assertTrue(all(not row['current'] for row in history.values()))
-        self.assert_identity(history[first['seq']], head=HEAD_A, disposition=None)
-        self.assert_identity(history[second['seq']], head=HEAD_B)
-        self.assert_identity(history[third['seq']], head=HEAD_A, disposition='retained')
-        self.assertEqual({row['seq'] for row in alpha_history}, {*history, by_path[ALPHA]['seq']})
-
-        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
-        rebound = {row['path']: row for row in self.rows(self.scan(), 'advisory')}
-        self.assertEqual(set(rebound), {ALPHA, BETA})
-        self.assert_identity(rebound[ALPHA], head=HEAD_A, blob=BLOB_A, state='open')
-        self.assert_identity(rebound[BETA], head=HEAD_A, blob=None, state='invalidated')
-        self.assertLess(by_path[ALPHA]['seq'], rebound[ALPHA]['seq'])
-
-    def test_malformed_identity_and_prefix_only_prose_do_not_become_exact(self):
-        self.commit({})
-        self.command('targets', 'L-meta-101', 'L-meta-102')
-        prefix = HEAD_A[:12]
-        self.set_pr(77, ALPHA, HEAD_A, BLOB_A)
-        self.set_pr(78, BETA, prefix, BLOB_B)  # A directly returned prefix is not a full identity.
-        self.prs[77]['comments'] = 1
-        self.comments[77] = [{
-            'id': 1001, 'user': {'login': 'pequalnp-intake', 'type': 'Bot'},
-            'html_url': f'https://github.com/{sources.REPO}/pull/77#issuecomment-1001',
-            'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
-            'body': f'Checked on the base repository at commit `{prefix}`.\n\n**ACCEPTED**\n{RAW}',
-        }]
-        self.listed = [77, 78]
-        inbox = self.scan()
-        self.assertEqual(inbox['advisory']['status'], 'partial')
-        row, = self.rows(inbox, 'advisory')
-        self.assert_identity(row, number=77, path=ALPHA, head=HEAD_A, blob=BLOB_A,
-                             state='open', attribution='unknown')
-        self.assertEqual(self.rows(inbox, 'accepted'), [])
-        with frontier.journal(self.root) as db:
-            self.assertEqual(frontier.history(db, '#78', None, 8)['observations'], [])
-        emitted = self.command('inbox')
-        self.assertNotIn(RAW, emitted)
-        self.assertNotIn('**ACCEPTED**', emitted)
-        self.assertNotIn('issuecomment-1001', emitted)
+    def test_archived_pr_revisions_and_review_remain_retrievable(self):
+        entries = [
+            ('advisory', '77:' + ALPHA, ALPHA, {'number': 77, 'state': 'open', 'head': 'a' * 40}, 0),
+            ('advisory', '77:' + ALPHA, ALPHA, {'number': 77, 'state': 'closed', 'head': 'b' * 40}, 1),
+            ('accepted', RESEARCH, RESEARCH, {'path': RESEARCH, 'change': 'present'}, 1),
+            ('hub', 'map', 'map', {'resource': 'map', 'ref': 'data/map/archive.json'}, 1),
+        ]
+        with frontier.journal(self.root, write=True) as db:
+            db.executemany('INSERT INTO item(kind,item_key,path,data,current,observed) VALUES (?,?,?,?,?,1)',
+                           [(k, key, path, json.dumps(data), current) for k, key, path, data, current in entries])
+        page = json.loads(self.command('history', '#77', '--limit', 1))
+        self.assertEqual([row['head'] for row in page['observations']], ['b' * 40])
+        prior = json.loads(self.command('history', '#77', '--cursor', page['next_before']))
+        self.assertEqual([row['head'] for row in prior['observations']], ['a' * 40])
+        self.command('ack', 'retained', 1, exit_code=1)
+        self.command('ack', 'retained', 2)
+        retained = json.loads(self.command('history', '#77'))['observations'][0]
+        self.assertEqual(retained['disposition'], 'retained')
+        self.assertEqual(json.loads(self.command('research', RESEARCH))['observations'][0]['path'], RESEARCH)
+        self.assertEqual(json.loads(self.command('hub', 'map'))['observations'][0]['ref'], 'data/map/archive.json')
 
 
 if __name__ == '__main__':

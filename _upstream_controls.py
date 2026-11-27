@@ -90,28 +90,6 @@ def refresh(work):
         return None
 
 
-def pinned_proof_blobs(work, pin, paths):
-    """Inspect exact canonical proof paths at an already trusted accepted pin."""
-    base = _base(work)
-    paths = set(paths)
-    if (base is None or not re.fullmatch(r"[a-f0-9]{40}", pin)
-            or any(not re.fullmatch(r"lean/PEqualNP/Outside/[LRV]_[a-z0-9_]+\.lean", p) for p in paths)):
-        raise ValueError("expected a trusted proof checkout, exact pin and canonical proof paths")
-    if not paths:
-        return {}
-    blobs = {}
-    for entry in _git(base, "ls-tree", "-z", "--full-tree", pin, "--", *sorted(paths)).split(b"\0"):
-        if not entry:
-            continue
-        fields, filename = entry.decode("ascii").split("\t", 1)
-        mode, kind, blob = fields.split()
-        if (filename not in paths or mode not in ("100644", "100755") or kind != "blob"
-                or not re.fullmatch(r"[a-f0-9]{40}", blob)):
-            raise ValueError("unexpected entry at a canonical proof path")
-        blobs[filename] = blob
-    return blobs
-
-
 def terminal_step(gap):
     """Confirm only the observed exact-gap terminal state. All other responses fail open."""
     tool = shutil.which('curl')

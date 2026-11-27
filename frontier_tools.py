@@ -18,9 +18,5 @@ def frontier_lookup(view: str, key: str, cursor: str = '', pin: str = '') -> dic
 
 @tool  # type: ignore[name-defined]
 def frontier_grant(gap: str) -> dict:
-    """Sol-only: read one exact gap's prepared target and archived desk value observations.
-
-    Use a canonical gap ID from the current question or evidence. Board prices and frozen
-    lease points have different provenance; neither is present eligibility or proof acceptance.
-    """
+    """Sol-only: read one exact gap's prepared public target, not live lease state."""
     return _read_grant(_frontier_root, gap)

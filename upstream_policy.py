@@ -11,7 +11,7 @@ import subprocess
 import time
 
 import frontier
-import frontier_sources as sources
+import _upstream_controls as upstream
 
 _SITE = 'https://pequalnp.com'
 _JOIN = _SITE + '/join.txt'
@@ -64,13 +64,13 @@ def _validate_body(body):
 
 
 def _git_snapshot(root):
-    store = root / 'main.git'
-    sources.validate_store(store)
-    ref = 'refs/frontier/accepted-main'
-    pin = sources._git(store, 'rev-parse', '--verify', ref + '^{commit}').strip().decode('ascii')
-    if not sources.SHA.fullmatch(pin):
+    work = root.parent
+    base = upstream._base(work)
+    accepted = upstream.accepted(work)
+    if base is None or accepted is None:
         raise ValueError('missing trusted policy pin')
-    tree = sources._git(store, 'ls-tree', '-r', '-z', pin, '--', *_GIT_FILES, *_GIT_DIRS)
+    pin = accepted.sha
+    tree = upstream._git(base, 'ls-tree', '-r', '-z', pin, '--', *_GIT_FILES, *_GIT_DIRS)
     files = {}
     for entry in tree.split(b'\0'):
         if not entry:
@@ -80,9 +80,9 @@ def _git_snapshot(root):
         path = filename.decode('ascii')
         if path not in _GIT_FILES and not path.endswith(('.py', '.sh', '.js', '.mjs', '.ts', '.yml', '.yaml')):
             continue
-        if mode not in sources.REGULAR or kind != b'blob' or len(files) >= 64:
+        if mode not in (b'100644', b'100755') or kind != b'blob' or len(files) >= 64:
             raise ValueError('unexpected entry in trusted policy paths')
-        raw = sources._git(store, 'cat-file', 'blob', blob.decode('ascii'))
+        raw = upstream._git(base, 'cat-file', 'blob', blob.decode('ascii'))
         _validate_body(raw)
         files['git:' + path] = (f'{pin}:{path}', raw)
     return pin, files

@@ -1,27 +1,20 @@
-"""Collect public proof-frontier evidence for operator-reviewed omp delegation."""
+"""Read and annotate the retained proof-frontier archive; no live collection."""
 import argparse
 from contextlib import closing, contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import time
 
 import frontier_sources as sources
-from frontier_hub import snapshot as hub_snapshot
 from frontier_structure import STRUCTURE_SCHEMA, link_card, page as structure_page
 from brief import UUID
-from frontier_catalog import ACCEPTED_REF, build as build_catalog, git_history, query as query_catalog
+from frontier_catalog import build as build_catalog, git_history, query as query_catalog
 
 WORK = Path(__file__).resolve().parent / '.workdir'
 DEFAULT = WORK / 'frontier'
-POLL = 180
-CATCH_UP_POLL = 5
-ADVISORY_POLL = 600
-HUB_POLL = 600
 HUB_RESOURCES = ('map', 'graveyard', 'papers')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -34,7 +27,6 @@ CREATE TABLE IF NOT EXISTS item (
     current INTEGER NOT NULL DEFAULT 1 CHECK(current IN (0,1)));
 CREATE UNIQUE INDEX IF NOT EXISTS item_current ON item(kind,item_key) WHERE current=1;
 CREATE INDEX IF NOT EXISTS item_path ON item(path,seq DESC);
-CREATE TABLE IF NOT EXISTS target (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS note (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL,
     evidence TEXT NOT NULL, created INTEGER NOT NULL);
@@ -73,139 +65,14 @@ def put(db, key, value):
                (key, encode(value)))
 
 
-def targets(db):
-    return {row['path'] for row in db.execute('SELECT path FROM target')}
-
-
-def observe(db, kind, key, path, data, now):
-    old = db.execute('SELECT seq,data FROM item WHERE kind=? AND item_key=? AND current=1',
-                     (kind, key)).fetchone()
-    serialized = encode(data)
-    if old and old['data'] == serialized:
-        return
-    if old:
-        db.execute('UPDATE item SET current=0 WHERE seq=?', (old['seq'],))
-    db.execute('INSERT INTO item(kind,item_key,path,data,observed) VALUES (?,?,?,?,?)',
-               (kind, key, path, serialized, now))
-
-
-def watched_proofs(db):
-    # Prioritize targeted paths, then refresh a rotating subset of this bounded set.
-    rows = db.execute("SELECT path,data FROM item WHERE kind='advisory' AND current=1 "
-                      "AND json_extract(data,'$.state') != 'invalidated' "
-                      "ORDER BY (path IN (SELECT path FROM target)) DESC, seq DESC LIMIT 12")
-    return {json.loads(row['data'])['number']: row['path'] for row in rows}
-
-
-def _advance_ref(store, tip):
-    refs = sources._git(store, 'for-each-ref', '--format=%(objectname) %(refname)', ACCEPTED_REF)
-    current = next((sha for sha, name in (row.split() for row in refs.decode('ascii').splitlines())
-                    if name == ACCEPTED_REF), '0' * 40)
-    if current == tip:
-        return
-    if current != '0' * 40:
-        try:
-            sources._git(store, 'merge-base', '--is-ancestor', current, tip)
-        except sources.SourceError:
-            # A crash can leave the verified Git ref ahead of the journal.
-            # Replay the missing checkpoint without moving that ref backwards.
-            sources._git(store, 'merge-base', '--is-ancestor', tip, current)
-            return
-    sources._git(store, 'update-ref', ACCEPTED_REF, tip, current)
-
-
-def _collect_accepted(root, previous, paths, baseline, indexed, now):
-    store = root / 'main.git'
-    progress = {'tip': previous, 'attempt': now, 'checkpoints': 0, 'changes': 0}
-    try:
-        for snapshot in sources.main_snapshots(store, previous, paths):
-            tip = snapshot.tip
-            _advance_ref(store, tip)
-            progress = {'status': 'catching-up' if snapshot.remaining else 'current',
-                        'attempt': now, 'tip': tip, 'fetched_tip': snapshot.fetched,
-                        'remaining_first_parent': snapshot.remaining,
-                        'checkpoints': progress['checkpoints'] + int(tip != previous),
-                        'changes': progress['changes'] + len(snapshot.changes)}
-            with journal(root, write=True) as db:
-                for change in snapshot.changes:
-                    path = change['path']
-                    data = {**change, 'tip': tip, 'baseline': previous is None}
-                    if sources.is_research_note(path):
-                        data['artifact'] = 'research-note'
-                    observe(db, 'accepted', path, path, data, now)
-                for path, blob in snapshot.present.items():
-                    old = db.execute("SELECT data FROM item WHERE kind='accepted' AND item_key=? AND current=1",
-                                     (path,)).fetchone()
-                    if not old or json.loads(old['data']).get('blob') != blob:
-                        data = {'path': path, 'blob': blob, 'tip': tip, 'change': 'present', 'baseline': True}
-                        if sources.is_research_note(path):
-                            data['artifact'] = 'research-note'
-                        observe(db, 'accepted', path, path, data, now)
-                put(db, 'accepted_tip', tip)
-                put(db, 'accepted_source', progress)
-            previous = tip
-            if baseline and (indexed.get('pin') != tip or indexed.get('status') != 'current'):
-                try:
-                    indexed = {**build_catalog(root, tip), 'status': 'current'}
-                except (sources.SourceError, OSError, sqlite3.Error, ValueError):
-                    indexed = {**indexed, 'status': 'stale', 'attempted_pin': tip}
-                with journal(root, write=True) as db:
-                    put(db, 'catalog_source', indexed)
-    except (sources.SourceError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, sources.SourceError) else 'accepted checkpoint operation failed'
-        progress = {**progress, 'status': 'stale', 'tip': previous, 'reason': reason}
-        with journal(root, write=True) as db:
-            put(db, 'accepted_source', progress)
-    return progress
-
-
-def scan(root):
-    now = int(time.time())
-    with journal(root, write=True) as db:
-        previous = get(db, 'accepted_tip')
-        paths = targets(db)
-        tracked = watched_proofs(db)
-        advisory = get(db, 'advisory_source', {})
-        hub = get(db, 'hub_source', {})
-        hub_due = now >= hub.get('attempt', -HUB_POLL) + HUB_POLL
-        known_hub = {row['item_key']: row['ref'] for row in db.execute(
-            "SELECT item_key,json_extract(data,'$.ref') AS ref FROM item WHERE kind='hub' AND current=1"
-        )} if hub_due else {}
-        baseline = get(db, 'bootstrap')
-        indexed = get(db, 'catalog_source', {})
-        retry_at = max(advisory.get('retry_at') or 0, advisory.get('attempt', -ADVISORY_POLL) + ADVISORY_POLL)
-    # No SQLite write lock while fetching; Main can review or acknowledge in parallel.
-    accepted = _collect_accepted(root, previous, paths, baseline, indexed, now)
-    if not retry_at or now >= retry_at:
-        try:
-            rows, info = sources.pr_snapshot(paths, tracked)
-        except (sources.SourceError, OSError, ValueError, subprocess.SubprocessError):
-            rows, info = [], {'status': 'unavailable'}
-        with journal(root, write=True) as db:
-            for row in rows:
-                # Timestamps and discovery order are not changes in what was observed.
-                data = {k: v for k, v in row.items() if k not in ('observed_at', 'updated_at')}
-                observe(db, 'advisory', f"{row['number']}:{row['path']}", row['path'], data, now)
-            put(db, 'advisory_source', {**info, 'attempt': now})
-    if hub_due:
-        rows, info = hub_snapshot(known_hub)
-        with journal(root, write=True) as db:
-            for row in rows:
-                resource = row['resource']
-                observe(db, 'hub', resource, resource, row, now)
-            put(db, 'hub_source', {**info, 'attempt': now})
-    return accepted
-
-
 def _has_cards(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone()
 
 
 def summary(db):
-    return {'accepted': get(db, 'accepted_source', {'status': 'unobserved'}),
+    return {'state': 'archived', 'accepted': get(db, 'accepted_source', {'status': 'unobserved'}),
             'advisory': get(db, 'advisory_source', {'status': 'unobserved'}),
             'hub': get(db, 'hub_source', {'status': 'unobserved'}),
-            'wake': get(db, 'wake'), 'targets': sorted(targets(db)),
             'bootstrap': get(db, 'bootstrap'),
             'proof_cards': db.execute('SELECT count(*) FROM proof_card').fetchone()[0] if _has_cards(db) else 0,
             'catalog': get(db, 'catalog_source'),
@@ -218,8 +85,7 @@ def evidence_row(row):
 
 
 def inbox(db, limit):
-    rows = db.execute('SELECT i.* FROM item i LEFT JOIN target t ON t.path=i.path '
-                      'WHERE i.current=1 AND i.disposition IS NULL ORDER BY t.path IS NULL, i.kind, i.seq LIMIT ?',
+    rows = db.execute('SELECT * FROM item WHERE current=1 AND disposition IS NULL ORDER BY kind,seq LIMIT ?',
                       (limit + 1,)).fetchall()
     return {'observations': [evidence_row(r) for r in rows[:limit]],
             'more': len(rows) > limit, **summary(db)}
@@ -361,39 +227,14 @@ def lookup(root, view, key, cursor='', pin='', limit=8):
     raise ValueError('expected a known read-only frontier view')
 
 
-def run(root, *, watch):
-    with journal(root, write=True):
-        pass
-    with (root / 'collector.lock').open('ab') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not watch:
-            scan(root)
-            with journal(root) as db:
-                print(encode(summary(db)))
-            return
-        print('frontier ready', flush=True)
-        prior = None
-        while True:
-            accepted = scan(root)
-            status = accepted['status']
-            if status == 'catching-up' or status != prior:
-                print(f'frontier accepted {encode(accepted)}', flush=True)
-            prior = status
-            time.sleep(CATCH_UP_POLL if status == 'catching-up' else POLL)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=DEFAULT,
                         help='override only within .workdir/verify for a separate replay')
     sub = parser.add_subparsers(dest='command', required=True)
-    sub.add_parser('watch', help='supervised collector; keep proofs and desk untouched')
-    sub.add_parser('scan', help='collect once and report source status')
-    sub.add_parser('status', help='read source freshness and unreviewed count')
+    sub.add_parser('status', help='read archived source checkpoints and unreviewed count')
     peek = sub.add_parser('inbox', help='read a bounded page of current unreviewed evidence')
     peek.add_argument('--limit', type=int, choices=range(1, 33), metavar='1..32', default=16)
-    focus = sub.add_parser('targets', help='set the public gap IDs to prioritize; no desk reads')
-    focus.add_argument('gaps', nargs='*')
     ack = sub.add_parser('ack', help='record review of these exact observation versions, not their replacements')
     ack.add_argument('disposition', choices=('irrelevant', 'retained', 'applied'))
     ack.add_argument('seq', nargs='+', type=int)
@@ -422,14 +263,12 @@ def main():
         root = args.state_dir.resolve()
         if root != DEFAULT and not root.is_relative_to(WORK / 'verify'):
             raise ValueError('state must be in .workdir/frontier or an isolated .workdir/verify directory')
-        if args.command in ('scan', 'watch'):
-            run(root, watch=args.command == 'watch')
-        elif args.command == 'bootstrap':
+        if args.command == 'bootstrap':
             with journal(root) as db:
                 current = get(db, 'bootstrap', {})
                 pin = args.pin or (current.get('pin') if args.caught_up else get(db, 'accepted_tip'))
                 if not pin or not SHA.fullmatch(pin):
-                    raise ValueError('bootstrap requires an exact, accepted local main pin; scan first')
+                    raise ValueError('bootstrap requires an exact accepted pin in the local archive')
                 if args.caught_up:
                     if pin != current.get('pin') or not db.execute(
                         'SELECT 1 FROM core_note WHERE pin=? LIMIT 1', (pin,),
@@ -453,13 +292,6 @@ def main():
                 if args.gap:
                     link_card(db, note, args.gap, args.method, args.statement_sha)
                 print(encode({'note': note}))
-        elif args.command == 'targets':
-            if len(args.gaps) > 32 or any(not GAP.fullmatch(gap) or len(gap) > 160 for gap in args.gaps):
-                raise ValueError('expected at most 32 canonical public gap IDs')
-            with journal(root, write=True) as db:
-                db.execute('DELETE FROM target')
-                db.executemany('INSERT INTO target VALUES (?)', [(f"lean/PEqualNP/Outside/{g.replace('-', '_')}.lean",)
-                               for g in sorted(set(args.gaps))])
         elif args.command == 'ack':
             with journal(root, write=True) as db:
                 for seq in set(args.seq):
@@ -473,8 +305,6 @@ def main():
                 with journal(root) as db:
                     result = inbox(db, args.limit) if args.command == 'inbox' else summary(db)
                     print(encode(result))
-    except BlockingIOError:
-        parser.exit(1, 'frontier: a collector already owns this state\n')
     except (sources.SourceError, OSError, sqlite3.Error, ValueError) as exc:
         parser.exit(1, f'frontier: {exc}\n')
 

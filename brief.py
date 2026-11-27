@@ -565,15 +565,6 @@ def brief(args):
     if automatic:
         sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
                                                     notes, note_blobs, min(2, 3 - len(note_ids))))
-    if choice := getattr(args, "frontier_premise", None):
-        note_arg, premise = choice
-        chosen = notes.get(int(note_arg)) if note_arg.isascii() and note_arg.isdecimal() and len(note_arg) <= 19 else None
-        if (chosen and all(note_blobs.get(path) == blob for _, path, blob in chosen.anchors)
-                and premise.strip() and len(premise.encode()) <= 512
-                and all(ch.isprintable() for ch in premise) and secret not in premise and not UUID.search(premise)):
-            sections.extend(["## Reviewed opportunity: first check",
-                             "A transfer hypothesis, not proof or an additional desk condition. "
-                             "Validate it against the exact posted statement before relying on it.", fence(premise)])
     sections.extend(["## Nearby proofs to inspect",
                      "Scope: ordinary `Outside/L_*.lean` proof files at the commit above. Use a trusted accepted upstream ref; tree membership is not a fresh checker verdict. Ranking prefers exact text, then the same numeric-parameter shape, then rare names and numeric overlap. None establishes proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
@@ -627,8 +618,6 @@ def main():
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
     parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
-    parser.add_argument("--frontier-premise", nargs=2, metavar=("NOTE_ID", "CHECK"),
-                        help="first check attached to an exact named grant; renders only with a pin-matched note")
     add_frontier_note_argument(parser)
     try:
         result = brief(parser.parse_args()).encode("utf-8")

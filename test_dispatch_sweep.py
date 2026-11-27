@@ -41,6 +41,7 @@ class DispatchSweep(unittest.TestCase):
         self.authority.chmod(0o600)
         self.messages = []
         self.calls = []
+        self.expected_notes = ()
         self.do_prepare = self.ready_files
         patcher = patch.object(prepare_grant, '_prepare_files', side_effect=self.external_files)
         patcher.start()
@@ -67,7 +68,7 @@ class DispatchSweep(unittest.TestCase):
 
     def external_files(self, work, run, ref, receipt, evidence, notes):
         self.assertEqual(work, self.work)
-        self.assertEqual((ref, evidence, notes), (None, None, ()))
+        self.assertEqual((ref, evidence, notes), (None, None, self.expected_notes))
         receipt.seek(0)
         data = json.loads(receipt.read())
         gap, lease = data['gap']['id'], data['lease']['id']
@@ -102,14 +103,11 @@ class DispatchSweep(unittest.TestCase):
             self.assertEqual(native_dispatch.main(list(map(str, args)), work=self.work, clock=lambda: now), 0)
         return json.loads(output.getvalue())
 
-    def test_changed_named_opportunity_context_is_not_forwarded_to_live_grant(self):
+    def test_manual_preparation_preserves_selected_frontier_notes(self):
         lease = self.grant(1)
-        self.arm()
-        old = desk.target_binding({'statement': 'False', 'imports': [], 'kind': 'check'})
-        with patch.object(desk, 'named_review_for_lease', return_value={
-                'target': old, 'note': 23, 'premise': 'stale premise'}):
-            result = prepare_grant.prepare(GAP, None, None, expected_lease=lease,
-                                           work=self.work, clock=lambda: NOW)
+        self.expected_notes = (23, 17)
+        with prepare_grant.ownership(self.work):
+            result = prepare_grant.prepare(GAP, None, None, self.expected_notes, work=self.work, clock=lambda: NOW)
         self.assertEqual(result['state'], 'ready')
         self.assertEqual(self.calls, [(GAP, lease)])
         self.assertEqual(self.status()['held'][0]['state'], 'ready')
@@ -150,34 +148,28 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(self.native('record', *key, 'NativeJob', 'NativeAgent'), receipt)
         self.assertTrue(self.status()['held'][0]['dispatched'])
 
-    def test_helper_handoff_routes_to_exact_native_lead_without_fencing_submission(self):
+    def test_scoped_completion_reports_status_and_queues_submission(self):
         lease = self.grant(1)
         self.arm()
-        run = self.work / 'runs' / 'ready-for-assist'
+        run = self.work / 'runs' / 'scoped-completion'
         (run / 'scratch').mkdir(parents=True)
-        cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
-        self.assertEqual(lifecycle.helper_assist(self.work, cap, 'Reusable premise', now=NOW), {'state': 'unavailable'})
+        lifecycle.issue(self.work, GAP, lease, run, BASE, now=NOW)
         attempt = self.native('reserve', run, BASE, 'MainSession')['attempt']
         self.native('begin', run, attempt, 'MainSession')
         self.native('record', run, attempt, 'MainSession', 'ExactJob', 'ExactLead')
         mounted = {}
         with patch.object(lead_tools, 'tool', side_effect=lambda fn, **info: mounted.update(call=fn, **info),
                           create=True), patch.object(lead_tools._lead_jobs.time, 'time', return_value=NOW):
-            lead_tools.mount_lead(run, work=self.work, assistance=True)
+            lead_tools.mount_lead(run, work=self.work)
             tool = mounted['call']
-            ask = tool('assist', evidence='Prove reflexivity for an abstract preorder.')
-            self.assertEqual(ask['state'], 'queued')
-            self.assertEqual(tool('assist_status')['id'], ask['id'])
-        self.assertEqual(self.native('helper-route', run, 0, 'MainSession'),
-                         {'state': 'current', 'job': 'ExactJob', 'agent': 'ExactLead'})
-        self.assertEqual(self.native('helper-route', run, 0, 'OtherSession'), {'state': 'ineligible'})
-        self.assertEqual(self.native('helper-route', run, 1, 'MainSession'), {'state': 'ineligible'})
-        source = b'theorem candidate : True := trivial\n'
-        (run / 'scratch' / 'proof.lean').write_bytes(source)
-        self.assertEqual(lifecycle.submit(self.work, cap, 'proof.lean', sha256(source).hexdigest(), now=NOW)['phase'],
-                         'queued')
-        self.assertEqual(self.native('helper-route', run, 0, 'MainSession'), {'state': 'ineligible'})
-        self.assertEqual(lifecycle.helper_assist(self.work, cap, now=NOW), {'state': 'unavailable'})
+            self.assertEqual((tool('status')['gap'], tool('status')['phase']), (GAP, 'working'))
+            self.assertIn('error', tool('assist', evidence='Standalone premise.'))
+            self.assertIn('error', tool('assist_status'))
+            source = b'theorem candidate : True := trivial\n'
+            (run / 'scratch' / 'proof.lean').write_bytes(source)
+            self.assertEqual(tool('submit', filename='proof.lean', sha256=sha256(source).hexdigest())['phase'],
+                             'queued')
+            self.assertEqual(tool('status')['revision'], 1)
 
     def test_native_begin_does_not_cross_disarm_or_an_outstanding_release(self):
         lease = self.grant(1)
