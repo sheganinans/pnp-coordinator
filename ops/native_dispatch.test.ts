@@ -116,7 +116,7 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
           const scope = item.tools[0];
           expect(item.agent).toBe('task');
           expect(mounts.get(scope)).toBeDefined();
-          expect(item.tools).toEqual([scope, 'frontier_lookup']);
+          expect(item.tools).toEqual([scope]);
           if (invoked.some(x => x.id === id)) throw new Error('duplicate proof invocation');
           const completion = Promise.withResolvers<AsyncJobRunResult>();
           work.set(id, completion);

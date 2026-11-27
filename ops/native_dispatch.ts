@@ -15,7 +15,7 @@ export interface NativeDispatchOptions {
   readonly report?: (event: NativeDispatchReport) => void;
 }
 
-type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
+type Operation = 'status' | 'binding' | 'mode' | 'load-lead' |
   'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record' | 'proof-hint';
 
 export type NativeDispatchReport =
@@ -49,7 +49,6 @@ interface Retained {
   sessionId: string;
   active: boolean;
   lead?: boolean;
-  frontier?: boolean;
   pending: Map<string, Pending>;
   uncertain: Set<string>;
   hintsAttempted?: Map<string, Set<string>>;
@@ -162,8 +161,7 @@ async function previousNotes(binding: Binding, limit: number): Promise<string[]>
   } catch { return []; }
 }
 
-function assignment(binding: Binding, root: string, scope: string, frontier: boolean, notes: string[],
-    guidance: string): string {
+function assignment(binding: Binding, root: string, scope: string, notes: string[], guidance: string): string {
   const { gap, run, ref } = binding;
   return [
     `Own the exact prepared assignment for ${gap}. Read ${JSON.stringify(join(run, 'brief.md'))} for the posted statement, mode, assumptions, authorized bounds or shard, and pinned examples. Accepted pin: ${ref}.`,
@@ -174,7 +172,6 @@ function assignment(binding: Binding, root: string, scope: string, frontier: boo
     ] : []),
     `Use ${scope} yourself: status takes no additional arguments; for ordinary one-file proofs submit takes a scratch .lean basename and SHA-256 of the exact candidate bytes; finish takes the honest desk reason and short evidence. Coordinate with Main for results outside this tool's supported modes. Repair the same target on repair; stale means stop and preserve evidence. Queued work is not a confirmed result. Do not pass this tool to specialists or access desk credentials or receipts.`,
     guidance,
-    ...(frontier ? ['Use the optional local frontier_lookup at the accepted pin when applicable; a miss does not establish absence. Pass relevant evidence, not the tool, to specialists.'] : []),
   ].join('\n\n');
 }
 
@@ -358,19 +355,19 @@ class DispatchHost {
     }
   }
 
-  async #setup(kind: 'lead' | 'frontier'): Promise<boolean> {
-    if (this.#retained[kind] !== undefined) return this.#retained[kind];
+  async #setupLead(): Promise<boolean> {
+    if (this.#retained.lead !== undefined) return this.#retained.lead;
     if (!this.#canStart()) return false;
     // A missing tool or ambiguous setup is operator work, not a reason to
     // overwrite functions/registrations in the retained Python namespace.
-    this.#retained[kind] = false;
+    this.#retained.lead = false;
     try {
-      await this.#eval(`%load ${shellWord(join(this.#root, `${kind}_tools.py`))}`);
-      this.#retained[kind] = true;
+      await this.#eval(`%load ${shellWord(join(this.#root, 'lead_tools.py'))}`);
+      this.#retained.lead = true;
     } catch {
-      this.#fault(kind === 'lead' ? 'load-lead' : 'load-frontier');
+      this.#fault('load-lead');
     }
-    return this.#retained[kind];
+    return this.#retained.lead;
   }
 
   async #mount(binding: Binding): Promise<string> {
@@ -399,7 +396,7 @@ class DispatchHost {
     } catch { this.#fault('cancel', binding); }
   }
 
-  async #dispatch(held: Held, frontier: boolean, policy: ProofPolicy): Promise<void> {
+  async #dispatch(held: Held, policy: ProofPolicy): Promise<void> {
     let operation: Operation = 'reserve';
     let binding: Reservation | undefined;
     let canCancel = true;
@@ -423,8 +420,8 @@ class DispatchHost {
           name: `Proof${binding.gap.split('-').at(-1)?.slice(0, 8)}x${scope.slice(-12)}`,
           agent: 'task',
           solutionSpace: 'The exact conclusion, bounds and allowed proof modes are fixed by the brief. The lead chooses the method.',
-          tools: frontier ? [scope, 'frontier_lookup'] : [scope],
-          task: assignment(binding, this.#root, scope, frontier, notes, policy.guidance),
+          tools: [scope],
+          task: assignment(binding, this.#root, scope, notes, policy.guidance),
         }],
       };
       if (!this.#canStart() || !this.#tools()) return;
@@ -529,11 +526,10 @@ class DispatchHost {
     const policy = await this.#loadPolicy();
     if (policy.order === 'expiry') bindings.sort((a, b) => a.expiry - b.expiry);
     if (!this.#tools()) { this.#fault('mode'); return; }
-    if (!await this.#setup('lead')) return;
-    const frontier = await this.#setup('frontier');
+    if (!await this.#setupLead()) return;
     for (const held of bindings) {
       if (!this.#canStart()) break;
-      await this.#dispatch(held, frontier, policy);
+      await this.#dispatch(held, policy);
     }
   }
 
