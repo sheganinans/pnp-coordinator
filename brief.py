@@ -534,6 +534,8 @@ def brief(args):
             ])
         sections.extend([
             "## Optional local search tools",
+            "Prefer a checked lemma or direct construction when it closes the exact statement. "
+            "Use search only when it can resolve a specific blocker on a viable proof route; it is not a required step.",
             "Leads and specialists may use these shared tools from scratch without asking Main. "
             "Pass the relevant path and scratch limits to any specialist who needs them. "
             "Do not modify these installations or wait for a missing tool.",
