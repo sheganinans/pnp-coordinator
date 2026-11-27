@@ -1,5 +1,7 @@
 """Offline exact-head repair tests with a real private journal and fixture GitHub reads."""
+from contextlib import redirect_stdout
 from hashlib import sha1, sha256
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -285,6 +287,98 @@ class RepairInbox(unittest.TestCase):
                     execute.return_value = reply(status, code)
                     with self.assertRaises(inbox.ObservationError):
                         inbox.get(PATH_ROUTE, missing=True)
+
+    def feedback_api(self, *, comment=(), review=(), inline=()):
+        rows = {'comment': comment, 'review': review, 'inline': inline}
+
+        def read(route):
+            self.reads.append(route)
+            if route == PR_ROUTE:
+                return self.pr
+            for kind, path, _ in inbox.FEEDBACK_ROUTES:
+                if route == path.format(pr=PR) + f'?per_page={inbox.FEEDBACK_PAGE}&page=1':
+                    return list(rows[kind])
+            self.fail(f'out-of-scope GitHub read: {route}')
+
+        return read
+
+    def test_format_hold_and_reviews_wake_main_without_creating_a_rejection(self):
+        common = dict(user={'login': 'brilliant-hq', 'id': 264814072}, author_association='COLLABORATOR')
+        hold = dict(common, id=11, updated_at=STARTED, body='Nothing is needed; held for format review')
+        review = dict(common, id=12, submitted_at=STARTED, state='CHANGES_REQUESTED',
+                      commit_id=HEAD, body='Use the requested format in the checked file.')
+        inline = dict(common, id=13, updated_at=STARTED, commit_id=HEAD, body='Format this line only')
+        owner_note = dict(hold, id=14, user={'login': OWNER})
+        read = self.feedback_api(comment=(hold, owner_note), review=(review,), inline=(inline,))
+        scan_feedback = inbox.feedback_scan
+        out = StringIO()
+        with (patch.object(inbox, 'WORK', self.work),
+              patch.object(inbox, 'scan', return_value=dict(pending=[], issues=[], withheld=[])),
+              patch.object(inbox, 'feedback_scan', side_effect=lambda work: scan_feedback(work, api=read)),
+              patch.object(inbox.time, 'sleep', side_effect=KeyboardInterrupt),
+              redirect_stdout(out)):
+            self.assertEqual(inbox.main(['watch']), 0)
+        self.assertEqual(out.getvalue().splitlines(), [
+            'repair inbox ready', 'github feedback pending {"count": 3, "latest": 3}'])
+        items = inbox.feedback_pending(self.work)
+        self.assertEqual([(r['kind'], r['state'], r['event_head'], r['url'].split('#')[1]) for r in items],
+                         [('comment', 'commented', None, 'issuecomment-11'),
+                          ('review', 'CHANGES_REQUESTED', HEAD, 'pullrequestreview-12'),
+                          ('inline', 'commented', HEAD, 'discussion_r13')])
+        self.assertTrue(all(r['observed_head'] == HEAD and r['actor_id'] == 264814072 for r in items))
+        self.assertNotIn(hold['body'], json.dumps(items))
+        self.assertEqual(self.reads, [PR_ROUTE, *(route.format(pr=PR) + '?per_page=30&page=1'
+                                                  for _, route, _ in inbox.FEEDBACK_ROUTES)])
+        self.assertEqual(inbox.pending(self.work, self.api), ([], []))
+        inbox.feedback_review(self.work, items[0]['id'], 'no-action', None)
+        with self.assertRaises(inbox.ObservationError):
+            inbox.feedback_review(self.work, items[1]['id'], 'routed', None)
+        inbox.feedback_review(self.work, items[1]['id'], 'routed', 'ExactRepairJob')
+        self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
+        self.assertEqual(inbox.feedback_pending(self.work), items[2:])
+
+    def test_feedback_pagination_persists_and_edits_supersede_unread_versions(self):
+        first = dict(id=31, user={'login': 'another-user'}, updated_at=STARTED, body='old')
+        edited = dict(first, body='new')
+        second = dict(first, id=32, body='later page')
+
+        def read(route):
+            if route == f'issues/{PR}/comments?per_page=2&page=1':
+                return [first, dict(first, id=30, user={'login': OWNER})]
+            if route == f'issues/{PR}/comments?per_page=2&page=2':
+                return [second]
+            return default(route)
+
+        default = self.feedback_api()
+        with patch.object(inbox, 'FEEDBACK_PAGE', 2):
+            self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
+            old, = inbox.feedback_pending(self.work)
+            self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
+            self.assertEqual(len(inbox.feedback_pending(self.work)), 2)
+            first = edited
+            self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
+        items = inbox.feedback_pending(self.work)
+        self.assertEqual([r['url'].split('#')[1] for r in items], ['issuecomment-32', 'issuecomment-31'])
+        self.assertNotEqual(items[-1]['revision'], old['revision'])
+        with self.assertRaises(inbox.ObservationError):
+            inbox.feedback_review(self.work, old['id'], 'no-action', None)
+
+    def test_feedback_ignores_other_forks_and_retains_owned_merge_disposition(self):
+        self.pr['head']['repo']['full_name'] = 'someone-else/pequalnp-proofs'
+        self.assertEqual(inbox.feedback_scan(self.work, api=self.feedback_api(), numbers=(PR,)), [f'{PR}:identity'])
+        self.assertEqual(self.reads, [PR_ROUTE])
+        self.assertEqual(inbox.feedback_pending(self.work), [])
+        self.pr['head']['repo']['full_name'] = FORK
+        self.pr.update(state='closed', merged=True, closed_at=STARTED, updated_at=STARTED)
+        clock = lambda: 1795800000
+        self.assertEqual(inbox.feedback_scan(self.work, api=self.feedback_api(), clock=clock), [])
+        merged, = inbox.feedback_pending(self.work, PR)
+        self.assertEqual((merged['kind'], merged['state'], merged['observed_head']), ('disposition', 'merged', HEAD))
+        self.reads.clear()
+        self.assertEqual(inbox.feedback_scan(self.work, api=self.feedback_api(),
+                                            clock=lambda: clock() + 8 * 86400), [])
+        self.assertEqual(self.reads, [])
+        self.assertEqual(inbox.feedback_pending(self.work, PR), [merged])
 
 
 if __name__ == '__main__':

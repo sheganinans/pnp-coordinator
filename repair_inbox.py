@@ -1,7 +1,8 @@
-"""Observe exact lifecycle-submitted GitHub rejections; retain pending Main handoffs locally."""
+"""Observe GitHub feedback and exact checker rejections on submitted proof PRs."""
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,31 @@ STATE_SCHEMA = '''CREATE TABLE IF NOT EXISTS notice (
     pr INTEGER NOT NULL, revision INTEGER NOT NULL, head TEXT NOT NULL,
     checked_at TEXT NOT NULL, attempt INTEGER NOT NULL, evidence TEXT NOT NULL, handed_to TEXT,
     PRIMARY KEY (pr,revision,head)) WITHOUT ROWID'''
+FEEDBACK_BATCH = 3
+FEEDBACK_PAGE = 30
+FEEDBACK_SECONDS = 20
+FEEDBACK_CLOSED_GRACE = 7 * 86400
+FEEDBACK_ROUTES = (
+    ('comment', 'issues/{pr}/comments', 'issuecomment-'),
+    ('review', 'pulls/{pr}/reviews', 'pullrequestreview-'),
+    ('inline', 'pulls/{pr}/comments', 'discussion_r'),
+)
+FEEDBACK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS feedback_pr (
+    pr INTEGER PRIMARY KEY, polled INTEGER, closed INTEGER, lane INTEGER NOT NULL DEFAULT 0,
+    comment_page INTEGER NOT NULL DEFAULT 1, review_page INTEGER NOT NULL DEFAULT 1,
+    inline_page INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY, pr INTEGER NOT NULL, kind TEXT NOT NULL, remote INTEGER NOT NULL,
+    revision TEXT NOT NULL, evidence TEXT NOT NULL, disposition TEXT, repair_job TEXT,
+    UNIQUE(pr,kind,remote,revision));
+CREATE INDEX IF NOT EXISTS feedback_unreviewed ON feedback(id) WHERE disposition IS NULL;
+CREATE TRIGGER IF NOT EXISTS feedback_supersede AFTER INSERT ON feedback BEGIN
+    UPDATE feedback SET disposition='superseded'
+    WHERE pr=new.pr AND kind=new.kind AND remote=new.remote AND id<new.id AND disposition IS NULL;
+END;
+"""
+FEEDBACK_DECISIONS = ('no-action', 'settled', 'clarification', 'routed')
 
 
 class ObservationError(RuntimeError):
@@ -262,7 +288,7 @@ def open_inbox(work):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ObservationError('unsafe repair inbox directory')
     os.close(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600))
-    return closing(sqlite3.connect(path, timeout=5))
+    return closing(sqlite3.connect(f'{path.as_uri()}?mode=rw', uri=True, timeout=5))
 
 
 def notice_key(item):
@@ -346,6 +372,8 @@ def pending(work, api=get):
     if not inbox_path(work).exists():
         return notices, withheld
     with open_inbox(work) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notice'").fetchone():
+            return notices, withheld
         retained = db.execute('SELECT evidence FROM notice WHERE handed_to IS NULL ORDER BY pr,revision,head').fetchall()
     for (raw,) in retained:
         item = json.loads(raw)
@@ -454,6 +482,159 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
     return dict(pending=notices, withheld=withheld, runs_considered=considered, bounded=limited, issues=issues)
 
 
+def _feedback_targets(work, now, numbers):
+    with open_inbox(work) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(FEEDBACK_SCHEMA)
+        if numbers:
+            return [dict(db.execute('SELECT * FROM feedback_pr WHERE pr=?', (number,)).fetchone()
+                         or {'pr': number}) for number in numbers]
+        ledger = work / 'desk' / 'state.sqlite3'
+        if ledger.exists():
+            db.execute('ATTACH DATABASE ? AS submission', (f'{ledger.as_uri()}?mode=ro',))
+            with db:
+                if db.execute("SELECT 1 FROM submission.sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
+                    db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
+                                  SELECT pr FROM submission.lead_job
+                                  WHERE phase='submitted' AND reason='submitted' AND pr>0""")
+        return list(map(dict, db.execute("""SELECT * FROM feedback_pr WHERE closed IS NULL OR closed>=?
+            ORDER BY coalesce(polled,0),pr DESC LIMIT ?""", (now - FEEDBACK_CLOSED_GRACE, FEEDBACK_BATCH))))
+
+
+def _feedback_pr(api, number):
+    pr = api(f'pulls/{number}')
+    head, base = pr['head'], pr['base']
+    url = f'{WEB}/pull/{number}'
+    if (pr['number'] != number or pr['html_url'] != url or pr['user']['login'].lower() != publish.OWNER
+            or (repository(base['repo']), base['ref']) != (publish.REPO, 'main')
+            or (repository(head['repo']) != publish.FORK
+                and not (head['repo'] is None and pr['state'] == 'closed'
+                         and head['user']['login'].lower() == publish.OWNER))
+            or not exact_sha(head['sha']) or pr['state'] not in ('open', 'closed')
+            or type(pr['merged']) is not bool or (pr['merged'] and pr['state'] != 'closed')):
+        raise ObservationError('not an exact owned upstream PR')
+    return pr
+
+
+def _feedback_time(value):
+    if not isinstance(value, str) or TIMESTAMP.fullmatch(value + ' ') is None:
+        raise ObservationError('malformed GitHub feedback timestamp')
+    return value
+
+
+def _feedback_item(pr, kind, anchor, row):
+    state = row['state'] if kind == 'review' else 'commented'
+    if kind == 'review' and state == 'PENDING':
+        return None
+    remote = row['id']
+    when = _feedback_time(row.get('updated_at') or row.get('submitted_at') or row.get('created_at'))
+    head = row.get('commit_id')
+    actor = row.get('user') or {}
+    association = row.get('author_association')
+    if (not positive(remote) or remote >= 2**63 or (head is not None and not exact_sha(head))
+            or state not in ('commented', 'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED')):
+        raise ObservationError('malformed GitHub feedback')
+    login = actor.get('login')
+    if isinstance(login, str) and login.lower() == publish.OWNER:
+        return None
+    if not isinstance(login, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,39}(?:\[bot\])?', login):
+        login = None
+    if association not in ('OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR',
+                           'FIRST_TIMER', 'MANNEQUIN', 'NONE'):
+        association = None
+    evidence = dict(pr=pr['number'], pr_url=pr['html_url'], kind=kind, state=state,
+                    url=f'{pr["html_url"]}#{anchor}{remote}', at=when, actor=login,
+                    actor_id=actor['id'] if positive(actor.get('id')) else None, association=association,
+                    event_head=head, observed_head=pr['head']['sha'])
+    # Bodies are untrusted. Keep an edit fingerprint, not the body, in wakeups or the inbox.
+    revision = sha256(json.dumps([when, state, head, row.get('body'), association]).encode()).hexdigest()
+    return pr['number'], kind, remote, revision, json.dumps(evidence)
+
+
+def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
+    now = int(clock())
+    stop = time.monotonic() + FEEDBACK_SECONDS
+    issues = []
+    for target in _feedback_targets(work, now, numbers):
+        if time.monotonic() >= stop:
+            break
+        number = target['pr']
+        pr = None
+        closed = target.get('closed')
+        lane = target.get('lane', 0)
+        pages, events = {}, []
+        try:
+            pr = _feedback_pr(api, number)
+            if pr['state'] == 'closed':
+                closed = int(datetime.fromisoformat(_feedback_time(pr['closed_at'])).timestamp())
+            else:
+                closed = None
+            if closed is None or closed >= now - FEEDBACK_CLOSED_GRACE:
+                if closed is not None or target.get('closed') is not None:
+                    state = 'merged' if pr['merged'] else pr['state']
+                    at = _feedback_time(pr['closed_at'] or pr['updated_at'])
+                    event = dict(pr=number, pr_url=pr['html_url'], url=pr['html_url'], kind='disposition',
+                                 state=state, at=at, observed_head=pr['head']['sha'])
+                    revision = state + ':' + at + ':' + pr['head']['sha']
+                    events.append((number, 'disposition', number, revision, json.dumps(event)))
+                for _ in FEEDBACK_ROUTES:
+                    if time.monotonic() >= stop:
+                        break
+                    kind, route, anchor = FEEDBACK_ROUTES[lane]
+                    lane = (lane + 1) % len(FEEDBACK_ROUTES)
+                    column = kind + '_page'
+                    page = target.get(column, 1)
+                    try:
+                        rows = api(route.format(pr=number) + f'?per_page={FEEDBACK_PAGE}&page={page}')
+                        if not isinstance(rows, list) or len(rows) > FEEDBACK_PAGE:
+                            raise ObservationError('malformed GitHub feedback page')
+                        events.extend(item for row in rows if (item := _feedback_item(pr, kind, anchor, row)))
+                        pages[column] = page + 1 if len(rows) == FEEDBACK_PAGE else 1
+                    except FAILED_READ:
+                        issues.append(f'{number}:{kind}')
+        except FAILED_READ:
+            issues.append(f'{number}:identity')
+        with open_inbox(work) as db, db:
+            if pr is not None:
+                db.execute('INSERT OR IGNORE INTO feedback_pr(pr) VALUES (?)', (number,))
+            db.execute('UPDATE feedback_pr SET polled=?,closed=?,lane=? WHERE pr=?', (now, closed, lane, number))
+            for column, page in pages.items():
+                db.execute(f'UPDATE feedback_pr SET {column}=? WHERE pr=?', (page, number))
+            db.executemany('''INSERT OR IGNORE INTO feedback(pr,kind,remote,revision,evidence)
+                              VALUES (?,?,?,?,?)''', events)
+    return issues
+
+
+def feedback_pending(work, number=None):
+    with open_inbox(work) as db:
+        db.executescript(FEEDBACK_SCHEMA)
+        rows = db.execute('''SELECT id,revision,evidence FROM feedback WHERE disposition IS NULL
+                             AND (? IS NULL OR pr=?) ORDER BY id LIMIT 50''', (number, number))
+        return [dict(id=key, revision=revision, **json.loads(evidence)) for key, revision, evidence in rows]
+
+
+def feedback_review(work, key, disposition, repair_job):
+    if ((disposition == 'routed') != bool(repair_job) or
+            repair_job is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', repair_job)):
+        raise ObservationError('record the actual repair job ID only for routed feedback')
+    with open_inbox(work) as db, db:
+        db.executescript(FEEDBACK_SCHEMA)
+        changed = db.execute('''UPDATE feedback SET disposition=?,repair_job=? WHERE id=?
+                                AND disposition IS NULL''', (disposition, repair_job, key)).rowcount
+        if not changed:
+            raise ObservationError('no pending feedback with that ID')
+
+
+def _feedback_wakeup(work, after):
+    with open_inbox(work) as db:
+        db.executescript(FEEDBACK_SCHEMA)
+        count, last = db.execute('SELECT count(*),max(id) FROM feedback WHERE disposition IS NULL').fetchone()
+    if last is not None and last > after:
+        print(f'github feedback pending {json.dumps(dict(count=count, latest=last))}', flush=True)
+        return last
+    return after
+
+
 def _cli_positive(text):
     if not re.fullmatch(r'[1-9][0-9]{0,17}', text):
         raise argparse.ArgumentTypeError('expected a positive numeric ID')
@@ -467,7 +648,15 @@ def main(argv=None):
     sweep.add_argument('--run', type=_cli_positive, action='append', default=[], help='exact Actions run ID')
     sweep.add_argument('--pr', type=_cli_positive, action='append', default=[], help='follow scoped intake run links')
     subs.add_parser('pending', help='recover pending handoffs, requiring current GitHub evidence')
-    subs.add_parser('watch', help='print repair pending wakeups for Main; never acknowledges delivery')
+    subs.add_parser('watch', help='print repair and GitHub feedback wakeups for Main')
+    feedback = subs.add_parser('feedback-scan', help='scan bounded submission feedback; optionally track one exact owned PR')
+    feedback.add_argument('--pr', type=_cli_positive)
+    unread = subs.add_parser('feedback-pending', help='read unreviewed GitHub feedback (not a checker verdict)')
+    unread.add_argument('--pr', type=_cli_positive)
+    reviewed = subs.add_parser('feedback-review', help='record the disposition of one GitHub feedback alert')
+    reviewed.add_argument('id', type=_cli_positive)
+    reviewed.add_argument('disposition', choices=FEEDBACK_DECISIONS)
+    reviewed.add_argument('--repair-job')
     done = subs.add_parser('ack', help='record an exact notice delivered to the original lead')
     done.add_argument('pr', type=_cli_positive)
     done.add_argument('--revision', type=_cli_positive, required=True)
@@ -485,9 +674,19 @@ def main(argv=None):
             print(json.dumps(dict(pending=notices, withheld=withheld), indent=2))
         elif args.command == 'scan':
             print(json.dumps(scan(WORK, runs=args.run, prs=args.pr), indent=2))
+        elif args.command == 'feedback-scan':
+            issues = feedback_scan(WORK, numbers=(args.pr,) if args.pr is not None else ())
+            print(json.dumps(dict(pending=feedback_pending(WORK, args.pr), issues=issues)))
+            return int(bool(issues))
+        elif args.command == 'feedback-pending':
+            print(json.dumps(feedback_pending(WORK, args.pr)))
+        elif args.command == 'feedback-review':
+            feedback_review(WORK, args.id, args.disposition, args.repair_job)
         else:
             seen, emitted = {}, set()
+            latest, feedback_issues = 0, ()
             print('repair inbox ready', flush=True)
+            latest = _feedback_wakeup(WORK, latest)
             while True:
                 result = scan(WORK, seen=seen)
                 for item in result['pending']:
@@ -498,6 +697,14 @@ def main(argv=None):
                 if result['issues'] or result['withheld']:
                     print('repair inbox evidence incomplete; use scan or pending to inspect', file=sys.stderr,
                           flush=True)
+                try:
+                    current = tuple(feedback_scan(WORK))
+                    latest = _feedback_wakeup(WORK, latest)
+                except FAILED_READ:
+                    current = ('inbox-unavailable',)
+                if current and current != feedback_issues:
+                    print('github feedback incomplete ' + json.dumps(current), file=sys.stderr, flush=True)
+                feedback_issues = current
                 time.sleep(INTERVAL)
     except KeyboardInterrupt:
         return 0
