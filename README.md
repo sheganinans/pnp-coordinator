@@ -112,7 +112,7 @@ Use the same regex for `notify`. Check the existing journal and live status firs
 
 ### Shared search tools
 
-Proof leads and their specialists are authorized to use the optional local tools from their scratch directories without asking Main. Each new brief includes the absolute `SAT_BIN` path. Setup is Main-owned and never runs during grant preparation, dispatch, or the trusted checker. If missing, continue without it; do not install packages per grant or write into the shared environment.
+Leads and their specialists may use the optional local tools from assigned scratch without asking Main. New briefs list `SAT_BIN` and `PROOF_TOOLS_BIN`; pass the paths and bounds to specialists. Main provisions the cache once, outside grant preparation, dispatch and the trusted checker. Never install packages per grant or modify a shared environment. If a tool is missing, continue without it.
 
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 
@@ -144,6 +144,15 @@ done
 ```
 
 Before passing `SAT_BIN` to leads, run the CLI and exercise `CardEnc.atmost` with both advertised backends with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. Preserve older versioned setups for active runs and retained replays.
+
+On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` after the SAT setup above. It GC-roots the pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after running solver, canonicalization, synthesis and certificate smoke checks. No executable is copied into a proof worktree.
+
+| In `PROOF_TOOLS_BIN` | Use when |
+|---|---|
+| `yosys`, `yosys-abc` | A mapped Boolean circuit might improve an upper bound. Re-evaluate it under the posted gate basis, semantics and counting rule. |
+| `z3`, `cvc5` | Bit-vectors or arithmetic express the exact constraints more directly than CNF. Replay models against the original hypotheses. |
+| nauty `labelg`, `bliss` | Isomorphic graph cases recur. Preserve colors, pinned vertices and input roles; do not collapse distinct hypotheses. |
+| `drat-trim`, `lrat-check` | Verify a concrete UNSAT trace, or convert DRAT to LRAT with `drat-trim INPUT.cnf TRACE.drat -L TRACE.lrat` and independently check it with `lrat-check INPUT.cnf TRACE.lrat`. This proves only the CNF result; a Lean proof must also justify the encoding and use an accepted certificate proof path. |
 
 Example from assigned scratch, using `SAT_BIN` from the brief:
 
@@ -459,7 +468,7 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/verify/performance/` | Main-owned aggregate reports and isolated build probes. Retain the measured result and relevant logs; remove completed disposable artifact trees only after active references and evidence are reconciled. |
 | `.workdir/build-queue/`, `.workdir/mathlib-cache/` | Shared by this coordinator's trees. Keep live slots; unused cache/artifacts are rebuildable. Check free space before spawning builds. |
 | `.workdir/python-lsp/` | Repo-local Pyright installation. Rebuild with the command above; remove only while its language server is stopped. |
-| `.workdir/search-tools/` | Main's versioned PySAT environment and symlink to runtime-owned CaDiCaL. Rebuildable via [shared search setup](#shared-search-tools); do not modify or prune an environment while any lead or retained replay uses it. Proof inputs, logs and certificates belong in task scratch instead. |
+| `.workdir/search-tools/` | Versioned PySAT/CaDiCaL and Nix-rooted proof tools. Rebuild via [shared search setup](#shared-search-tools); retain published paths while a lead or replay uses them. Proof inputs, logs and certificates stay in task scratch. |
 | `.workdir/runtime` and its `.workdir/runtime-install.*/` target | This coordinator's private Elan installation, pinned packages and Nix GC roots. Keep both at their registered paths. A published install is not disposable staging; never prune it like a build cache. |
 | `.workdir/lifecycle-bwrap` | Coordinator's Nix GC root for the credential-free verifier sandbox. Re-register after relocation; do not prune while configured. |
 | Predecessor checkouts and their verified local handoff archive | Source folders belong to the outgoing owner until explicitly retired. The private archive in `.workdir/` is historical evidence, not runnable instructions. Retain it, including old Git refs, unsubmitted cuts and failure evidence, after old folders go away. |

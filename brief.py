@@ -509,7 +509,9 @@ def brief(args):
             "Preserve what was checked and what remains open. A bounded exclusion or a search with no verdict does "
             "not prove the statement false. Stop on lease loss or confirmed settlement.",
         ])
-        solver_bin = Path(__file__).resolve().parent / ".workdir" / "search-tools" / "pysat-1.9.dev25-r1" / "bin"
+        search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
+        solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
+        proof_bin = search_tools / "nix-21a67dc47014" / "bin"
         if replay is not None and all(note_blobs.get(path) == blob for path, blob in pair_promise.ANCHORS.items()):
             script = Path(pair_promise.__file__).resolve()
             command = 'timeout 15s prlimit --as=536870912: -- ' + shlex.join(
@@ -532,12 +534,16 @@ def brief(args):
             ])
         sections.extend([
             "## Optional local search tools",
-            "Leads and their specialists may use the shared CaDiCaL CLI or PySAT (CaDiCaL and Glucose backends) "
-            "without asking Main. Pass the path and your scratch limits to any specialist who needs them. "
-            "The shared installation is not scratch; do not modify it. If unavailable, continue without it.",
+            "Leads and specialists may use these shared tools from scratch without asking Main. "
+            "Pass the relevant path and scratch limits to any specialist who needs them. "
+            "Do not modify these installations or wait for a missing tool.",
             fence(f"SAT_BIN={shlex.quote(str(solver_bin))}\n"
-                  '"$SAT_BIN/cadical" --version\n'
-                  '"$SAT_BIN/python" -c \'from pysat.card import CardEnc; from pysat.solvers import Solver\'', "sh"),
+                  f"PROOF_TOOLS_BIN={shlex.quote(str(proof_bin))}", "sh"),
+            "`SAT_BIN`: CaDiCaL and PySAT (CaDiCaL/Glucose). `PROOF_TOOLS_BIN`: "
+            "`yosys`/`yosys-abc` for candidate circuits, `z3`/`cvc5` for bit-vector or arithmetic constraints, "
+            "nauty `labelg`/`bliss` for graph canonicalization, and `drat-trim`/`lrat-check` for CNF certificates.",
+            "Replay synthesized witnesses under the exact gate basis, size rule and posted semantics. "
+            "Preserve marked vertices, colors and input roles when reducing graph symmetries.",
             "Run searches in assigned scratch with time, memory and trace-size bounds. Use `prlimit` on the "
             "search command or set `ulimit` inside a subshell; never set it in the persistent tool shell, "
             "where it can also cap later Lean builds. Save the command, "
