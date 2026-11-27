@@ -16,6 +16,8 @@ This is broad authority within the existing owner, budget, and upstream contract
 
 After every coordinator code or guidance commit, push it immediately to its branch on the private coordinator remote and verify that the remote ref points to the committed SHA. Push staged work on a private topic branch, not `main`. A push does not authorize promotion, deployment, or lifting an owner hold. Never force-push; if the push result is uncertain, check the exact remote ref before retrying. Proof branches follow the separate publishing rules below.
 
+On EC2, the coordinator `origin` SSH key is read-only. Push to the same verified private GitHub repository over HTTPS using the existing GitHub CLI login: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push https://github.com/sheganinans/pnp-coordinator.git HEAD:refs/heads/BRANCH`. Substitute the exact destination branch. Verify it with `git ls-remote origin refs/heads/BRANCH`; do not change global credentials.
+
 ## Project Lead coordination
 
 The operator-authorized role split is recorded in `lead-handoff-v1` and `ops-handoff-v1`. Proof Ops alone owns the live desk, leases, checker integrity, PRs, frontier ingestion, dispatch and services. Project Lead owns research priorities, reusable methods and explicitly escalated decisions. It does not approve routine grants or operate the live loop. The handoff neither pauses intake nor transfers authority.
