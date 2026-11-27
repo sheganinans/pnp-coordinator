@@ -1165,10 +1165,9 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
         with writer(work, blocking=True) as db, db:
             db.execute("DROP INDEX IF EXISTS retry_floor")
             draining = _draining(db)
-            if not draining:
-                db.execute("UPDATE intake SET armed=0")
+            armed = bool(db.execute("SELECT armed FROM intake").fetchone()[0])
         mode = "ordinary then hard" if with_hard else "ordinary only"
-        gate = "new grants draining" if draining else "intake disarmed"
+        gate = "new grants draining" if draining else "intake armed" if armed else "intake disarmed"
         print(f"scheduler ready ({gate}; {mode})", flush=True)
         hard_next = False
         reported = {}

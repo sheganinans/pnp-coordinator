@@ -106,7 +106,7 @@ class DeskCommands(unittest.TestCase):
 
     def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True):
         jumps, requests = iter(jumps), iter(requests)
-        starting = True
+        starting = not self.status()["intake_armed"]
 
         def sleep(seconds):
             nonlocal starting
@@ -151,6 +151,13 @@ class DeskCommands(unittest.TestCase):
             if "lease" in params:
                 self.assertNotIn(params["lease"], log)
         return log
+
+    def test_explicit_disarm_survives_scheduler_restart(self):
+        self.cmd("arm")
+        self.cmd("disarm")
+        self.run_schedule(jumps=[], requests=[], arm=False)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.status()["intake_armed"])
 
     def test_drain_survives_scheduler_restart_without_blocking_held_lease_turnover(self):
         gap = self.acquire(1)
@@ -275,7 +282,8 @@ class DeskCommands(unittest.TestCase):
         self.assertTrue(self.status()["intake_armed"])
         self.assertIsNone(self.status()["upstream_stop"])
 
-    def test_empty_scheduler_checks_upstream_before_first_intake_outside_desk_lock(self):
+    def test_armed_restart_checks_upstream_before_first_intake_outside_desk_lock(self):
+        self.cmd("arm")
         stopped = desk.upstream.Accepted("e" * 40, True)
         refreshed = []
 
@@ -283,7 +291,7 @@ class DeskCommands(unittest.TestCase):
             with desk.writer(work) as db:
                 self.assertEqual(list(db.execute("SELECT id FROM request")), [])
             refreshed.append(work)
-            return stopped if len(refreshed) > 1 else None  # Initial arm succeeds; first eligible next cannot send.
+            return stopped
 
         def submit(fn, *args):
             future = Future()
@@ -293,8 +301,8 @@ class DeskCommands(unittest.TestCase):
         with (patch.object(desk.upstream, "available", return_value=True),
               patch.object(desk.upstream, "refresh", side_effect=refresh),
               patch.object(desk.ThreadPoolExecutor, "submit", side_effect=submit)):
-            log = self.run_schedule(jumps=[self.now + 1], requests=[])
-        self.assertEqual(refreshed, [self.work, self.work])
+            log = self.run_schedule(jumps=[], requests=[])
+        self.assertEqual(refreshed, [self.work])
         self.assertEqual(self.calls, [])
         self.assertIn(f"upstream STOP {stopped.sha}", log)
         self.assertFalse(self.status()["intake_armed"])
@@ -427,10 +435,7 @@ class DeskCommands(unittest.TestCase):
             self.cmd("dispatched", first)
             self.assertEqual(self.status(), state | {"undispatched": [second]})
 
-        def reconcile():
-            self.assertEqual(self.status()["undispatched"], [second])
-
-        self.run_schedule(jumps=[], requests=[], before_arm=reconcile)
+        self.run_schedule(jumps=[], requests=[])
         self.assertEqual(self.status(), state | {"undispatched": [second]})
 
         self.advance()
@@ -1033,6 +1038,9 @@ class DeskCommands(unittest.TestCase):
         item, = self.status()["pending"]
         self.assertEqual(item["status"], 200)
         self.assert_timing(start + 5, start + 60)
+        self.run_schedule(jumps=[], requests=[])
+        self.assertTrue(self.status()["intake_armed"])
+        self.assertEqual(self.status()["pending"], [item])
         self.assertEqual(self.cmd("recover", item["id"], code=1), "empty (60-second poll)")
         self.assertEqual(self.status()["pending"], [])
         self.assert_timing(start + 5, start + 60)
@@ -1075,19 +1083,18 @@ class DeskCommands(unittest.TestCase):
         first_due, second_due = first + desk.BEAT_INTERVAL, second + desk.BEAT_INTERVAL
         grant_at = second_due + desk.SPACING
         params = {"handle": desk.HANDLE, "another": "1"}
-        self.cmd("arm")  # A previous arm must not survive scheduler startup.
+        self.cmd("arm")
 
-        def concurrent_next():
-            self.assertEqual(self.status()["wait_seconds"], 0)
-            self.cmd("next", code=2)
+        def first_response():
+            self.cmd("next", code=2)  # The scheduling lock still excludes manual calls.
             self.cmd("next", "--hard", code=2)
+            return reply({"gap": None}, retry="40")
 
         log = self.run_schedule(
-            before_arm=concurrent_next,
             jumps=[start + 15, start + 30, first_due,
                    second_due - 1, second_due, grant_at - 1, grant_at],
             requests=[
-                (start, "next", params, reply({"gap": None}, retry="40")),
+                (start, "next", params, first_response),
                 (start + 15, "next", params, reply(status=429, retry="40")),
                 (start + 30, "next", params, reply(receipt(1), retry="900")),
                 (first_due, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
