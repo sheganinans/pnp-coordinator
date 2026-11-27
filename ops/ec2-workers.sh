@@ -10,7 +10,6 @@ workers=(
     'dispatch dispatch_sweep.py watch'
     'lifecycle lifecycle_runner.py run'
     'frontier frontier.py watch'
-    'summary frontier_analyze.py watch'
     'repair repair_inbox.py watch'
     'opportunities opportunity_watch.py watch --admit --explore'
     'policy upstream_policy.py watch'

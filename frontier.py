@@ -9,21 +9,17 @@ import re
 import sqlite3
 import subprocess
 import time
-from uuid import uuid4
 
 import frontier_sources as sources
 from frontier_hub import snapshot as hub_snapshot
 from frontier_structure import STRUCTURE_SCHEMA, link_card, page as structure_page
 from brief import UUID
-from frontier_resume import DISPOSITIONS, resume as resume_frontier, review as review_alert
 from frontier_catalog import ACCEPTED_REF, build as build_catalog, git_history, query as query_catalog
 
 WORK = Path(__file__).resolve().parent / '.workdir'
 DEFAULT = WORK / 'frontier'
 POLL = 180
 CATCH_UP_POLL = 5
-WAKE_GAP = 300
-WAKE_BUDGET = 24  # Leave room below omp's 30 service notices per launch.
 ADVISORY_POLL = 600
 HUB_POLL = 600
 HUB_RESOURCES = ('map', 'graveyard', 'papers')
@@ -44,9 +40,6 @@ CREATE TABLE IF NOT EXISTS note (
     evidence TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS core_note (
     note INTEGER PRIMARY KEY REFERENCES note(id), pin TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS alert_review (
-    attempt TEXT NOT NULL, revision TEXT NOT NULL, disposition TEXT NOT NULL, reviewed INTEGER NOT NULL,
-    PRIMARY KEY (attempt, revision));
 ''' + STRUCTURE_SCHEMA
 
 
@@ -368,23 +361,6 @@ def lookup(root, view, key, cursor='', pin='', limit=8):
     raise ValueError('expected a known read-only frontier view')
 
 
-def announce(root):
-    now = int(time.time())
-    with journal(root, write=True) as db:
-        wake = get(db, 'wake')
-        if wake is None:
-            return
-        high = db.execute('SELECT coalesce(max(seq),0) FROM item WHERE current=1 AND disposition IS NULL').fetchone()[0]
-        has_new = high > wake['high']
-        if not has_new or wake['count'] >= WAKE_BUDGET or now - wake['at'] < WAKE_GAP:
-            return
-        wake.update(high=high, count=wake['count'] + 1, at=now)
-        put(db, 'wake', wake)
-    # Commit the queue before issuing this lossy wake-up, never raw PR data.
-    kind = 'budget' if wake['count'] == WAKE_BUDGET else 'wake'
-    print(f"frontier {kind} {wake['generation']} {high}", flush=True)
-
-
 def run(root, *, watch):
     with journal(root, write=True):
         pass
@@ -395,13 +371,10 @@ def run(root, *, watch):
             with journal(root) as db:
                 print(encode(summary(db)))
             return
-        with journal(root, write=True) as db:
-            put(db, 'wake', {'generation': uuid4().hex[:12], 'count': 0, 'high': 0, 'at': 0})
         print('frontier ready', flush=True)
         prior = None
         while True:
             accepted = scan(root)
-            announce(root)
             status = accepted['status']
             if status == 'catching-up' or status != prior:
                 print(f'frontier accepted {encode(accepted)}', flush=True)
@@ -415,14 +388,8 @@ def main():
                         help='override only within .workdir/verify for a separate replay')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('watch', help='supervised collector; keep proofs and desk untouched')
-    sub.add_parser('scan', help='collect once without notifying or launching a model')
+    sub.add_parser('scan', help='collect once and report source status')
     sub.add_parser('status', help='read source freshness and unreviewed count')
-    resume = sub.add_parser('resume', help='read bounded compaction state and unread saved alerts')
-    resume.add_argument('--limit', type=int, choices=range(1, 9), metavar='1..8', default=4)
-    review = sub.add_parser('alert-review', help='mark this exact saved push reviewed by Main')
-    review.add_argument('attempt')
-    review.add_argument('revision')
-    review.add_argument('disposition', choices=DISPOSITIONS)
     peek = sub.add_parser('inbox', help='read a bounded page of current unreviewed evidence')
     peek.add_argument('--limit', type=int, choices=range(1, 33), metavar='1..32', default=16)
     focus = sub.add_parser('targets', help='set the public gap IDs to prioritize; no desk reads')
@@ -486,9 +453,6 @@ def main():
                 if args.gap:
                     link_card(db, note, args.gap, args.method, args.statement_sha)
                 print(encode({'note': note}))
-        elif args.command == 'alert-review':
-            with journal(root, write=True) as db:
-                review_alert(root, db, args.attempt, args.revision, args.disposition)
         elif args.command == 'targets':
             if len(args.gaps) > 32 or any(not GAP.fullmatch(gap) or len(gap) > 160 for gap in args.gaps):
                 raise ValueError('expected at most 32 canonical public gap IDs')
@@ -507,10 +471,7 @@ def main():
                 print(encode({'state': 'standby', 'pending': 0}))
             else:
                 with journal(root) as db:
-                    if args.command == 'resume':
-                        result = resume_frontier(root, db, summary(db), args.limit)
-                    else:
-                        result = inbox(db, args.limit) if args.command == 'inbox' else summary(db)
+                    result = inbox(db, args.limit) if args.command == 'inbox' else summary(db)
                     print(encode(result))
     except BlockingIOError:
         parser.exit(1, 'frontier: a collector already owns this state\n')
