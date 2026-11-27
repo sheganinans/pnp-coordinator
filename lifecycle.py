@@ -610,14 +610,25 @@ def settled_before_push(work, job, evidence, now=None):
     """Return an untouched publication after an exact accepted path or confirmed desk not_open."""
     if job["phase"] not in ("checking", "ready"):
         return False
+    return _release_before_push(work, job, "other", evidence, now)
+
+
+def check_timed_out(work, job, evidence, now=None):
+    """Release only the exact frozen check revision that exhausted its verifier budget."""
+    if job["phase"] != "checking" or desk._observe_stop(work):
+        return False
+    return _release_before_push(work, job, "out_of_time", evidence, now)
+
+
+def _release_before_push(work, job, reason, evidence, now):
     with desk._local_writer(work) as db:
         now = _now(now)
         row = _current_job(db, work, job, now)
-        if row is None or row["commit_sha"] is not None or row["pr"] is not None:
+        if row is None or row["commit_sha"] is not None or row["pr"] is not None or desk._latched_stop(db):
             return False
-        desk._queue_release(db, row["gap"], "other", None, now)
-        db.execute("UPDATE lead_job SET phase='release',reason='other',message=? WHERE lease=?",
-                   (_diagnostic(row, evidence), row["lease"]))
+        desk._queue_release(db, row["gap"], reason, None, now)
+        db.execute("UPDATE lead_job SET phase='release',reason=?,message=? WHERE lease=?",
+                   (reason, _diagnostic(row, evidence), row["lease"]))
         if job["phase"] == "checking":
             _mark_timing(db, row, "check_finished_at", now)
         return True

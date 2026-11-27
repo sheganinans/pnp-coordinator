@@ -73,6 +73,9 @@ class Runner:
             self.settle(job, str(exc))
         except publisher.Rejected as exc:
             self.change(job, 'repair', message=str(exc)[-2000:])
+        except publisher.CheckTimedOut as exc:
+            if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
+                print(f'lifecycle check-timeout {job["gap"]} revision {job["revision"]}; release queued', flush=True)
         except publisher.PublishError as exc:
             self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE:

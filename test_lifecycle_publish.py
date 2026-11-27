@@ -86,6 +86,25 @@ class PublicationBoundaries(unittest.TestCase):
         self.assertIsNone(publish._rejection(1, 'bwrap: failed to set up namespace\n'))
         self.assertIsNone(publish._rejection(3, f'CHECKER FAULT: build crashed\n{verdict}\n'))
 
+    def test_wall_deadline_is_distinct_from_a_child_exit_124(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        stage = work / 'verify' / 'deadline'
+        sandbox = [sys.executable, '-c', 'import time; time.sleep(60)']
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', return_value=(PIN, None, None, None)),
+              patch.object(publish, '_sandbox', return_value=sandbox) as command,
+              patch.object(publish, 'CHECK_TIMEOUT', 1)):
+            with self.assertRaisesRegex(publish.CheckTimedOut, 'no verdict'):
+                publish.verify(work, candidate(), stage)
+            self.assertIn('timed out after 1s', (stage / 'check.log').read_text())
+            self.assertFalse((stage / 'publisher-ready.json').exists())
+            command.return_value = [sys.executable, '-c', 'raise SystemExit(124)']
+            with patch.object(publish, 'CHECK_TIMEOUT', 10):
+                with self.assertRaisesRegex(publish.PublishError, r'exit 124') as result:
+                    publish.verify(work, candidate(), stage)
+            self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
+
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):
         gh.return_value = {'login': publish.OWNER}

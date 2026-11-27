@@ -35,7 +35,7 @@ GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 GIT_LOCAL = 45
 GIT_FETCH = 90
 GH_TIMEOUT = 15
-CHECK_TIMEOUT = 65 * 60
+CHECK_TIMEOUT = 15 * 60
 LOG_LIMIT = 128 * 1024
 SOURCE_LIMIT = 512 * 1024
 READY_FIELDS = {'ready_at', 'base', 'gap', 'mode', 'verifier', 'path', 'git_blob', 'statement_sha256'}
@@ -52,6 +52,10 @@ class PublishError(RuntimeError):
 
 class Rejected(PublishError):
     """The pinned guards or kernel checker rejected the candidate."""
+
+
+class CheckTimedOut(PublishError):
+    """The isolated verifier exhausted its wall-clock budget without a verdict."""
 
 
 class Settled(PublishError):
@@ -171,7 +175,7 @@ def _network_env(*, github=False, ssh=False):
     return env
 
 
-def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024):
+def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124):
     # Neither arbitrary compiler output nor remote messages belong in exceptions or the journal.
     # File-backed capture bounds RAM and keeps tool arguments/parent environment out of errors.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -191,11 +195,11 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
             proc.wait()
             err.seek(0, os.SEEK_END)
             err.write(f'\n{label}: timed out after {deadline}s\n'.encode())
-            returncode = 124
+            returncode = timeout_code
         else:
             returncode = proc.returncode
         out.seek(0)
-        output = out.read(output_limit + 1)
+        output = out.read(output_limit + 1) if returncode is not None else b''
         _require(len(output) <= output_limit, f'{label}: oversized response')
         size = err.seek(0, os.SEEK_END)
         err.seek(max(0, size - LOG_LIMIT))
@@ -448,7 +452,7 @@ def verify(work, job, stage):
                 staged = time.monotonic()
                 try:
                     result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt)
+                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
@@ -458,6 +462,8 @@ def verify(work, job, stage):
         log = _safe_log(stderr, work)
         _save(log_path, log.encode())
         _save(stage / 'check.log', log.encode())
+        if code is None:
+            raise CheckTimedOut(f'isolated checker exceeded {CHECK_TIMEOUT}s; no verdict, see check.log')
         if code:
             if reason := _rejection(code, log):
                 raise Rejected(reason)

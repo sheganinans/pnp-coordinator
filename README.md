@@ -210,7 +210,7 @@ For manual submission, a cut or a same-PR repair, run `python3 desk.py check-ste
 
 ## Lease turnover
 
-A lease counts toward five until the desk confirms release or loss. Record `finish` as soon as the decision is made. [The public desk asks for at least 20 minutes of work before returning an unresolved hard step](https://pequalnp.com/join.txt). The owner explicitly chose different local turnover: once a release decision is recorded, send it without a local hold, including for unresolved hard/open work. This does not change the public desk's guidance. Use `does_not_elaborate` only when the posted statement itself fails to elaborate, not for a candidate compile failure. Main uses `queue-release` for legacy or operator-owned cases and alone may report `exhausted` with a verified program SHA-256. A finished job, checker timeout, or competing PR is not itself a release decision.
+A lease counts toward five until the desk confirms release or loss. Record `finish` as soon as the decision is made. [The public desk asks for at least 20 minutes of work before returning an unresolved hard step](https://pequalnp.com/join.txt). The owner explicitly chose different local turnover: once a release decision is recorded, send it without a local hold, including for unresolved hard/open work. This does not change the public desk's guidance. Use `does_not_elaborate` only when the posted statement itself fails to elaborate, not for a candidate compile failure. Main uses `queue-release` for legacy or operator-owned cases and alone may report `exhausted` with a verified program SHA-256. A finished job, a verifier infrastructure fault, or a competing PR is not itself a release decision.
 
 `queue-release` and `dispatched` commit locally without waiting for the HTTP lock. The scheduler sends eligible releases as soon as the transport is free, ahead of due beats and either kind of intake, at capacity or with intake disarmed. Release bypasses all timing floors, not transport serialization, owner standby or exact-generation fences. An in-flight or uncertain beat for the same lease prevents sending the release, not recording the decision; a confirmed loss clears it. `queued_releases` lists unsent decisions; `release released GAP` or `release gone GAP` confirms that the slot cleared. A release timeout moves the decision to `pending`; reconcile it rather than resending. On a confirmed throttle the lease remains held; inspect before requeuing. After restart, reconcile queued and pending items before dispatching or resuming a lead for that gap.
 
@@ -232,7 +232,7 @@ Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2
   "command": "exec python3 -u lifecycle_runner.py run",
   "pty": true,
   "ready": {"log": "^lifecycle ready", "timeout": 15},
-  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |reconcile |final_beat_)"
+  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |check-timeout |reconcile |final_beat_)"
 }
 ```
 
@@ -241,6 +241,8 @@ The runner and desk scheduler are separate; checking or pushing does not take th
 The runner uses two independent check slots by default and reserves a separate slot for serialized publication and recovery. `run --check-slots 1` is the resource-constrained mode. Each slot checks a different generation; changing the bound requires restarting only the runner after reconciling active checks and pending remote writes.
 
 For ordinary publication the worker runs the pinned upstream format/import and dependency-closure guards, then builds the exact frozen candidate in Bubblewrap. `validation: pinned-build` in readiness certifies this local preflight, not a kernel verdict on the posted statement or its axioms. GitHub runs the authoritative checker after submission. A separate local full `check.py` remains available for diagnostics and the manual cut path; it does not gate ordinary PRs.
+
+Each isolated build preflight has a 15-minute wall-clock budget. When the supervisor enforces that deadline, the runner stops that sandbox and queues `out_of_time` only for the same live frozen revision, retaining the candidate and bounded log. This is not a checker rejection and never reaches fork or PR writes; an ordinary subprocess failure remains `blocked` for Main to diagnose. Main may end an earlier verified stall after an exact release decision if no viable checked path remains. Do not wait just to exhaust the timer.
 
 The preflight requires trusted Bubblewrap with `--tmp-overlay` at `.workdir/lifecycle-bwrap/bin/bwrap` (`PNP_BWRAP` may name another trusted absolute executable), a clean compatible accepted verifier checkout, and the pinned Lean runtime. Root the installed Nix output with `nix-store --add-root "$PWD/.workdir/lifecycle-bwrap" --indirect -r /nix/store/EXACT-BUBBLEWRAP-OUTPUT`. Each sandbox sees read-only source and accepted-only Git objects, the exact frozen bytes, and the minimum posted target; it has no host home, desk ledger, receipt, credentials, or network. A verified preflight reuses the warmed verifier's `PEqualNP.Defs` outputs as a read-only backing layer. Its writes go to a private disposable overlay; neither candidate outputs nor the diagnostic artifact cache are shared. Omp proof agents themselves are same-user collaborators, **not** OS-isolated sandboxes.
 

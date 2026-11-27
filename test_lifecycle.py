@@ -274,6 +274,50 @@ class Lifecycle(unittest.TestCase):
             lifecycle.retry_check(self.work, run, 1, now=self.now)
         self.assertEqual(self.inspect(cap)["revision"], 1)
 
+    def test_checker_deadline_keeps_frozen_bytes_and_queues_exact_release(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+
+        def expire(*_):
+            self.now += publisher.CHECK_TIMEOUT
+            raise publisher.CheckTimedOut("local checker budget exhausted, no verdict")
+
+        calls.verify.side_effect = expire
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        runner.verify(self.job())
+        status = self.inspect(cap)
+        self.assertEqual((status["phase"], status["reason"], status["release"], status["pr"]),
+                         ("release", "out_of_time", "queued", None))
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "out_of_time"))
+        self.assertEqual(self.query("SELECT source FROM lead_job WHERE lease=?", lease)[0][0], SOURCE)
+        self.assertEqual(lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]["checker"],
+                         publisher.CHECK_TIMEOUT)
+        self.assertEqual(self.jobs(), [])
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+        calls.create_pr.assert_not_called()
+
+    def test_late_checker_deadline_cannot_release_a_replacement_revision(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        replacement = SOURCE + b'-- different candidate\n'
+
+        def replace_before_deadline(*_):
+            self.assertTrue(self.transition(self.job(), "repair"))
+            self.write_candidate(run, data=replacement)
+            self.submit(cap, data=replacement)
+            raise publisher.CheckTimedOut("old verifier exceeded its budget")
+
+        calls.verify.side_effect = replace_before_deadline
+        Runner(self.work, clock=lambda: self.now, publish=calls).verify(self.job())
+        job = self.job()
+        self.assertEqual((job["revision"], job["phase"], job["source"]), (2, "queued", replacement))
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+
     def test_checker_retry_replays_frozen_bytes_and_measures_new_attempt(self):
         _, _, run, cap = self.issue()
         candidate = self.write_candidate(run)
