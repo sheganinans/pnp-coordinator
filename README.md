@@ -338,7 +338,7 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
 
    If a reviewed frontier note clearly fits, pass its link at handoff; manual preparation also supports `--frontier-note ID` (up to three). Don't delay dispatch hunting for a note. `brief.py` includes older reviewed notes only if their accepted source blobs still match the run's exact pin. Nearby-proof ranking and reoffer evidence remain independent.
 
-   Use the assigned Git pin to look up current evidence. Do not mount the historical `frontier_lookup` on proof leads. For a difficult transfer question, send Main the pin, source and disputed premise for optional asynchronous review; continue the proof without waiting.
+   Use the assigned Git pin for current proof evidence. For a difficult transfer question, send Main the pin, source and disputed premise for optional asynchronous review; continue the proof without waiting.
 
    The lead owns the path to an acceptable PR: a complete candidate for the exact statement and mode, full checker and routine repairs, then publication through the scoped tool without routine approval from Main. Use applicable checked arguments and test the premise that would close the whole target. Once the existing evidence supports an unresolved disposition and no concrete, feasible route remains, give the [desk's honest reason](https://pequalnp.com/join.txt) and exact blocker and release promptly. Don't do extra searches, formalize paper-only partials, or wait for review just to reinforce the decision. Keep the evidence already obtained and its limits. For genuinely independent hard/open checks, see the [native team guidance](.omp/AGENTS.md#native-omp-teams). Keep timing policy out of proof handoffs.
 
@@ -412,7 +412,7 @@ Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS
 
 The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. They do not feed proof briefs, agent tools, notifications or decisions. Opportunities, research summarizers, scout/helper dispatch, ranking and nominations remain retired. Fresh accepted proof pins still come from `proof.sh fetch`; exact own-PR feedback and repair remain separate.
 
-Use `python3 frontier.py status` for recorded checkpoints, `history GAP` or `history '#PR'` for retained versions, and `research [PATH]` or `hub [map|graveyard|papers]` for archived publications. Absence from the archive says nothing about current upstream. `core`, `notes`, `catalog`, `commits`, and `structure` provide bounded local lookup. Keep the returned pin when paging. `frontier_lookup` remains available for deliberate operator and isolated analyst queries, with a local 1.5-second budget and no network or model request.
+Use `python3 frontier.py status` for recorded checkpoints, `history GAP` or `history '#PR'` for retained versions, and `research [PATH]` or `hub [map|graveyard|papers]` for archived publications. Absence from the archive says nothing about current upstream. `core`, `notes`, `catalog`, `commits`, and `structure` provide bounded local lookup. Keep the returned pin when paging.
 
 ### Passive collection
 
