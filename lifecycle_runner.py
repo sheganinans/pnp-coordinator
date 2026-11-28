@@ -322,6 +322,11 @@ def main():
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
     retry.add_argument('--pin', help='forward recheck of a locally ready candidate before a fork write')
+    reopen = sub.add_parser('reopen-resource-fault', help='return a pre-publication OOM to its live lead (Main only)')
+    reopen.add_argument('run', type=Path)
+    reopen.add_argument('--revision', required=True, type=int)
+    reopen.add_argument('--file', required=True, help='different candidate basename in that run’s scratch')
+    reopen.add_argument('--sha256', required=True, help='SHA-256 of the changed bytes')
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -332,6 +337,10 @@ def main():
             return
         if args.command == 'retry-check':
             print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision, pin=args.pin)))
+            return
+        if args.command == 'reopen-resource-fault':
+            print(json.dumps(lifecycle.reopen_resource_fault(
+                desk.WORK, args.run, args.revision, args.file, args.sha256)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

@@ -465,6 +465,40 @@ def retry_check(work, run, revision, now=None, *, pin=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
+def reopen_resource_fault(work, run, revision, filename, digest, now=None):
+    """Let the live lead submit changed bytes after the exact pre-publication OOM."""
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
+                 and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
+    desk.require(isinstance(digest, str) and SOURCE_SHA.fullmatch(digest), "expected a candidate SHA-256")
+    digest = digest.lower()
+    desk._guard_stop(work)
+    source = _snapshot(work, run, filename)
+    desk.require(hashlib.sha256(source).hexdigest() == digest, "replacement bytes do not match their digest")
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute(SELECT_JOB + " WHERE j.run=?", (str(run),)).fetchone()
+               if _has_table(db) else None)
+        desk.require(row is not None and _live_worker(row, now, _authorization(work)),
+                     "expected a live dispatched run without a release decision")
+        desk.require(not desk._latched_stop(db), desk._STOPPED)
+        desk.require(row["phase"] == "blocked" and row["revision"] == revision,
+                     "expected the exact blocked revision")
+        desk.require(row["ready"] is None and row["commit_sha"] is None and row["pr"] is None,
+                     "publication state exists; reconcile without reopening")
+        # This fixed diagnostic is written by the trusted runner on the typed
+        # resource error, not a Lean verdict or a publication reconciliation.
+        desk.require(row["message"] == "isolated checker exhausted its memory budget; no verdict, see check.log",
+                     "expected a trusted checker memory fault")
+        desk.require(row["source_sha"] is not None and row["source_sha"] != digest,
+                     "expected changed candidate bytes; do not replay the blocked revision")
+        desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
+                                   (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
+        db.execute("UPDATE lead_job SET phase='repair' WHERE lease=?", (row["lease"],))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
+
+
 def jobs(work, now=None):
     """List live operational jobs in candidate acceptance order (Main only)."""
     with _reader(work) as db:

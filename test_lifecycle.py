@@ -323,6 +323,34 @@ class Lifecycle(unittest.TestCase):
         calls.push.assert_not_called()
         calls.create_pr.assert_not_called()
 
+    def test_resource_reopen_checks_replacement_and_leaves_submission_to_the_lead(self):
+        lease, _, run, cap = self.issue()
+        old = self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        calls.verify.side_effect = publisher.CheckResourceFault(
+            "isolated checker exhausted its memory budget; no verdict, see check.log")
+        with redirect_stdout(StringIO()):
+            Runner(self.work, clock=lambda: self.now, publish=calls).verify(self.job())
+        replacement = SOURCE + b"-- independent narrower repair\n"
+        revised = self.write_candidate(run, replacement, name="smaller.lean")
+        digest = sha256(replacement).hexdigest()
+        with self.assertRaisesRegex(desk.DeskError, "changed candidate bytes"):
+            lifecycle.reopen_resource_fault(self.work, run, 1, old.name, sha256(SOURCE).hexdigest(), now=self.now)
+        with self.assertRaisesRegex(desk.DeskError, "replacement bytes"):
+            lifecycle.reopen_resource_fault(self.work, run, 1, revised.name, sha256(SOURCE).hexdigest(), now=self.now)
+        with self.assertRaisesRegex(desk.DeskError, "exact blocked revision"):
+            lifecycle.reopen_resource_fault(self.work, run, 2, revised.name, digest, now=self.now)
+        reopened = lifecycle.reopen_resource_fault(self.work, run, 1, revised.name, digest, now=self.now)
+        self.assertEqual((reopened["phase"], reopened["revision"]), ("repair", 1))
+        self.assertEqual(self.query("SELECT source FROM lead_job WHERE lease=?", lease)[0][0], SOURCE)
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.submit(cap)["phase"], "repair")  # Same old digest does not replay.
+        self.submit(cap, revised.name, replacement)
+        job = self.job()
+        self.assertEqual((job["phase"], job["revision"], job["source"]), ("queued", 2, replacement))
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+
     def test_late_checker_deadline_cannot_release_a_replacement_revision(self):
         _, _, run, cap = self.issue()
         self.write_candidate(run)
