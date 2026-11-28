@@ -656,6 +656,13 @@ def apply_reply(db, req, reply, received, a, now):
         ).fetchone():
             # Preserve the old review binding when recovering a historical attempt.
             db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?", (token, req["id"]))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='opportunity_intent'").fetchone():
+            if requested is not None:
+                db.execute("UPDATE opportunity_intent SET granted_lease=? WHERE request=?", (token, req["id"]))
+            else:
+                # Ordinary intake may already be in flight when the local intent is queued.
+                db.execute("UPDATE opportunity_intent SET state='superseded' "
+                           "WHERE gap=? AND state='queued'", (gap,))
         return "grant " + gap, 0 if expiry > now else 1
     if action == "beat":
         token, expiry = lease_info(body)
@@ -765,6 +772,9 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
                     db.execute("INSERT INTO intake_proof_request SELECT ?,stage FROM intake_proof_target WHERE gap=?",
                                (rid, gap))
                     db.execute("DELETE FROM intake_proof_target WHERE gap=?", (gap,))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='opportunity_intent'").fetchone():
+                    db.execute("UPDATE opportunity_intent SET state='requested', request=? "
+                               "WHERE gap=? AND state='queued'", (rid, gap))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -1123,7 +1133,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
-def _checked_intake_stage(work, gap, stage):
+def _checked_intake_stage(work, gap, stage, *, include_source=False):
     """Accept a retained publisher build of the exact previously assigned statement."""
     import lifecycle_publish as publish
 
@@ -1149,7 +1159,28 @@ def _checked_intake_stage(work, gap, stage):
     except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError,
             publish.PublishError) as exc:
         raise DeskError("could not verify the retained checked proof stage") from exc
-    return stage, metadata
+    return (stage, metadata, source) if include_source else (stage, metadata)
+
+
+def _guard_checked_admission(db, gap, metadata):
+    previous = db.execute(
+        "SELECT receipt,closed FROM lease WHERE gap=? ORDER BY expiry DESC LIMIT 1", (gap,)
+    ).fetchone()
+    require(previous is not None and previous["closed"] in REASONS
+            and previous["closed"] not in ("submitted", "reduced"),
+            "expected an exact previously released assignment")
+    original = json.loads(previous["receipt"])
+    posted = original["gap"]
+    keys = ("id", "file", "module", "statement", "imports")
+    require(not any(original.get(k) is not None for k in ("shard", "shards"))
+            and not posted.get("shard_spec") and all(posted.get(k) == metadata.get(k) for k in keys)
+            and posted.get("kind", "check") == metadata.get("kind", "check") == "check",
+            "checked stage did not match the previously assigned ordinary proof")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone():
+        require(not db.execute(
+            "SELECT 1 FROM lead_job j JOIN lease l ON l.id=j.lease WHERE l.gap=? "
+            "AND (j.commit_sha IS NOT NULL OR j.pr IS NOT NULL)", (gap,)
+        ).fetchone(), "an exact publication is already recorded")
 
 
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
@@ -1273,24 +1304,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     require(not db.execute("SELECT 1 FROM request WHERE action='next' AND gap=? AND outcome IS NULL",
                                            (args.gap,)).fetchone(), "exact unit has an unresolved request")
                     if proof:
-                        previous = db.execute(
-                            "SELECT receipt,closed FROM lease WHERE gap=? ORDER BY expiry DESC LIMIT 1", (args.gap,)
-                        ).fetchone()
-                        require(previous is not None and previous["closed"] in REASONS
-                                and previous["closed"] not in ("submitted", "reduced"),
-                                "expected an exact previously released assignment")
-                        original = json.loads(previous["receipt"])
-                        posted = original["gap"]
-                        keys = ("id", "file", "module", "statement", "imports")
-                        require(not any(original.get(k) is not None for k in ("shard", "shards"))
-                                and not posted.get("shard_spec") and all(posted.get(k) == metadata.get(k) for k in keys)
-                                and posted.get("kind", "check") == metadata.get("kind", "check") == "check",
-                                "checked stage did not match the previously assigned ordinary proof")
-                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone():
-                            require(not db.execute(
-                                "SELECT 1 FROM lead_job j JOIN lease l ON l.id=j.lease WHERE l.gap=? "
-                                "AND (j.commit_sha IS NOT NULL OR j.pr IS NOT NULL)", (args.gap,)
-                            ).fetchone(), "an exact publication is already recorded")
+                        _guard_checked_admission(db, args.gap, metadata)
                         db.execute("INSERT OR IGNORE INTO intake_proof_target VALUES(1,?,?)", (args.gap, str(stage)))
                     else:
                         db.execute("INSERT OR IGNORE INTO intake_target VALUES (1,?)", (args.gap,))
@@ -1301,6 +1315,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                             "no matching unsent exact unit; inspect status")
                     table = "intake_proof_target" if current["proof_of"] else "intake_target"
                     db.execute(f"DELETE FROM {table} WHERE id=1")
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='opportunity_intent'").fetchone():
+                        db.execute("UPDATE opportunity_intent SET state='cancelled' WHERE gap=? AND state='queued'",
+                                   (args.gap,))
                     code, message = 0, f"cancelled exact unit {args.gap}"
         elif args.command in ("dispatched", "queue-release"):
             authority(work)

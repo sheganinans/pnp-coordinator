@@ -15,6 +15,7 @@ workers=(
     'frontier frontier_collector.py watch'
     'desk-observe desk_observer.py watch-desk'
     'board-observe desk_observer.py watch-board'
+    'opportunity opportunity_controller.py watch'
 )
 
 usage() {

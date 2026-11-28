@@ -11,7 +11,8 @@ import time
 
 import desk
 import lifecycle
-from brief import add_frontier_note_argument, only_core_imports, receipt_fields
+import named_intent
+from brief import add_frontier_note_argument, fence, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
@@ -116,7 +117,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
               stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
     present = json.loads(report.read_bytes())['present']
     if not present:
-        posted, _ = receipt_fields(Path(receipt_path))
+        posted, lease = receipt_fields(Path(receipt_path))
         tree = run / 'tree'
         phases['workspace'] = timed('checkout', _checkout, base, tree, ref, posted, remaining)
         timed('attach', subprocess.run, ['bash', ROOT / 'proof.sh', 'attach'], stdout=quiet, stderr=quiet,
@@ -131,6 +132,13 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
         with (run / 'brief.md').open('wb') as out:
             timed('brief', subprocess.run, command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,),
                   check=True, timeout=remaining())
+            try:
+                transfer = named_intent.for_grant(work, posted, lease, run / 'scratch')
+            except (desk.DeskError, OSError, ValueError, sqlite3.Error):
+                transfer = ('Opportunity handoff could not be verified against this generation. '
+                            'No archived bytes are authorized; use the assignment and normal checker.')
+            if transfer:
+                out.write(('\n## Opportunity handoff\n\n' + fence(transfer) + '\n').encode())
     phases['total'] = round(time.monotonic() - started, 3)
     (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
     return ref, present

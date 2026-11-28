@@ -420,7 +420,7 @@ Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS
 
 ## Frontier knowledge
 
-The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. They do not feed proof briefs, agent tools, notifications or decisions. Opportunities, research summarizers, scout/helper dispatch, ranking and nominations remain retired. Fresh accepted proof pins still come from `proof.sh fetch`; exact own-PR feedback and repair remain separate.
+The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. Collectors never execute agents or decide work. The separate [opportunity controller](#opportunity-controller) can read accepted, advisory, and board observations; it does not consume our desk telemetry or replace exact own-PR feedback. Fresh accepted proof pins still come from `proof.sh fetch`.
 
 Use `python3 frontier.py status` for recorded checkpoints, `history GAP` or `history '#PR'` for retained versions, and `research [PATH]` or `hub [map|graveyard|papers]` for archived publications. Absence from the archive says nothing about current upstream. `core`, `notes`, `catalog`, `commits`, and `structure` provide bounded local lookup. Keep the returned pin when paging. The optional `frontier_lookup` tool provides these bounded views without network access or a model request.
 
@@ -439,6 +439,23 @@ Inspect stored data on demand. Partial or stale observations do not establish an
 Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
+
+## Opportunity controller
+
+On authorized EC2, adopt or start the one `pnp-ec2-opportunity.service` using `bash ops/ec2-workers.sh plan opportunity`. It owns **three concurrent research slots**, separate from the five leases and two checker slots. Each model job is its own native Omp session with a private transcript and no tools, MCP, plugins, or desk authority. The controller wakes on local source commits and worker completion, without a research polling interval or cooldown. Source coverage is still the passive collectors’ sampled GitHub and board coverage; it is not a webhook or a complete PR feed.
+
+Shortlist an open ordinary proof only against a new accepted donor or an exact public checker fault with an applicable donor. Board points and holder churn are not new proof evidence. Resolve the current versioned public Lean statement before research; confirm accepted donor bytes at the pinned Git ref. Pending or unlinked checker results are unknown. The worker may assess a reusable method or an independent test, never draft the exact unleased proof. An unchanged statement and materially identical evidence cannot launch a second model turn.
+
+Only the trusted controller queues a named request, in the sole desk ledger. A research recommendation can request an ordinary exact lease; the new lead gets advisory evidence only after the matching grant and statement. For a retained isolated pinned build of a prior ordinary assignment, the controller uses the same eligibility checks and `--proof-of` queue as `desk.py`. An operator may point it at a known build with `python3 opportunity_controller.py offer-checked GAP STAGE`. A proof-of grant carries the verified archive into that generation’s scratch directory only on an exact statement, mode, path and imports match. The lead submits the bytes through the existing checker and publisher. Never equate a queued intent, confirmed grant, checked candidate, or PR.
+
+On resume run `python3 opportunity_controller.py status` and check the unit PID and journal. Adopt one Main follower (async, no timeout) for actionable transitions:
+
+```sh
+exec journalctl --user -u pnp-ec2-opportunity.service --lines=0 --follow --no-pager -o cat \
+  --grep='^opportunity (ready|source-hold|session|attention|handoff|handoff-rejected|desk) '
+```
+
+Use the same regex for `notify`. The redacted projection reports source cursor, accepted pin, occupied/capped slots and correlated desk/lifecycle phases. The journal includes `session` and `finished` for utilization; give Project Lead aggregate counts and exact public PR links, never transcripts or private records. Research state, evidence, and transcripts stay in `.workdir/opportunity-events/`. A restart retains the cursor and queued decisions; interrupted model invocations and uncertain desk operations are not replayed. Stop only the controller to suspend research; cancel only a positively unsent named intent via the existing desk command. Do not delete its journal or change live lease authority to roll back.
 
 ## Upstream policy review
 
