@@ -1,6 +1,7 @@
 """Bounded public source tests. No live desk, private credentials, or network."""
 from hashlib import sha256
 import json
+from subprocess import CompletedProcess
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -103,6 +104,17 @@ class StatementTest(unittest.TestCase):
                 evidence.statement(GAP, get=lambda *args: body)
         with self.assertRaisesRegex(evidence.EvidenceUnavailable, '^public statement could not be corroborated$'):
             evidence.statement(GAP, get=lambda _ref, cap, _deadline: b'x' * (cap + 1))
+
+    def test_fetch_and_validation_failures_are_distinct_and_redacted(self):
+        cases = (
+            (CompletedProcess([], 28, b'\n000', b'transport detail'), 'statement-fetch'),
+            (CompletedProcess([], 0, b'{"unexpected":"raw upstream data"}\n200'), 'statement-validation'),
+        )
+        for response, expected in cases:
+            with self.subTest(expected=expected), patch.object(evidence.hub.subprocess, 'run', return_value=response):
+                with self.assertRaisesRegex(evidence.EvidenceUnavailable, '^public statement could not be corroborated$') as failure:
+                    evidence.statement(GAP)
+                self.assertEqual(getattr(failure.exception, 'code', None), expected)
 
 
 NUMBER = 42

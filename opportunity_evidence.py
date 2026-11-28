@@ -16,6 +16,12 @@ class EvidenceUnavailable(RuntimeError):
     """The bounded public observation was incomplete or invalid; retain unknown."""
 
 
+class _StatementUnavailable(EvidenceUnavailable):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__('public statement could not be corroborated')
+
+
 class EvidenceThrottled(EvidenceUnavailable):
     """GitHub constrained the public corroboration lane; this is not a verdict."""
 
@@ -42,7 +48,10 @@ _NOT_TYPE = re.compile(
 
 
 def _read_site(get, ref, cap, deadline, digest=None):
-    raw = get(ref, cap, deadline)
+    try:
+        raw = get(ref, cap, deadline)
+    except (hub._Invalid, OSError, ValueError, RecursionError):
+        raise _StatementUnavailable('statement-fetch') from None
     if not isinstance(raw, bytes) or not raw or len(raw) > cap:
         raise hub._Invalid()
     if digest is not None and sha256(raw).hexdigest()[:12] != digest:
@@ -122,7 +131,7 @@ def statement(gap: str, *, get=hub._fetch) -> dict | None:
             raise hub._Invalid()
         return dict(gap=gap, statement=text, statement_sha256=digest, source=hub._ORIGIN + ref)
     except (hub._Invalid, OSError, ValueError, RecursionError):
-        raise EvidenceUnavailable('public statement could not be corroborated') from None
+        raise _StatementUnavailable('statement-validation') from None
 
 
 _COMMENT_LIMIT = 50
