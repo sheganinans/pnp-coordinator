@@ -450,6 +450,8 @@ Shortlist an open ordinary proof only against a new accepted donor or an exact p
 
 Only the trusted controller queues a named request, in the sole desk ledger. A research recommendation can request an ordinary exact lease; the new lead gets advisory evidence only after the matching grant and statement. For a retained isolated pinned build of a prior ordinary assignment, the controller uses the same eligibility checks and `--proof-of` queue as `desk.py`. An operator may point it at a known build with `python3 opportunity_controller.py offer-checked GAP STAGE`. A proof-of grant carries the verified archive into that generation’s scratch directory only on an exact statement, mode, path and imports match. The lead submits the bytes through the existing checker and publisher. Never equate a queued intent, confirmed grant, checked candidate, or PR.
 
+After an empty named reply, the controller leaves the next ordinary refill to the scheduler before queuing another nomination. The sole scheduler still decides cadence and release/renewal priority.
+
 On resume run `python3 opportunity_controller.py status` and check the unit PID and journal. Adopt one Main follower (async, no timeout) for actionable transitions:
 
 ```sh

@@ -94,6 +94,32 @@ class DeskHandoff(unittest.TestCase):
         self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}))
         self.assertIsNone(self.desk.status()['intake_target'])
 
+    def test_later_research_handoff_cannot_displace_the_ordinary_refill(self):
+        self.desk.cmd('arm')
+        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}))
+        start = self.desk.now
+
+        def second():
+            return named_intent.enqueue(self.work, '8' * 64, 'L-meta-8', self.digest, {})
+
+        def named_reply():
+            self.assertFalse(second(), 'named request still in flight')
+            return reply({'gap': None})
+
+        def refill_at():
+            self.assertFalse(second(), 'named empty must yield its ordinary refill')
+            yield start + 5
+
+        def refill_reply():
+            self.assertTrue(second(), 'the scheduler has already sent the ordinary refill')
+            return reply({'gap': None})
+
+        with patch.object(desk.upstream, 'available', return_value=False):
+            self.desk.run_schedule(jumps=refill_at(), requests=[
+                (start, 'next', {'handle': desk.HANDLE, 'gap': self.gap}, named_reply),
+                (start + 5, 'next', {'handle': desk.HANDLE}, refill_reply)])
+        self.assertEqual(self.desk.status()['intake_target'], 'L-meta-8')
+
 
 class EventIntake(unittest.TestCase):
     def setUp(self):

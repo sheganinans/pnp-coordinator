@@ -67,7 +67,7 @@ def project(work, key):
 
 
 def enqueue(work, key, gap, statement, hint, *, stage=None):
-    """Returns false only when owner gates or the one existing named slot block admission."""
+    """Return false while owner gates, the named slot, or an ordinary refill blocks admission."""
     if not SHA256.fullmatch(key) or not SHA256.fullmatch(statement) or not GAP.fullmatch(gap):
         raise NotAdmissible('invalid exact evidence identity')
     if len(json.dumps(hint)) > 8192:
@@ -97,6 +97,11 @@ def enqueue(work, key, gap, statement, hint, *, stage=None):
         if db.execute('SELECT 1 FROM opportunity_intent WHERE id=?', (key,)).fetchone():
             return True
         if db.execute('SELECT gap FROM intake_target UNION ALL SELECT gap FROM intake_proof_target').fetchone():
+            return False
+        last = desk._latest_next(db)
+        # Installing a different target while the previous named request is in
+        # flight can also bury its ordinary refill if that request returns empty.
+        if last is not None and last['gap'] is not None and last['outcome'] in (None, 'empty'):
             return False
         if db.execute("SELECT 1 FROM request WHERE action='next' AND gap=? AND outcome IS NULL", (gap,)).fetchone():
             raise NotAdmissible('exact request remains unresolved')
