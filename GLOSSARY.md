@@ -38,6 +38,18 @@ Research is an activity, not a third service. Report a study's state and result 
 
 Use these names in operator summaries and new guidance. Historical receipts, CLI names, and state fields keep their original spelling.
 
+## Readiness and holds
+
+| Term | What was observed |
+|---|---|
+| **Service ready** | Name the service and the gate it passed. A running PID alone is not readiness; one service's readiness does not attest another service or any individual assignment. |
+| **Assignment prepared** | The exact lease generation has a prepared run at its recorded pin. Dispatch and worker liveness require separate evidence. |
+| **Trusted check passed** | The trusted checker passed the exact frozen revision at its named pin. This is not PR confirmation or an upstream verdict. |
+| **Eligible for `--proof-of` intake** | An exact checked artifact passed the pool's eligibility gates. It can be selected on an eligible intake turn; this does not establish a request, grant, trusted recheck, or PR. |
+| **Known blocker** | Name the first evidenced condition preventing progress, such as checker-input drift. A blocked check does not imply a proof rejection. |
+| **Held for reconciliation** | A recorded lease, launch, release, or remote-write effect is uncertain. Establish the exact outcome before acting again; an unconfirmed effect is not a failed action. |
+| **Explicit policy hold / STOP** | A named operator or trusted upstream gate is known to prevent an action. Report the gate and scope; this is not uncertainty about an attempted mutation. |
+
 ## Note types
 
 | Term | What it carries | Decision it can inform |
