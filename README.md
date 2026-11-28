@@ -452,7 +452,7 @@ On resume run `python3 opportunity_controller.py status` and check the unit PID 
 
 ```sh
 exec journalctl --user -u pnp-ec2-opportunity.service --lines=0 --follow --no-pager -o cat \
-  --grep='^opportunity (ready|source-hold|session|attention|handoff|handoff-rejected|desk) '
+  --grep='^(opportunity (ready|source-hold|session|attention|handoff|handoff-rejected|desk) |pnp-ec2-opportunity\.service: Main process exited,)'
 ```
 
 Use the same regex for `notify`. The redacted projection reports source cursor, accepted pin, occupied/capped slots and correlated desk/lifecycle phases. The journal includes `session` and `finished` for utilization; give Project Lead aggregate counts and exact public PR links, never transcripts or private records. Research state, evidence, and transcripts stay in `.workdir/opportunity-events/`. A restart retains the cursor and queued decisions; interrupted model invocations and uncertain desk operations are not replayed. Stop only the controller to suspend research; cancel only a positively unsent named intent via the existing desk command. Do not delete its journal or change live lease authority to roll back.

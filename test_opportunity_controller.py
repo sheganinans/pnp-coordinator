@@ -119,13 +119,13 @@ class EventIntake(unittest.TestCase):
         return subprocess.check_output(['git', '-C', self.tree, '-c', 'user.name=Fixture',
                 '-c', 'user.email=fixture@example.org', *args], text=True)
 
-    def board(self, points):
+    def board(self, points, gap='L-meta-1'):
         raw = json.dumps({'updated_at': '2026-11-28T01:00:00Z', 'open_gaps': 1, 'gaps': [
-            {'id': 'L-meta-1', 'kind': 'prove', 'level': 'hard', 'title': 'Monotone cofactor bound',
+            {'id': gap, 'kind': 'prove', 'level': 'hard', 'title': 'Monotone cofactor bound',
              'points': points, 'held': points % 2}]}).encode()
         capture_board(self.collection, lambda: raw)
 
-    def test_board_metadata_does_not_relaunch_unchanged_accepted_transfer(self):
+    def test_new_opening_uses_accepted_donor_but_holder_or_points_changes_do_not_relaunch(self):
         self.assertTrue(feed.sync(self.db, self.collection))
         self.board(2)
         self.assertTrue(feed.sync(self.db, self.collection))
@@ -151,6 +151,10 @@ class EventIntake(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT count(*) FROM observation').fetchone()[0], 1)
         donors = feed.donors(self.db_path, self.collection / 'main.git', pin, 'L-meta-1', 'Monotone.cofactor 42')
         self.assertEqual([d['blob'] for d in donors], [blob])
+        self.board(3, gap='L-meta-3')
+        self.assertTrue(feed.sync(self.db, self.collection))
+        self.assertEqual([tuple(row) for row in self.db.execute('SELECT gap,pin FROM observation ORDER BY id')],
+                         [('L-meta-1', pin), ('L-meta-3', pin)])
 
 
 class SlotDispatch(unittest.TestCase):

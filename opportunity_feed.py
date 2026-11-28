@@ -141,6 +141,7 @@ def _propose_transfers(db, pin, changed, additions, old_open):
     donors = [(row['path'], row['blob'], _words(row['signature']))
               for row in db.execute('SELECT path,blob,signature FROM donor')]
     for gap, title in additions.items():
+        tokens = _words(title)
         score, path, blob = max(((len(words & tokens), path, blob) for path, blob, words in donors
                                  if path != 'lean/PEqualNP/Outside/' + gap.replace('-', '_') + '.lean'),
                                 default=(0, '', ''))
