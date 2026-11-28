@@ -40,6 +40,15 @@ IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE, IN_DELETE, IN_Q_OVERFLOW = (2
 WATCH_FILES = {'frontier.sqlite3', 'state.sqlite3', 'research.sqlite3', 'opportunity-session.json'}
 SESSION = re.compile(r'[a-zA-Z0-9_.-]{1,100}')
 STOP_READ_BUSY = 'desk-stop-read-busy'
+POOL_READ_BUSY = 'desk-projection-read-deferred'
+DESK_READ_HOLDS = (STOP_READ_BUSY, POOL_READ_BUSY)
+
+
+def _desk_read_blocked(exc):
+    code = getattr(exc, 'sqlite_errorcode', 0)
+    # In DELETE journal mode a read-only connection must let the writer
+    # perform hot rollback. Never follow it into a read-write connection.
+    return code == sqlite3.SQLITE_READONLY_ROLLBACK or (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def connect(path):
@@ -398,8 +407,7 @@ class Controller:
         except desk._UpstreamStopped:
             stopped = True
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
-            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not _desk_read_blocked(exc):
                 raise
             # No checked-pool offer, new study, or completion routing until
             # the trusted STOP guard can run. Keep existing futures intact.
@@ -416,7 +424,12 @@ class Controller:
             self.github_reported = backoff
             if backoff is not None:
                 emit('github-backoff', retry_at=backoff or None)
-        self._project()
+        try:
+            self._project()
+        except sqlite3.OperationalError as exc:
+            if not _desk_read_blocked(exc):
+                raise
+            return POOL_READ_BUSY
         if source_current and not stopped:
             self._fill()
             self._offer_checked()
@@ -462,13 +475,13 @@ def watch(db, database, work, collection, directory):
                     pool_ready = sources == 'current' and bool(board) and board == feed.setting(db, 'checked_board')
                     if (sources, pool_ready) != previous:
                         fcntl.flock(gate_stream, fcntl.LOCK_EX if pool_ready else fcntl.LOCK_UN)
-                        problem = {'problem': STOP_READ_BUSY} if sources == STOP_READ_BUSY else {}
+                        problem = {'problem': sources} if sources in DESK_READ_HOLDS else {}
                         emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
                              **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')}, **problem)
                         previous = sources, pool_ready
                     due = [t for t in (github_wait(db, time.time()), nomination.next_expiry(db)) if t]
-                    if sources == STOP_READ_BUSY:
-                        # Releasing a SQLite read lock need not emit an inotify event.
+                    if sources in DESK_READ_HOLDS:
+                        # Lock release or hot rollback may not produce a matching journal event.
                         due.append(time.time() + 1)
                     wake.wait(min(due) if due else None)
         finally:

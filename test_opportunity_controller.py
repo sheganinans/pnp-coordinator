@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -278,6 +279,35 @@ class SlotDispatch(unittest.TestCase):
                 self.assertEqual(ctl.step(), 'held')
                 self.assertTrue(ctl.cancel.is_set())
                 self.assertEqual(db.execute('SELECT count(*) FROM research').fetchone()[0], 0)
+
+    def test_checked_pool_projection_defers_a_real_hot_desk_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'desk').mkdir()
+            state = work / 'desk' / 'state.sqlite3'
+            path = work / 'research.sqlite3'
+            with controller.connect(state) as writer, writer:
+                writer.execute('CREATE TABLE scratch(blob BLOB)')
+                writer.executemany('INSERT INTO scratch VALUES (zeroblob(4096))', [()] * 32)
+            with controller.connect(path) as db:
+                db.executescript(controller.SCHEMA)
+                ctl = controller.Controller(db, path, work, work, work, None, None)
+
+                def orphaned_write(*_args, **_kwargs):
+                    subprocess.run([sys.executable, '-c',
+                        "import os,sqlite3,sys\n"
+                        "c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA cache_size=2')\n"
+                        "c.execute('BEGIN IMMEDIATE'); c.execute('UPDATE scratch SET blob=?', (b'x'*4096,))\n"
+                        "os._exit(0)", str(state)], check=True)
+                    return True
+
+                with patch.object(feed, 'sync', side_effect=orphaned_write):
+                    self.assertEqual(ctl.step(), 'desk-projection-read-deferred')
+                with controller.connect(state) as writer:
+                    self.assertEqual(writer.execute(
+                        'SELECT count(*) FROM scratch WHERE blob=zeroblob(4096)').fetchone()[0], 32)
+                with patch.object(feed, 'sync', return_value=False):
+                    self.assertEqual(ctl.step(), 'held')
 
     def test_failed_statement_screen_reports_only_redacted_transport_facts(self):
         with tempfile.TemporaryDirectory() as tmp:

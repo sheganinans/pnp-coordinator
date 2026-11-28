@@ -1379,8 +1379,15 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
         return code
     except (DeskError, _UpstreamStopped) as exc:
         print(exc, file=sys.stderr)
-    except (ValueError, OSError, sqlite3.Error, RecursionError):
-        print("invalid private file or state I/O failure; inspect status before acting", file=sys.stderr)
+    except (ValueError, OSError, sqlite3.Error, RecursionError) as exc:
+        detail = ""
+        if isinstance(exc, sqlite3.Error):
+            name = getattr(exc, "sqlite_errorname", "")
+            if isinstance(name, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]{1,48}", name):
+                detail = f"{name}; "
+        elif isinstance(exc, OSError) and type(exc.errno) is int:
+            detail = f"errno={exc.errno}; "
+        print(f"invalid private file or state I/O failure; {detail}inspect status before acting", file=sys.stderr)
     return 2
 
 

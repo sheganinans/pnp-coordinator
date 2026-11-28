@@ -7,6 +7,7 @@ import io
 from hashlib import sha1, sha256
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,14 @@ class DeskCommands(unittest.TestCase):
 
     def status(self):
         return json.loads(self.cmd("status"))
+
+    def test_scheduler_reports_sqlite_class_without_untrusted_error_text(self):
+        failure = sqlite3.OperationalError("private filename and raw response")
+        failure.sqlite_errorname = "SQLITE_READONLY_ROLLBACK"
+        with patch.object(desk, "_schedule", side_effect=failure), redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(desk.main(["schedule"], work=self.work, transport=self.fail), 2)
+        self.assertIn("SQLITE_READONLY_ROLLBACK", stderr.getvalue())
+        self.assertNotIn(str(failure), stderr.getvalue())
 
     def advance(self):
         self.now = max(self.now, self.status()["not_before"])
