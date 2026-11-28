@@ -503,11 +503,11 @@ def brief(args):
             "or a certificate shard with its rejoin. Weigh whole-check time and memory against rewrite cost. "
             "Do not profile by default or duplicate a full build. Cost alone is not evidence against the "
             "statement or a reason to withhold a complete eligible candidate.",
-            "If an exploratory run is likely to hit its limit, first use the smallest representative case "
-            "that exercises the same bottleneck. Set a short bound and a decision-changing checkpoint, such "
-            "as a checked helper, a shard that checks and rejoins, or a useful counterexample. If it misses "
-            "the checkpoint, change the premise or method rather than repeating the full-scale run. A small "
-            "pass is not a full proof or runtime estimate. This is not a prerequisite for submission.",
+            "Use the least work needed to complete the exact task. Take the cheaper direct route and reuse "
+            "existing evidence when it settles the next decision. If a full exploratory run is likely to stall, "
+            "substitute a short check of the same bottleneck only if it costs less and can change the next step. "
+            "Otherwise skip it. A small result does not establish full-case feasibility. Do not add a probe "
+            "or delay submission of a complete candidate.",
             "Submit a complete candidate promptly. At closeout, give the first evidenced blocker and a concrete "
             "next check that changes a premise, or why none is viable. Keep the exact checked components and name "
             "the unclosed obligation; if kernel replay or rejoin is the blocker, prefer a small end-to-end check "

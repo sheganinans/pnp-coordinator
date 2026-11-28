@@ -120,7 +120,7 @@ If an observed Lean limit warrants it, upstream permits `set_option <name> <numb
 
 Prefer a cheaper equivalent proof of the exact posted statement when a scoped diagnostic identifies repeated search, simplification, or replay. Consider a pinned lemma, a helper proved once, or a certificate shard with its rejoin. Weigh end-to-end time and memory against rewrite cost; do not default to profiling or duplicate builds. If no viable cheaper route remains, preserve the checked components and use the existing handoff. Cost informs route choice, not validity or eligibility: submit complete candidates promptly. The trusted wall budget is unchanged.
 
-When an exploratory run is likely to hit its limit, use the smallest representative case that exercises the same bottleneck. Set a short bound and a result that changes the next decision: a helper checks, a shard checks and rejoins, or a useful counterexample appears. If the check misses that checkpoint, change the premise or method rather than repeating the full case. A small pass does not establish full-case correctness or runtime. This diagnostic is optional; submit complete candidates promptly.
+Use the least work that completes the exact task. Take the direct route if it is cheaper, and reuse existing evidence if it already settles the next decision. For an exploratory full run likely to stall, substitute a short representative check of the same bottleneck only when it is cheaper and could change the next step. Otherwise skip it. A small result does not establish full-case feasibility. Do not add a probe or delay submission of a complete candidate.
 
 ### Shared search tools
 
