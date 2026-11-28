@@ -132,6 +132,32 @@ class LeanBudgetTests(WorkFixture):
                 drain.assert_called_once()
                 self.assertEqual(report['returncode'], -9)
 
+    def test_slow_drain_preserves_kernel_oom_evidence_but_remains_infrastructure_error(self):
+        events = {'oom': 0, 'oom_kill': 6, 'oom_group_kill': 1}
+        (self.work / 'memory.events').write_text(''.join(f'{k} {v}\n' for k, v in events.items()))
+        peak = self.work / 'memory.peak'
+        (self.work / 'memory.swap.peak').write_text('1024\n')
+        for counters_survive in (True, False):
+            with self.subTest(counters_survive=counters_survive):
+                peak.write_text('4096\n')
+
+                def slow_drain(*_args):
+                    if not counters_survive:
+                        peak.unlink()
+                    raise lean_budget.BudgetError('failed to drain the Lean build cgroup')
+
+                with (
+                    patch.object(lean_budget, '_stop_reason', return_value=None),
+                    patch.object(lean_budget, '_spawn', return_value=(42, None)),
+                    patch.object(lean_budget, '_reap', return_value=None),
+                    patch.object(lean_budget, '_drain', side_effect=slow_drain),
+                    self.assertRaisesRegex(lean_budget.BudgetError, 'failed to drain the Lean build cgroup'),
+                ):
+                    report = {'returncode': None, 'memory_peak_bytes': None}
+                    lean_budget._watch(self.work, None, None, {'deadline': None}, lambda: None, report)
+                self.assertEqual(report['memory_events'], events)
+                self.assertEqual(report['memory_peak_bytes'], 4096 if counters_survive else None)
+
     def test_only_kernel_kills_are_oom_faults(self):
         for name in ('memory.peak', 'memory.swap.peak'):
             (self.work / name).write_text('1234\n')

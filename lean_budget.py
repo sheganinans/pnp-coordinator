@@ -1,6 +1,6 @@
 """Account for optional Lean build budgets in delegated systemd user scopes."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import datetime as dt
 import json
 import os
@@ -260,7 +260,9 @@ def _watch(build, control, lock_fd, plan, cancelled, report):
             pid, errors = _spawn(build, control, lock_fd, plan)
             while True:
                 report['returncode'] = _reap(pid)
-                if _oom(_memory_events(build)):
+                events = _memory_events(build)
+                if _oom(events):
+                    report['memory_events'] = events
                     outcome = 'oom'
                 else:
                     outcome = _stop_reason(control, deadline, cancelled)
@@ -273,7 +275,14 @@ def _watch(build, control, lock_fd, plan, cancelled, report):
     except (OSError, ValueError, BudgetError) as e:
         failure = e
     try:
-        report['returncode'] = _drain(build, pid, report['returncode'])
+        try:
+            report['returncode'] = _drain(build, pid, report['returncode'])
+        except (OSError, ValueError, BudgetError):
+            # Preserve what the kernel already reported without accepting an
+            # undrained process group or replacing the original cleanup fault.
+            with suppress(OSError, ValueError, BudgetError):
+                report.update(_measure(build))
+            raise
         report.update(_measure(build))
         if _oom(report['memory_events']):
             return 'oom'  # Kernel evidence takes precedence over exit status, timeout, and exec errors.
@@ -300,7 +309,7 @@ def _supervise(request_fd, control_fd, unit, lock_fd):
     with socket.socket(fileno=control_fd) as control, _signals() as cancelled:
         with os.fdopen(request_fd, encoding='utf-8') as f:
             plan = json.load(f)
-        report = _report(plan)
+        report = {**_report(plan), 'scope': unit}
         try:
             control.sendall(b'R')  # Startup acknowledgment, not an admission to run.
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
