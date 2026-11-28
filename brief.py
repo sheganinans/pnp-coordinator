@@ -498,10 +498,15 @@ def brief(args):
             "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
             "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
             "the chance the next check will close the proof, not with tool use or time spent.",
-            "Submit a complete candidate promptly. If no concrete route remains, finish with the honest desk "
-            "reason and exact blocker before nonessential work. Record what was checked and its limits; a "
-            "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
-            "not merely because a competing PR is open.",
+            "Submit a complete candidate promptly. At closeout, give the first evidenced blocker and a concrete "
+            "next check that changes a premise, or why none is viable. Keep the exact checked components and name "
+            "the unclosed obligation; if kernel replay or rejoin is the blocker, prefer a small end-to-end check "
+            "to a larger trace. A timeout, UNKNOWN, or a restricted exclusion not covering the claim does not "
+            "justify `statement_seems_false`; use it only with affirmative evidence against the exact statement.",
+            "Record a supported ordinary release promptly. For an early voluntary `out_of_time` on a still-live "
+            "assignment, hand off to Proof Ops instead of calling `finish`. Continue a safe useful step if "
+            "available; otherwise preserve the evidence and stop. Do not idle for a reply or run a probe just "
+            "for the handoff. Stop on lease loss or confirmed settlement, not merely on a competing PR.",
         ])
     if args.evidence:
         with args.evidence.open("rb") as src:
