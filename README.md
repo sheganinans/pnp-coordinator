@@ -432,6 +432,8 @@ Proof briefs may reuse an existing reviewed card only when its exact statement a
 
 The native host sends exact reviewed cards not already in the brief directly to the running proof lead. It checks the posted gap and statement digest, accepted source bytes and model at the run's pin, the live undisposed lease, and the exact local job. It neither starts nor resumes leads, wakes Main for a match, nor waits for an acknowledgment. `proof-hint` in the native event journal records the delivered card ID and run; a delivery fault does not delay dispatch. Non-exact cards are not pushed.
 
+Hint selection briefly retries only known contention reading the desk snapshot; it never retries a delivery or writes the ledger. A sustained lock or other selector failure still reports a `proof-hint` fault, independently of dispatch.
+
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
 
 ## Upstream policy review

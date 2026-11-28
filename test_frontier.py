@@ -280,7 +280,10 @@ class FrontierReplay(unittest.TestCase):
         with desk._local_writer(work) as db:
             claim = native_dispatch._claim(db, str(run), reserved['attempt'], session)
             native_dispatch._record(db, work, claim, 'proof-job-102', 'proof-agent-102', now, None)
-        [result] = collect()
+        with desk._journal(work / 'desk') as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            with patch.object(proof_hints.time, 'sleep', side_effect=lambda _: writer.rollback()):
+                [result] = collect()
         self.assertEqual((result['run'], result['job'], result['agent']),
                          (str(run), 'proof-job-102', 'proof-agent-102'))
         [hint] = result['hints']

@@ -31,6 +31,20 @@ def _running(work, session, now):
         return {row['attempt']: row for row in rows if lifecycle._live_worker(row, now, retired)}
 
 
+def _snapshot(work, session, clock):
+    # A grant or dispatch commit can overlap these optional, read-only scans.
+    # Reopen the read snapshot so the writer can finish a hot rollback.
+    for attempt in range(4):
+        try:
+            return _running(work, session, clock())
+        except sqlite3.OperationalError as exc:
+            code = exc.sqlite_errorcode
+            if (attempt == 3 or (code != sqlite3.SQLITE_READONLY_ROLLBACK
+                                 and (code & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))):
+                raise
+            time.sleep(0.05)
+
+
 def _hints(work, row):
     gap, secret = brief._receipt_fields(lifecycle._posted(row))
     if not brief._allows_automatic_cards(gap):
@@ -68,7 +82,7 @@ def _hints(work, row):
 
 def collect(work, session, *, clock=time.time):
     selected = {}
-    for attempt, row in _running(work, session, clock()).items():
+    for attempt, row in _snapshot(work, session, clock).items():
         try:
             hints = _hints(work, row)
         except (OSError, ValueError, subprocess.SubprocessError, desk.DeskError):
@@ -80,7 +94,7 @@ def collect(work, session, *, clock=time.time):
     # Recheck exact generation after local Git reads. Omp checks the process-local job before delivery.
     return [dict(run=row['run'], attempt=attempt, job=row['job'], agent=row['agent'],
                  expiry=row['expiry'], hints=selected[attempt])
-            for attempt, row in _running(work, session, clock()).items() if attempt in selected]
+            for attempt, row in _snapshot(work, session, clock).items() if attempt in selected]
 
 
 if __name__ == '__main__':
