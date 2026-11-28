@@ -640,6 +640,52 @@ class DeskCommands(unittest.TestCase):
         self.assertIn("named next L-meta-7: empty (60-second poll)", log)
         self.assertIsNone(self.status()["intake_target"])
 
+    def test_filtered_value_requests_a_template_once_and_ordinary_does_not_opt_in(self):
+        self.cmd("arm")
+        self.cmd("next", "--level", "solid", "--kind", "cut")
+        self.cmd("cancel-next")
+        self.cmd("next", "--level", "hard", "--kind", "value")
+        self.cmd("next", "--unit", "L-meta-7", code=2)
+        start, params = self.now, {"handle": desk.HANDLE}
+        data = receipt(7)
+        data.pop("shard")
+        data.pop("shards")
+        data["gap"] = {"id": "L-meta-7", "kind": "value", "imports": [],
+                       "template": "(Nat.succ @@VALUE@@) > 0", "value_holes": 1, "value_max": 22,
+                       "file_form": "lean/PEqualNP/Outside/V_meta_7__k<k>.lean"}
+
+        def checkpoints():
+            state = self.status()
+            self.assertEqual(state["undispatched"], ["L-meta-7"])
+            self.assertEqual(state["last_intake"]["selection"]["kind"], "value")
+            self.assertIsNone(state["intake_choice"])
+            yield start + 15
+
+        self.run_schedule(ordinary_only=False, jumps=checkpoints(), requests=[
+            (start, "next", params | {"level": "hard", "kind": "value", "value": "1"}, reply(data)),
+            (start + 15, "next", params | {"another": "1"}, reply({"gap": None})),
+        ])
+
+    def test_filtered_transport_timeout_requires_reconciliation_not_ordinary_quarantine(self):
+        self.cmd("arm")
+        self.cmd("next", "--kind", "search")
+        start = self.now
+        self.run_schedule(jumps=[start + desk.REQUEST_TIMEOUT], requests=[
+            (start, "next", {"handle": desk.HANDLE, "kind": "search"}, TimeoutError()),
+        ])
+        state = self.status()
+        pending, = state["pending"]
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertIsNone(state["intake_choice"])
+        self.cmd("quarantine-next", pending["id"], code=2)
+
+    def test_proof_of_refuses_an_unchecked_previous_assignment(self):
+        self.cmd("arm")
+        gap = self.acquire(7)
+        self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}))
+        self.cmd("next", "--proof-of", gap, code=2)
+        self.assertIsNone(self.status()["intake_choice"])
+
     def test_targeted_timeout_cannot_be_resubmitted_and_recovers_exact_grant(self):
         self.cmd("arm")
         self.cmd("queue-unit", "L-meta-7")
@@ -658,7 +704,7 @@ class DeskCommands(unittest.TestCase):
         self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, status=200, body=receipt(7)))
         self.assertEqual(self.status()["undispatched"], ["L-meta-7"])
 
-    def test_target_can_be_cancelled_or_satisfied_by_ordinary_intake_under_quarantine(self):
+    def test_isolated_ordinary_timeout_does_not_prevent_one_exact_request(self):
         self.cmd("arm")
         self.cmd("queue-unit", "L-meta-8")
         self.cmd("cancel-unit", "L-meta-8")
@@ -671,12 +717,22 @@ class DeskCommands(unittest.TestCase):
 
         self.run_schedule(jumps=checkpoints(), requests=[
             (start, "next", params, TimeoutError()),
-            (start + 15, "next", params | {"another": "1"}, reply(receipt(7))),
+            (start + 15, "next", params | {"another": "1", "gap": "L-meta-7"}, reply(receipt(7))),
         ])
         state = self.status()
         self.assertTrue(state["quarantined_intake"])
         self.assertIsNone(state["intake_target"])
         self.assertEqual(state["undispatched"], ["L-meta-7"])
+
+    def test_exact_target_is_not_reissued_past_its_own_isolated_request(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        state = self.status()
+        state["pending"] = [{"id": "isolated", "gap": "L-meta-7"}]
+        state["fenced_releases"] = ["isolated"]
+        plan = desk._schedule_plan(state, self.now)
+        self.assertIsNone(plan.action.unit)
+        self.assertTrue(plan.action.ordinary_only)
 
     def test_schedule_ignores_unsent_legacy_nomination_without_mutating_history(self):
         start = self.now

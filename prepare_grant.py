@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 
+import checked_publication
 import desk
 import lifecycle
 from brief import add_frontier_note_argument, only_core_imports, receipt_fields
@@ -78,8 +79,9 @@ def _checkout(base, tree, ref, gap, remaining):
     quiet = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'check': True}
     subprocess.run([*args, tree, ref], timeout=remaining(), **quiet)
     if sparse:
+        path = gap.get('file')
+        patterns = '/*\n!/lean/PEqualNP/Outside/*\n' + (f'/{path}\n' if path else '')
         git = ['git', '-C', tree]
-        patterns = f"/*\n!/lean/PEqualNP/Outside/*\n/{gap['file']}\n"
         subprocess.run([*git, 'sparse-checkout', 'set', '--no-cone', '--stdin'],
                        input=patterns.encode(), timeout=remaining(), **quiet)
         subprocess.run([*git, 'read-tree', '-m', '-u', ref], timeout=remaining(), **quiet)
@@ -137,7 +139,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
 
 
 def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=WORK, clock=time.time):
-    """Prepare under the caller's ownership lock; watcher calls require armed intake."""
+    """Prepare one validated grant (including uninstantiated value rows) under the ownership lock."""
     if not desk.valid_gap(gap):
         raise ValueError('invalid gap ID')
     token, receipt_data = _current_receipt(work, gap, expected_lease, clock)
@@ -169,11 +171,21 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
         result = {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
         if not present:
             _guard_stop(work)
+            if retained := checked_publication.reusable_candidate(work, token, json.loads(receipt_data)):
+                job, filename = retained
+                with (run / 'scratch' / filename).open('xb') as source:
+                    source.write(job['source'])
+                selection = '' if job.get('value') is None else f" with `value={job['value']}`"
+                with (run / 'brief.md').open('a') as brief:
+                    brief.write(f"\n## Previously checked candidate\n\n`scratch/{filename}` matches this exact mode "
+                                f"and statement. Frozen SHA-256 `{job['source_sha']}`; checked base `{job['base']}`. "
+                                f"Revalidate against the new pin and submit those bytes{selection} if still applicable.\n")
             # In production, let issue sample wall time under its write transaction.
             lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock())
             result['completion'] = True
             try:
-                prepare_frontier_grant(work / 'frontier', posted, ref, token)
+                if posted.get('kind') != 'value':
+                    prepare_frontier_grant(work / 'frontier', posted, ref, token)
             except (OSError, ValueError):
                 pass  # Optional; neither lease nor readiness state.
     except Ineligible:

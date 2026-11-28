@@ -11,6 +11,8 @@ import subprocess
 import time
 
 import desk
+from brief import _receipt_fields
+from proof_modes import candidate, module_of, search_assignment, value_candidate
 
 
 MAX_SOURCE = 512 * 1024
@@ -35,6 +37,34 @@ CREATE TABLE IF NOT EXISTS lead_job (
     submitted_at REAL, source BLOB, source_sha TEXT, ready TEXT,
     commit_sha TEXT, pr INTEGER, message TEXT)
 """
+
+ACTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_action (
+    lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
+    cut INTEGER, value INTEGER, PRIMARY KEY(lease,revision)) WITHOUT ROWID
+"""
+
+EXHAUSTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_exhaustion (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease), program BLOB NOT NULL,
+    program_sha TEXT NOT NULL) WITHOUT ROWID
+"""
+
+
+def _selectors(db, row):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_action'").fetchone():
+        action = db.execute("SELECT cut,value FROM lead_action WHERE lease=? AND revision=?",
+                            (row["lease"], row["revision"])).fetchone()
+        if action is not None:
+            return dict(action)
+    return {"cut": None, "value": None}
+
+
+def _record_selectors(db, lease, revision, cut, value):
+    if cut is not None or value is not None:
+        db.execute(ACTION_SCHEMA)
+        db.execute("INSERT INTO lead_action(lease,revision,cut,value) VALUES(?,?,?,?)",
+                   (lease, revision, cut, value))
 
 TIMING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_timing (
@@ -340,39 +370,85 @@ def inventory(work, now=None):
         return result
 
 
-def finish(work, capability, reason, evidence, now=None):
-    """Record an unresolved disposition and queue it without a network lock."""
+def _finish_row(work, db, cap_hash, reason, evidence, digest, now):
+    row = _known(db, cap_hash)
+    if row["phase"] == "release":
+        desk.require((row["reason"], row["evidence"]) == (reason, evidence),
+                     "different release decision already accepted")
+        if reason == "exhausted":
+            stored = db.execute("SELECT program_sha FROM lead_exhaustion WHERE lease=?",
+                                (row["lease"],)).fetchone()
+            desk.require(stored is not None and stored[0] == digest, "different search program already accepted")
+        return row
+    desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
+    desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
+    if reason == "exhausted":
+        desk.require(search_assignment(_posted(row)) is not None, "exhausted is only for an assigned search range")
+    return row
+
+
+def finish(work, capability, reason, evidence, now=None, *, filename=None, sha256=None):
+    """Queue an unresolved release, or freeze exact assigned search program bytes for exhaustion."""
     cap_hash = _cap_hash(capability)
-    desk.require(isinstance(reason, str) and reason in UNRESOLVED, "expected an unresolved release reason")
+    desk.require(isinstance(reason, str) and reason in UNRESOLVED | {"exhausted"},
+                 "expected an unresolved release reason or assigned search exhaustion")
     desk.require(isinstance(evidence, str) and len(evidence) <= MAX_EVIDENCE and evidence.strip()
                  and "\0" not in evidence and len(evidence.encode("utf-8")) <= MAX_EVIDENCE,
                  "expected short nonempty release evidence")
+    digest = program = None
+    if reason == "exhausted":
+        digest = _scratch_digest(filename, sha256)
+        with _reader(work) as db:
+            current = _now(now)
+            row = _finish_row(work, db, cap_hash, reason, evidence, digest, current)
+            if row["phase"] == "release":
+                return _status(row, current)
+        program = _snapshot(work, row["run"], filename)
+        desk.require(hashlib.sha256(program).hexdigest() == digest, "search program bytes do not match the supplied SHA-256")
+        desk._guard_stop(work)
+    else:
+        desk.require(filename is None and sha256 is None, "only exhausted accepts an assigned search program")
     with desk._local_writer(work) as db:
-        row = _known(db, cap_hash)
-        now = _now(now)
+        current = _now(now)
+        row = _finish_row(work, db, cap_hash, reason, evidence, digest, current)
         if row["phase"] == "release":
-            desk.require((row["reason"], row["evidence"]) == (reason, evidence),
-                         "different release decision already accepted")
-            return _status(row, now)
-        desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
-        desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
-        # _queue_release looks up by gap. The exact, live generation was
-        # verified above in this same write transaction, so it cannot rebind.
-        desk._queue_release(db, row["gap"], reason, None, now)
+            return _status(row, current)
+        if reason == "exhausted":
+            desk.require(not desk._latched_stop(db), desk._STOPPED)
+            db.execute(EXHAUSTION_SCHEMA)
+            db.execute("INSERT INTO lead_exhaustion(lease,program,program_sha) VALUES(?,?,?)",
+                       (row["lease"], program, digest))
+        # Same write transaction: the gap lookup cannot rebind a later generation.
+        desk._queue_release(db, row["gap"], reason, digest, current)
         db.execute("UPDATE lead_job SET phase='release',reason=?,evidence=? WHERE lease=?",
                    (reason, evidence, row["lease"]))
-        return _status(_known(db, cap_hash), now)
+        return _status(_known(db, cap_hash), current)
 
 
-def _candidate_row(work, db, cap_hash, digest, now):
+def choose_value(work, capability, value, now=None):
+    """Return only the exact selected value theorem for the live, dispatched grant."""
+    cap_hash = _cap_hash(capability)
+    desk._guard_stop(work)
+    with _reader(work) as db:
+        row = _known(db, cap_hash)
+        desk.require(_live_worker(row, _now(now), _authorization(work)), "completion lease is not live or has a release decision")
+        path, statement = value_candidate(_posted(row)["gap"], value)
+        desk.require(row["lease"] not in statement and capability not in statement,
+                     "selected statement contains a private identifier")
+    return {"value": value, "path": path, "filename": Path(path).name, "module": module_of(path), "statement": statement}
+
+
+def _candidate_row(work, db, cap_hash, digest, now, *, cut, value):
     row = _known(db, cap_hash)
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
-    gap = receipt["gap"]
-    desk.require(gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
-                 and receipt.get("shard") is None and receipt.get("shards") is None,
-                 "candidate submission is only for ordinary check/refute grants")
-    accepted = row["source_sha"] == digest and row["phase"] != "release"
+    _receipt_fields(receipt)
+    try:
+        candidate(receipt, cut=cut, value=value)
+    except ValueError as exc:
+        raise desk.DeskError(str(exc)) from None
+    accepted = (row["source_sha"] == digest and row["phase"] != "release"
+                and _selectors(db, row) == {"cut": cut, "value": value})
     desk.require(accepted or row["phase"] in LEAD_PHASES, "completion is not accepting a new candidate revision")
     return row, accepted
 
@@ -383,34 +459,41 @@ def _snapshot(work, run, filename):
                 filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=scratch), "rb") as f:
             info = os.fstat(f.fileno())
             desk.require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o111 and info.st_size <= MAX_SOURCE,
-                         "expected a non-executable regular candidate of at most 512 KiB")
+                         "expected a non-executable regular file of at most 512 KiB")
             source = f.read(MAX_SOURCE + 1)
     except (OSError, UnicodeError):
-        raise desk.DeskError("could not open a regular candidate in the assigned scratch directory") from None
-    desk.require(len(source) <= MAX_SOURCE, "candidate exceeds 512 KiB")
+        raise desk.DeskError("could not open a regular file in the assigned scratch directory") from None
+    desk.require(0 < len(source) <= MAX_SOURCE, "candidate or program must contain 1 to 524288 bytes")
     return source
 
 
-def submit(work, capability, filename, sha256, now=None):
-    """Snapshot a scratch candidate, then commit exactly those bytes as a new revision."""
-    cap_hash = _cap_hash(capability)
+def _scratch_digest(filename, sha256):
     desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
-                 and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
-    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected a candidate SHA-256")
-    digest = sha256.lower()
+                 and not any(c in filename for c in ("/", "\\", "\0")), "expected a scratch file basename")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected a scratch file SHA-256")
+    return sha256.lower()
+
+
+def submit(work, capability, filename, sha256, now=None, *, cut=None, value=None):
+    """Freeze one scratch proof with optional exact cut/value selectors as a new revision."""
+    cap_hash = _cap_hash(capability)
+    digest = _scratch_digest(filename, sha256)
     with _reader(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current, cut=cut, value=value)
         if accepted:
             return _status(row, current)
     # No write transaction across filesystem reads. Recheck capability,
     # generation, phase and release state when installing the snapshot.
     source = _snapshot(work, row["run"], filename)
     desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
+    desk._guard_stop(work)
     with desk._local_writer(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current, cut=cut, value=value)
         if not accepted:
+            desk.require(not desk._latched_stop(db), desk._STOPPED)
+            _record_selectors(db, row["lease"], row["revision"] + 1, cut, value)
             db.execute("""
                 UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
                     ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?
@@ -460,9 +543,32 @@ def retry_check(work, run, revision, now=None, *, pin=None):
         source = db.execute("SELECT source FROM lead_job WHERE lease=?", (row["lease"],)).fetchone()[0]
         desk.require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == row["source_sha"],
                      "frozen candidate bytes are missing or do not match their digest")
+        _record_selectors(db, row["lease"], revision + 1, **_selectors(db, row))
         db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL,
                       base=?,ready=NULL WHERE lease=?""", (now, pin or row["base"], row["lease"]))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
+
+
+def _job(db, row):
+    job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
+                                      "reason", "evidence", "submitted_at", "source", "source_sha",
+                                      "commit_sha", "pr", "message")}
+    job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
+    return {**job, **_selectors(db, row)}
+
+
+def frozen_job(work, run, revision):
+    """Read exactly the current frozen revision (even after lease loss), without granting authority."""
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected an exact positive revision")
+    with _reader(work) as db:
+        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM + " WHERE j.run=? AND j.revision=?",
+                          (str(run), revision)).fetchone() if _has_table(db) else None)
+        desk.require(row is not None and isinstance(row["source"], bytes)
+                     and hashlib.sha256(row["source"]).hexdigest() == row["source_sha"],
+                     "expected exact frozen candidate bytes for this run and revision")
+        return {**_job(db, row), **{key: row[key] for key in
+                ("expiry", "closed", "dispatched", "retired", "queued_reason", "pending_release")}}
 
 
 def jobs(work, now=None):
@@ -481,11 +587,7 @@ def jobs(work, now=None):
         result = []
         for row in rows:
             if _live_worker(row, now, retired):
-                job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
-                                                 "reason", "evidence", "submitted_at", "source", "source_sha",
-                                                 "commit_sha", "pr", "message")}
-                job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
-                result.append(job)
+                result.append(_job(db, row))
         return result
 
 
@@ -528,7 +630,7 @@ def transition(work, job, next_phase, *, now=None, **fields):
 
 
 def submitted(work, job, number, now=None):
-    """After Main validates the PR bytes, queue submitted for this exact lease."""
+    """After exact PR validation, queue this proved, refuted, or reduced lease disposition."""
     desk.require(type(number) is int and number > 0, "expected a positive PR number")
     if job["phase"] != "pr_pending":
         return False
@@ -537,9 +639,10 @@ def submitted(work, job, number, now=None):
         row = _current_job(db, work, job, now)
         if row is None or row["pr"] not in (None, number):
             return False
-        db.execute("UPDATE lead_job SET phase='submitted',pr=?,reason='submitted',message=NULL WHERE lease=?",
-                   (number, row["lease"]))
-        desk._queue_release(db, row["gap"], "submitted", None, now)
+        reason = "reduced" if _selectors(db, row)["cut"] is not None else "submitted"
+        db.execute("UPDATE lead_job SET phase='submitted',pr=?,reason=?,message=NULL WHERE lease=?",
+                   (number, reason, row["lease"]))
+        desk._queue_release(db, row["gap"], reason, None, now)
         _mark_timing(db, row, "pr_confirmed_at", now)
         return True
 

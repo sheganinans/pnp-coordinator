@@ -11,6 +11,7 @@ from unittest.mock import call, patch
 
 import lifecycle_publish as publish
 import race
+from proof_modes import value_candidate, value_number
 
 GAP = 'L-meta-999999999'
 PATH = 'lean/PEqualNP/Outside/L_meta_999999999.lean'
@@ -31,6 +32,23 @@ def candidate(pin=PIN):
                'lease': {'id': LEASE, 'internal': 'secret'}}
     return {'gap': GAP, 'base': pin, 'source': SOURCE, 'source_sha': hashlib.sha256(SOURCE).hexdigest(),
             'lease': LEASE, 'receipt': json.dumps(receipt).encode(), 'submitted_at': 1_790_000_000.2}
+
+
+def value_job(value=3):
+    job = candidate()
+    receipt = json.loads(job['receipt'])
+    receipt['gap'] = {'id': GAP, 'kind': 'value', 'value_holes': 2, 'value_max': 9, 'imports': [],
+                      'file_form': 'lean/PEqualNP/Outside/V_meta_999999999__k<k>.lean',
+                      'template': '(@@VALUE@@ : ℕ) =\n  @@VALUE@@'}
+    return {**job, 'receipt': json.dumps(receipt).encode(), 'value': value}
+
+
+def cut_job(number=7):
+    job = candidate()
+    receipt = json.loads(job['receipt'])
+    receipt['lease']['terms'] = {'kind': 'cut'}
+    return {**job, 'receipt': json.dumps(receipt).encode(), 'cut': number}
+
 
 
 def readiness(pin=PIN):
@@ -62,9 +80,71 @@ class PublicationBoundaries(unittest.TestCase):
         with self.assertRaises(publish.PublishError):
             publish._ready(candidate(), {**readiness(), 'unexpected': 'not part of the checker result'})
 
+    def test_value_uses_canonical_path_and_instantiated_statement_hash(self):
+        job = value_job()
+        path, statement = value_candidate(json.loads(job['receipt'])['gap'], job['value'])
+        self.assertEqual((path, statement), ('lean/PEqualNP/Outside/V_meta_999999999__k3.lean', '(3 : ℕ) =\n  3'))
+        ready = {**readiness(), 'path': path, 'statement_sha256': hashlib.sha256(statement.encode()).hexdigest()}
+        publish._ready(job, ready)
+        with self.assertRaisesRegex(publish.PublishError, 'frozen assignment'):
+            publish._ready({**job, 'value': 4}, ready)
+        with self.assertRaisesRegex(publish.PublishError, 'frozen assignment'):
+            publish._ready(job, {**ready, 'mode': 'value'})
+
+    def test_malformed_and_injected_value_templates_are_not_selectable(self):
+        gap = json.loads(value_job()['receipt'])['gap']
+        for changes in (
+            {'value_max': True}, {'value_holes': 1}, {'file_form': '../V_fake__k<k>.lean'},
+            {'statement': 'True'}, {'template': '(@@VALUE@@: ℕ) = @@VALUE@@'},
+            {'template': gap['template'] + '\n#eval IO.println 1'},
+            {'template': gap['template'] + '\n∧ (@@BAD@@ = 1)'},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                value_candidate({**gap, **changes}, 3)
+        for text in ('03', '+3', '９', '10000', '-1'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                value_number(text)
+
+    def test_cut_requires_exact_lease_permission_and_full_kernel_marker(self):
+        with self.assertRaisesRegex(publish.PublishError, 'action selectors'):
+            publish._candidate({**candidate(), 'cut': 7})  # A posted flag is not a cut lease.
+        job = cut_job()
+        ready = {**readiness(), 'path': 'lean/PEqualNP/Outside/R_meta_999999999_7.lean', 'mode': 'reduce'}
+        for validation in (None, 'pinned-build'):
+            with self.subTest(validation=validation), self.assertRaisesRegex(publish.PublishError, 'validation'):
+                publish._ready(job, {**ready, 'validation': validation})
+        publish._ready(job, {**ready, 'validation': 'full-kernel'})
+        receipt = json.loads(candidate()['receipt'])
+        receipt['gap']['shard_spec'] = 'one assigned search range'
+        receipt.update(shard=0, shards=2)
+        search = {**candidate(), 'receipt': json.dumps(receipt).encode()}
+        with self.assertRaisesRegex(publish.PublishError, 'validation'):
+            publish._ready(search, {**readiness(), 'validation': 'pinned-build'})
+        publish._ready(search, {**readiness(), 'validation': 'full-kernel'})
+
+    def test_full_mode_mounts_warm_trusted_verifier_read_only(self):
+        work = self.work()
+        base = work / 'proofs'
+        (base / '.git').mkdir(parents=True)
+        build = base / 'lean/.lake/build'
+        verifier = build / 'bin/checklemma'
+        verifier.parent.mkdir(parents=True)
+        verifier.touch(mode=0o700)
+        runtime = work / 'runtime'
+        tree, meta, receipt, backing = (work / name for name in ('tree', 'meta', 'receipt', 'backing'))
+        with (patch.object(publish, 'STORE', Path('/')),
+              patch.object(publish, '_tool', return_value=Path(sys.executable)),
+              patch.object(publish, '_git', return_value=f'{Path(sys.executable).resolve().parent}\n'.encode())):
+            argv = publish._sandbox(work, 'bwrap', runtime, tree, meta, receipt, backing,
+                                    full_check=True, selectors=['--cut', '7'])
+        i = argv.index(build)
+        self.assertEqual(argv[i - 1:i + 2], ['--ro-bind', build, build])
+        self.assertEqual(argv[-2:], ['--cut', '7'])
+        self.assertNotIn('--build-only', argv)
+
     def test_isolated_checker_rejects_verifier_as_candidate_tree(self):
         root = self.work()
-        for name in ('check.py', 'brief.py', 'proof.sh'):
+        for name in ('check.py', 'brief.py', 'proof_modes.py', 'proof.sh'):
             shutil.copy2(race.ROOT / name, root / name)
         verifier = root / '.workdir' / 'proofs'
         verifier.mkdir(parents=True)
@@ -170,6 +250,19 @@ class PublicationBoundaries(unittest.TestCase):
             publish.create_pr(None, {**candidate(), 'lease': '00000000-0000-0000-0000-000000000043'}, COMMIT)
         gh.assert_not_called()
 
+    @patch.object(publish, '_gh')
+    def test_explicit_unleased_branch_and_body_never_identify_a_lease(self, gh):
+        job = {**candidate(), 'unleased': True}
+        response = pull_request(body=None)
+        response['head']['ref'] = BRANCH + '-unleased'
+        gh.return_value = response
+        self.assertEqual(publish.create_pr(None, job, COMMIT), 17)
+        gh.assert_called_once_with('POST', 'pulls', ('title', GAP), ('head', f'{publish.OWNER}:{BRANCH}-unleased'),
+                                   ('base', 'main'), ('body', ''))
+        response['body'] = f'Lease: {LEASE}\n'
+        with self.assertRaisesRegex(publish.PublishError, 'Lease line'):
+            publish._pr_identity(response, job, COMMIT)
+
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_gh')
     def test_find_and_confirm_require_exact_pr_and_blob(self, gh, _assert_commit):
@@ -252,6 +345,37 @@ class LocalCommit(unittest.TestCase):
             with self.assertRaisesRegex(publish.Settled, args.ref):
                 publish._prepare(root / '.workdir', attempt, candidate(pin), publish._gap(candidate(pin)), None)
             self.assertFalse((attempt / 'tree' / PATH).exists())
+
+    def test_current_main_distinguishes_cut_collision_from_parent_settlement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(['git', '-C', base, '-c', 'user.name=Fixture',
+                                                '-c', 'user.email=fixture@example.net', *args]).decode().strip()
+
+            git('init', '-q', '--object-format=sha1')
+            cut = cut_job()
+            gap = json.loads(cut['receipt'])['gap']
+            path = publish._candidate(cut)[1]
+            collision = base / path
+            collision.parent.mkdir(parents=True)
+            collision.write_bytes(b'accepted cut\n')
+            git('add', path)
+            git('commit', '-qm', 'accepted cut')
+            self.assertEqual(race.path_status(gap, base, git('rev-parse', 'HEAD'), path, cut=True), (None, True))
+
+            parent = base / PATH
+            parent.write_bytes(SOURCE)
+            other = base / value_candidate(json.loads(value_job()['receipt'])['gap'], 5)[0]
+            other.write_bytes(b'accepted value\n')
+            git('add', PATH, str(other))
+            git('commit', '-qm', 'accepted parent and value')
+            pin = git('rev-parse', 'HEAD')
+            self.assertEqual(race.path_status(gap, base, pin, path, cut=True), (PATH, False))
+            value_gap = json.loads(value_job()['receipt'])['gap']
+            self.assertEqual(race.path_status(value_gap, base, pin, value_candidate(value_gap, 3)[0]),
+                             (str(other.relative_to(base)), False))
 
     def test_commit_uses_staged_pin_and_exact_bytes_and_is_deterministic(self):
         # No fetch, push or PR request: both repositories are fixtures on the local filesystem.

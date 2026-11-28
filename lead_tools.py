@@ -18,19 +18,25 @@ def mount_lead(run, *, work=_lead_desk.WORK):
     token = _lead_jobs.mount_token(work, run)
     name = 'lead_complete_' + _lead_digest(str(run).encode()).hexdigest()[:16]
 
-    def complete(action: str, reason: str = '', evidence: str = '', filename: str = '', sha256: str = '') -> dict:
-        """One dispatched grant only. status: no arguments. finish: reason + evidence.
-        submit: scratch basename + SHA-256 of an ordinary one-file Lean candidate.
+    def complete(action: str, reason: str = '', evidence: str = '', filename: str = '', sha256: str = '',
+                 value: int | None = None, cut: int | None = None) -> dict:
+        """One dispatched grant only. status: no arguments. value: value=K returns the exact theorem.
+        submit: scratch basename + SHA-256 of one complete Lean candidate (also value=K for a
+        value grant, or cut=N for a permitted reduction). Search witnesses are complete Lean proofs.
+        finish: unresolved reason + evidence; for exhausted only, add the assigned search program's
+        scratch basename + SHA-256 and evidence of complete coverage. Never report a timeout as exhaustion.
         Work/repair and then call again with corrected bytes. Queued is not confirmed.
         Never include credentials or private receipt content in evidence.
         """
         try:
-            if action == 'status' and not (reason or evidence or filename or sha256):
+            if action == 'status' and not (reason or evidence or filename or sha256) and value is None and cut is None:
                 return _lead_jobs.inspect(work, token)
-            if action == 'finish' and not (filename or sha256):
-                return _lead_jobs.finish(work, token, reason, evidence)
+            if action == 'value' and not (reason or evidence or filename or sha256) and value is not None and cut is None:
+                return _lead_jobs.choose_value(work, token, value)
+            if action == 'finish' and value is None and cut is None:
+                return _lead_jobs.finish(work, token, reason, evidence, filename=filename or None, sha256=sha256 or None)
             if action == 'submit' and not (reason or evidence):
-                return _lead_jobs.submit(work, token, filename, sha256)
+                return _lead_jobs.submit(work, token, filename, sha256, value=value, cut=cut)
             return {'error': 'Use one of the actions in this exact-run tool description.'}
         except (_lead_desk.DeskError, ValueError) as exc:
             return {'error': str(exc)}

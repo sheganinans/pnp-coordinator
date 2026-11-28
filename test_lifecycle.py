@@ -43,7 +43,7 @@ class Lifecycle(unittest.TestCase):
         self.step_status = step.start()
         self.addCleanup(step.stop)
 
-    def grant(self, n=1, gap=GAP, level="solid", kind="check", search=False):
+    def grant(self, n=1, gap=GAP, level="solid", kind="check", search=False, cut=False, value=False):
         lease = str(UUID(int=n))
         stem = gap.replace("-", "_")
         expiry = datetime.fromtimestamp(self.now + 3600, timezone.utc).isoformat()
@@ -53,6 +53,16 @@ class Lifecycle(unittest.TestCase):
         if search:
             receipt["gap"]["shard_spec"] = "bounded enumeration"
             receipt.update(shard=0, shards=2)
+            receipt["lease"]["terms"] = {"kind": "search"}
+        if cut:
+            receipt["gap"]["reductions"] = True
+            receipt["lease"]["terms"] = {"kind": "cut"}
+        if value:
+            gid = gap[2:].replace("-", "_")
+            receipt["gap"] = {"id": gap, "kind": "value", "template": "(@@VALUE@@ : ℕ) = @@VALUE@@",
+                              "value_holes": 2, "value_max": 12,
+                              "file_form": f"lean/PEqualNP/Outside/V_{gid}__k<k>.lean", "imports": []}
+            receipt["lease"]["terms"] = {"kind": "value"}
         body = json.dumps(receipt).encode()
         with desk.writer(self.work) as db, db:
             result = desk.apply_reply(db, {"action": "next"}, desk.Reply(200, None, body), self.now,
@@ -65,8 +75,8 @@ class Lifecycle(unittest.TestCase):
         (run / "scratch").mkdir(parents=True)
         return run
 
-    def issue(self, *, level="solid", kind="check", search=False, dispatch=True):
-        lease, body = self.grant(level=level, kind=kind, search=search)
+    def issue(self, *, level="solid", kind="check", search=False, cut=False, value=False, dispatch=True):
+        lease, body = self.grant(level=level, kind=kind, search=search, cut=cut, value=value)
         run = self.run_dir()
         cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now)
         if dispatch:
@@ -765,12 +775,93 @@ class Lifecycle(unittest.TestCase):
             self.finish(cap)
         self.assertEqual(self.inspect(cap)["phase"], "working")
 
-    def test_search_is_not_eligible_for_candidate_pipeline(self):
+    def test_search_witness_uses_normal_candidate_pipeline(self):
         _, _, run, cap = self.issue(search=True)
         self.write_candidate(run)
-        with self.assertRaisesRegex(desk.DeskError, "ordinary check/refute"):
-            self.submit(cap)
-        self.assertEqual(self.finish(cap)["release"], "queued")
+        self.assertEqual(self.submit(cap)["phase"], "queued")
+        self.assertTrue(publisher._full_check(json.loads(self.job()["receipt"]), "check"))
+        self.assertEqual(self.job()["source"], SOURCE)
+        with self.assertRaisesRegex(desk.DeskError, "not accepting"):
+            lifecycle.finish(self.work, cap, "exhausted", "enumerated assigned range", now=self.now,
+                             filename="program.py", sha256=sha256(SOURCE).hexdigest())
+
+    def test_exhausted_pins_program_bytes_and_does_not_accept_a_different_program(self):
+        lease, _, run, cap = self.issue(search=True)
+        program = b"print('fixture for an exhaustive replay')\n"
+        path = self.write_candidate(run, data=program, name="program.py")
+        digest = sha256(program).hexdigest()
+
+        def finish(digest):
+            return lifecycle.finish(self.work, cap, "exhausted", "enumerated the exact assigned shard",
+                                    now=self.now, filename=path.name, sha256=digest)
+
+        with self.assertRaisesRegex(desk.DeskError, "bytes do not match"):
+            finish("1" * 64)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual(finish(digest)["release"], "queued")
+        self.assertEqual(tuple(self.query("SELECT reason,program FROM release_queue")[0]), ("exhausted", digest))
+        self.assertEqual(tuple(self.query("SELECT lease,program,program_sha FROM lead_exhaustion")[0]),
+                         (lease, program, digest))
+        path.write_bytes(b"new scratch bytes")
+        self.assertEqual(finish(digest)["release"], "queued")
+        with self.assertRaisesRegex(desk.DeskError, "different search program"):
+            finish("1" * 64)
+
+    def test_value_selection_and_submission_bind_the_same_exact_revision(self):
+        _, _, run, cap = self.issue(value=True)
+        selected = lifecycle.choose_value(self.work, cap, 0, now=self.now)
+        self.assertEqual((selected["filename"], selected["module"], selected["statement"]),
+                         ("V_meta_42__k0.lean", "PEqualNP.Outside.V_meta_42__k0", "(0 : ℕ) = 0"))
+        data = f'theorem {selected["module"]} : ({selected["statement"]}) := by rfl\n'.encode()
+        proof = self.write_candidate(run, data=data, name=selected["filename"])
+        digest = sha256(data).hexdigest()
+        with self.assertRaisesRegex(desk.DeskError, "posted value_max"):
+            lifecycle.submit(self.work, cap, proof.name, digest, now=self.now, value=13)
+        self.assertEqual(lifecycle.submit(self.work, cap, proof.name, digest, now=self.now, value=0)["revision"], 1)
+        with self.assertRaisesRegex(desk.DeskError, "not accepting a new candidate"):
+            lifecycle.submit(self.work, cap, proof.name, digest, now=self.now, value=1)
+        job = lifecycle.frozen_job(self.work, run, 1)
+        self.assertEqual((job["value"], job["cut"], job["source"]), (0, None, data))
+        self.assertEqual(publisher._candidate(job)[1], selected["path"])
+
+    def test_cut_closeout_requires_confirmed_pr_and_preserves_number(self):
+        lease, _, run, cap = self.issue(cut=True)
+        self.write_candidate(run)
+        lifecycle.submit(self.work, cap, "proof.lean", sha256(SOURCE).hexdigest(), now=self.now, cut=7)
+        self.assertEqual(lifecycle.frozen_job(self.work, run, 1)["cut"], 7)
+        self.assertFalse(lifecycle.submitted(self.work, self.job(), 12345, now=self.now))
+        for phase in ("checking", "ready", "push_pending", "pushed", "pr_wait", "pr_pending"):
+            self.assertTrue(self.transition(self.job(), phase))
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        calls = Mock(spec=publisher)
+        calls.find_pr.return_value = 12345
+        calls.confirm_pr.side_effect = publisher.PublishError("PR bytes not verified")
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        runner.advance(self.job())
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        calls.confirm_pr.side_effect = None
+        runner.advance(self.job())
+        self.assertEqual(tuple(self.query("SELECT lease,reason FROM release_queue")[0]), (lease, "reduced"))
+        self.assertEqual((self.inspect(cap)["reason"], self.inspect(cap)["pr"]), ("reduced", 12345))
+
+    def test_cut_collision_before_push_goes_to_repair_without_releasing_lease(self):
+        _, _, run, cap = self.issue(cut=True)
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        proof = self.write_candidate(run)
+        digest = sha256(SOURCE).hexdigest()
+        lifecycle.submit(self.work, cap, proof.name, digest, now=self.now, cut=7)
+        calls = Mock(spec=publisher)
+        calls.verify.return_value = {"git_blob": "f" * 40}
+        calls.preflight.side_effect = publisher.CutInUse("cut number 7 is already in use")
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        runner.verify(self.job())
+        runner.advance(self.job())
+        self.assertEqual((self.inspect(cap)["phase"], self.inspect(cap)["release"]), ("repair", None))
+        calls.push.assert_not_called()
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        lifecycle.submit(self.work, cap, proof.name, digest, now=self.now, cut=8)
+        self.assertEqual((self.job()["cut"], self.job()["revision"]), (8, 2))
 
     def test_snapshot_accepted_while_own_beat_holds_network_lock(self):
         lease, _, run, cap = self.issue()

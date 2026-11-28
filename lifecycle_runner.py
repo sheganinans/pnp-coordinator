@@ -8,6 +8,7 @@ import subprocess
 import time
 
 import _upstream_controls as upstream
+import checked_publication
 import desk
 import lifecycle
 import lifecycle_publish as publisher
@@ -134,7 +135,8 @@ class Runner:
         if not checked:
             self.publish.confirm_pr(self.work, job, job['ready'], job['commit_sha'], number)
         if lifecycle.submitted(self.work, job, number, now=self.clock()):
-            print(f'lifecycle submitted {job["gap"]} PR #{number}; release queued', flush=True)
+            disposition = 'reduced' if job.get('cut') is not None else 'submitted'
+            print(f'lifecycle {disposition} {job["gap"]} PR #{number}; release queued', flush=True)
         else:
             print(f'lifecycle confirmed {job["gap"]} PR #{number}; release not queued (inspect lease)', flush=True)
 
@@ -225,6 +227,12 @@ class Runner:
                     self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
         except desk._UpstreamStopped:
             return
+        except publisher.CutInUse as exc:
+            if phase == 'ready':
+                # No remote write was reserved; the lead can choose another cut.
+                self.change(job, 'repair', ready=None, message=str(exc))
+            elif phase == 'pr_wait':
+                self._mark_pending(job, PARKED_PUBLICATION + str(exc))
         except publisher.Settled as exc:
             if phase == 'ready':
                 self.settle(job, str(exc))
@@ -304,6 +312,9 @@ class Runner:
                             if job['phase'] in UNCERTAIN:
                                 recovery[job['lease']] = now + RECOVERY_INTERVAL
                             publication = pool.submit(self.advance, job)
+                        elif unleased := checked_publication.next_job(self.work, now, armed=not stopped):
+                            publication = pool.submit(checked_publication.process, self.work, unleased,
+                                                      clock=self.clock, backend=self.publish)
                     time.sleep(1)
 
 

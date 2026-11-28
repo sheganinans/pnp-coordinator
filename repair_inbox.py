@@ -12,6 +12,7 @@ import stat
 import sys
 import time
 
+import lifecycle
 import lifecycle_publish as publish
 
 
@@ -191,11 +192,13 @@ def rejection(log, base):
             'pr', 'lemma', 'file', 'file_sha256', 'statement_sha256', 'kind'}:
         raise ObservationError('unexpected checker manifest')
     number, gap, path = (outside[k] for k in ('pr', 'lemma', 'file'))
-    if outside['kind'] == 'reduce':
-        return None
-    if (not positive(number) or not isinstance(gap, str) or not publish.GAP.fullmatch(gap)
-            or path != f"lean/PEqualNP/Outside/{gap.replace('-', '_')}.lean"
-            or outside['kind'] not in ('check', 'refute')
+    mode = outside['kind']
+    if not positive(number) or not isinstance(gap, str) or not publish.GAP.fullmatch(gap):
+        raise ObservationError('invalid checker manifest gap')
+    stem = re.escape(gap[2:].replace('-', '_'))
+    leaf = {'check': rf'(?:L_{stem}|V_{stem}__k(?:0|[1-9][0-9]{{0,3}}))',
+            'refute': rf'L_{stem}', 'reduce': rf'R_{stem}_[1-9][0-9]{{0,2}}'}.get(mode) if isinstance(mode, str) else None
+    if (leaf is None or not isinstance(path, str) or not re.fullmatch(r'lean/PEqualNP/Outside/' + leaf + r'\.lean', path)
             or not all(isinstance(outside[k], str) and SHA256.fullmatch(outside[k])
                        for k in ('file_sha256', 'statement_sha256'))):
         raise ObservationError('incomplete checker manifest')
@@ -221,8 +224,17 @@ def submitted_since(work):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
             return None
         first, = db.execute("""SELECT min(submitted_at) FROM lead_job
-                               WHERE phase='submitted' AND reason='submitted'""").fetchone()
+                               WHERE phase='submitted' AND reason IN ('submitted','reduced')""").fetchone()
+        if _has_unleased(db):
+            detached, = db.execute("SELECT min(queued) FROM unleased_publication WHERE phase='submitted'").fetchone()
+            if detached is not None:
+                first = detached if first is None else min(first, detached)
     return None if first is None else datetime.fromtimestamp(int(first), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _has_unleased(db, *, attached=False):
+    catalog = 'submission.sqlite_master' if attached else 'sqlite_master'
+    return db.execute(f"SELECT 1 FROM {catalog} WHERE name='unleased_publication'").fetchone() is not None
 
 
 def local_job(work, number):
@@ -232,15 +244,23 @@ def local_job(work, number):
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
             return None
-        rows = db.execute('''SELECT j.lease,j.run,j.base,j.revision,j.source,j.source_sha,j.ready,j.commit_sha,
-                                    l.gap,l.receipt FROM lead_job j JOIN lease l ON l.id=j.lease
-                             WHERE j.pr=? AND j.phase='submitted' AND j.reason='submitted' LIMIT 2''',
-                          (number,)).fetchall()
+        fields = 'j.lease,j.run,j.base,j.revision,j.source,j.source_sha,j.ready,l.gap,l.receipt'
+        rows = db.execute(f'''SELECT {fields},j.commit_sha,0 AS unleased
+            FROM lead_job j JOIN lease l ON l.id=j.lease
+            WHERE j.pr=? AND j.phase='submitted' AND j.reason IN ('submitted','reduced') LIMIT 2''',
+            (number,)).fetchall()
+        if _has_unleased(db):
+            rows += db.execute(f'''SELECT {fields},u.commit_sha,1 AS unleased
+                FROM lead_job j JOIN lease l ON l.id=j.lease
+                JOIN unleased_publication u ON u.run=j.run AND u.revision=j.revision AND u.gap=l.gap
+                WHERE u.pr=? AND u.phase='submitted' LIMIT 2''', (number,)).fetchall()
+        selectors = lifecycle._selectors(db, rows[0]) if len(rows) == 1 else {}
     if not rows:
         return None
     if len(rows) != 1:
         raise ObservationError('ambiguous lifecycle submission')
-    job = dict(rows[0])
+    job = {**dict(rows[0]), **selectors}
+    job['unleased'] = bool(job['unleased'])
     run = Path(job['run'])
     if (run.parent != work / 'runs' or run.resolve() != run or not positive(job['revision'])
             or not exact_sha(job['commit_sha'])):
@@ -496,7 +516,10 @@ def _feedback_targets(work, now, numbers):
                 if db.execute("SELECT 1 FROM submission.sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
                     db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
                                   SELECT pr FROM submission.lead_job
-                                  WHERE phase='submitted' AND reason='submitted' AND pr>0""")
+                                  WHERE phase='submitted' AND reason IN ('submitted','reduced') AND pr>0""")
+                if _has_unleased(db, attached=True):
+                    db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
+                                  SELECT pr FROM submission.unleased_publication WHERE phase='submitted' AND pr>0""")
         return list(map(dict, db.execute("""SELECT * FROM feedback_pr WHERE closed IS NULL OR closed>=?
             ORDER BY coalesce(polled,0),pr DESC LIMIT ?""", (now - FEEDBACK_CLOSED_GRACE, FEEDBACK_BATCH))))
 

@@ -16,6 +16,8 @@ import subprocess
 import sys
 from time import monotonic
 
+from proof_modes import cut_authorized, search_assignment, value_paths, value_receipt_fields
+
 
 OUTSIDE = "lean/PEqualNP/Outside/"
 STEM = r"L_[a-z0-9_]{1,160}"
@@ -83,7 +85,15 @@ def fence(text, language=""):
     return ticks + language + "\n" + text + ("" if text.endswith("\n") else "\n") + ticks
 
 
+def read_assignment(path):
+    """Read and validate the private assignment, preserving exact lease selectors."""
+    receipt = json.loads(path.read_bytes())
+    _receipt_fields(receipt)
+    return receipt
+
+
 def receipt_fields(path):
+    """Return the validated posted gap and opaque lease identity."""
     return _receipt_fields(json.loads(path.read_bytes()))
 
 
@@ -96,23 +106,26 @@ def _receipt_fields(receipt):
         raise BriefError("missing lease ID or gap in receipt")
     if not isinstance(gap.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", gap["id"]):
         raise BriefError("invalid gap ID")
-    module = gap.get("module")
-    if not isinstance(module, str) or not re.fullmatch(r"PEqualNP\.Outside\." + STEM, module):
-        raise BriefError("missing or invalid posted theorem module")
-    if gap.get("file") != "lean/" + module.replace(".", "/") + ".lean":
-        raise BriefError("posted module and canonical filename do not agree")
-    if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
-        raise BriefError("gap ID does not match its theorem")
     kind = gap.get("kind", "check")
-    if kind not in ("check", "refute"):
-        raise BriefError("unrecognized checker mode")
-    shard, count = receipt.get("shard"), receipt.get("shards")
-    if shard is not None or count is not None or gap.get("shard_spec"):
-        if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):
-            raise BriefError("incomplete search assignment; reconcile before dispatch")
-        gap = {**gap, "search_assignment": {"shard": shard, "shards": count, "specification": gap["shard_spec"]}}
-    if not isinstance(gap.get("statement"), str) or not gap["statement"].strip():
-        raise BriefError("missing posted Lean statement")
+    if kind == "value":
+        value_receipt_fields(gap)
+    else:
+        module = gap.get("module")
+        if not isinstance(module, str) or not re.fullmatch(r"PEqualNP\.Outside\." + STEM, module):
+            raise BriefError("missing or invalid posted theorem module")
+        if gap.get("file") != "lean/" + module.replace(".", "/") + ".lean":
+            raise BriefError("posted module and canonical filename do not agree")
+        if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
+            raise BriefError("gap ID does not match its theorem")
+        if kind not in ("check", "refute"):
+            raise BriefError("unrecognized checker mode")
+        if not isinstance(gap.get("statement"), str) or not gap["statement"].strip() or "\0" in gap["statement"]:
+            raise BriefError("missing or invalid posted Lean statement")
+    search = search_assignment(receipt)
+    if "search_assignment" in gap:
+        raise BriefError("unexpected derived search assignment in receipt")
+    if search is not None:
+        gap = {**gap, "search_assignment": search}
     imports = gap.get("imports")
     if not isinstance(imports, list) or len(imports) > 64 or not all(
         isinstance(item, str) and len(item) <= 192
@@ -206,7 +219,8 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                  "cannot resolve --ref to a local commit in --checkout").decode("ascii").strip()
     tree = run(["ls-tree", "-rz", "--full-tree", commit, "--", OUTSIDE],
                "cannot read pinned proof tree locally")
-    posted = " ".join(gap["statement"].split())
+    value = gap.get("kind") == "value"
+    posted = " ".join(gap["template" if value else "statement"].split())
     already_present = False
     examples = []
     note_blobs = {}
@@ -234,7 +248,8 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                 mode, kind, oid = meta.split()
                 if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
                     note_blobs[path] = oid.decode("ascii")
-                if path == gap["file"]:
+                if path == gap.get("file") or (value and path.startswith(OUTSIDE + "V_")
+                                              and next(value_paths(gap, filename), None) is not None):
                     already_present = True
                     continue
                 if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
@@ -457,7 +472,8 @@ def brief(args):
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
-    statement = gap["statement"]
+    value = gap.get("kind") == "value"
+    statement = gap["template" if value else "statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
     automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
@@ -472,21 +488,38 @@ def brief(args):
         note_paths.update(pair_promise.ANCHORS)
     commit, present, examples, note_blobs = snapshot(
         args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
-    sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
-                f"Proof repository snapshot: `{commit}`",
-                f"Leased points: {points_display}.",
-                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
-                "## Posted statement (verbatim)", fence(statement, "lean"),
-                "Statement SHA-256 (UTF-8): `" + statement_sha + "`."]
+    sections = [f"# Proof assignment: {gap['id']}",
+                f"Proof repository snapshot: `{commit}`", f"Leased points: {points_display}.",
+                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + "."]
+    if value:
+        sections.extend([
+            f"Value file form: `{gap['file_form']}`. There is no concrete file until you choose the value.",
+            f"Find the least value from 0 through {gap['value_max']} that satisfies the posted template.",
+            "## Posted value template (verbatim)", fence(statement, "lean"),
+            "Template SHA-256 (UTF-8): `" + statement_sha + "`.",
+            "Use scoped `value` with integer `value=K` to obtain the exact statement, theorem name "
+            "and basename. Replace every `@@VALUE@@` with that same numeral. Submit the complete "
+            "candidate from scratch with `action='submit'`, its SHA-256 and `value=K`.",
+        ])
+    else:
+        sections.extend([f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
+                         "## Posted statement (verbatim)", fence(statement, "lean"),
+                         "Statement SHA-256 (UTF-8): `" + statement_sha + "`."])
     if gap.get("kind") == "refute":
         sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
     if "search_assignment" in gap:
-        sections.append("Search only the assigned range below. A witness needs a complete Lean candidate. "
-                        "If the range was fully exhausted, return the program and its SHA-256 to Main; "
-                        "a timeout or UNKNOWN is not exhaustion.\n" +
+        sections.append("Search only the assigned range below. A witness needs a complete checked Lean "
+                        "candidate (`submit`). If the range was fully exhausted, put the program in assigned "
+                        "scratch and use `finish`, reason `exhausted`, with its basename, SHA-256 and evidence "
+                        "describing completed coverage. A timeout or UNKNOWN is not exhaustion.\n" +
                         fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
+    if cut_authorized(receipt):
+        sections.append("This exact lease permits a reduction. If warranted, submit one `R_` file with "
+                        "`cut=N` (1–999) and its SHA-256. Name its sole theorem after the selected file and "
+                        "conclude the posted statement from 2–4 smaller closed propositions as specified "
+                        "by the pinned checker. A cut number collision is not settlement of this theorem.")
     if present:
-        sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
+        sections.append("**Stop: the assigned step's proof is already present at this commit. Return to the coordinator for reconciliation.**")
     else:
         sections.extend([
             "## Submission goal",

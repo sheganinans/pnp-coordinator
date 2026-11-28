@@ -90,12 +90,12 @@ def refresh(work):
         return None
 
 
-def terminal_step(gap):
-    """Confirm only the observed exact-gap terminal state. All other responses fail open."""
+def step_state(gap):
+    """Read the state of this exact public step, or None if not confirmed."""
     tool = shutil.which('curl')
     if (tool is None or not isinstance(gap, str) or len(gap) > 160
             or not re.fullmatch(r'L-[a-z0-9]+(?:-[a-z0-9]+)+', gap)):
-        return False
+        return None
     try:
         output = subprocess.check_output(
             [tool, '-q', '--proto', '=https', '--silent', '--fail', '--max-time', str(STEP_TIMEOUT),
@@ -105,7 +105,15 @@ def terminal_step(gap):
         body, _, status = output.rpartition(b'\n')
         if status == b'200' and len(body) <= STEP_LIMIT:
             data = json.loads(body)
-            return isinstance(data, dict) and data.get('gap') == gap and data.get('state') == 'not_open'
+            if isinstance(data, dict) and data.get('gap') == gap:
+                state = data.get('state')
+                if state in ('open', 'leased', 'not_open'):
+                    return state
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         pass
-    return False
+    return None
+
+
+def terminal_step(gap):
+    """Confirm only the observed exact-gap terminal state. All other responses fail open."""
+    return step_state(gap) == 'not_open'

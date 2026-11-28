@@ -17,8 +17,10 @@ import time
 import unicodedata
 
 import desk
-from brief import only_core_imports, receipt_fields
+from brief import _receipt_fields, only_core_imports, receipt_fields
 from desk import uuid_ok
+from proof_modes import candidate, selector_flags, search_assignment, value_receipt_fields
+from race import path_status
 from verdict import REPO
 
 ROOT = Path(__file__).resolve().parent
@@ -62,6 +64,10 @@ class Settled(PublishError):
     """The exact assigned path already exists on accepted upstream."""
 
 
+class CutInUse(Rejected):
+    """The selected number collided; the parent is not settled by this cut."""
+
+
 def _require(condition, message):
     if not condition:
         raise PublishError(message)
@@ -93,44 +99,57 @@ def _stage(work, stage, *, create=False):
     return stage
 
 
-def _candidate(job):
+def _assignment(job):
+    try:
+        receipt = json.loads(job['receipt'])
+        gap, _ = _receipt_fields(receipt)
+        path, statement, mode = candidate(receipt, cut=job.get('cut'), value=job.get('value'))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise PublishError('invalid frozen publication receipt or action selectors') from None
+    _require(gap['id'] == job['gap'], 'receipt is not for the frozen gap')
+    return receipt, path, statement, mode
+
+
+def _full_check(receipt, mode):
+    return mode == 'reduce' or search_assignment(receipt) is not None
+
+
+def _candidate(job, assignment=None):
     gap = job['gap']
     _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
-    module = 'PEqualNP.Outside.' + gap.replace('-', '_')
-    path = 'lean/' + module.replace('.', '/') + '.lean'
+    _, path, _, _ = _assignment(job) if assignment is None else assignment
     source = job['source']
-    _require(isinstance(source, bytes) and len(source) <= SOURCE_LIMIT, 'invalid frozen candidate bytes')
+    _require(isinstance(source, bytes) and 0 < len(source) <= SOURCE_LIMIT, 'invalid frozen candidate bytes')
     _require(hashlib.sha256(source).hexdigest() == job['source_sha'], 'frozen candidate digest differs')
     blob = hashlib.sha1(b'blob %d\0' % len(source) + source).hexdigest()
     return gap, path, blob
 
 
-def _gap(job):
-    gap, path, _ = _candidate(job)
-    try:
-        original = json.loads(job['receipt'])['gap']
-        data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
-        data['kind'] = original.get('kind', 'check')
-    except (KeyError, TypeError, ValueError, AttributeError):
-        raise PublishError('invalid frozen publication receipt') from None
-    _require(data['id'] == gap and data['file'] == path and data['kind'] in ('check', 'refute')
-             and isinstance(data['statement'], str), 'receipt is not for this ordinary assigned path')
-    return data
+def _gap(job, assignment=None):
+    original = (_assignment(job) if assignment is None else assignment)[0]['gap']
+    data = {key: original[key] for key in ('id', 'imports')}
+    if original.get('kind') == 'value':
+        return {**data, **value_receipt_fields(original)}
+    return {**data, **{key: original[key] for key in ('file', 'module', 'statement')},
+            'kind': original.get('kind', 'check')}
 
 
 def _ready(job, ready, verifier=None):
-    gap, path, blob = _candidate(job)
-    data = _gap(job)
+    assignment = _assignment(job)
+    receipt, _, statement, mode = assignment
+    gap, path, blob = _candidate(job, assignment)
     _require(isinstance(ready, dict) and
              (ready.get('base'), ready.get('gap'), ready.get('path'), ready.get('mode'), ready.get('git_blob'),
               ready.get('statement_sha256')) ==
-             (_sha(job['base']), gap, path, data['kind'], blob, hashlib.sha256(data['statement'].encode()).hexdigest()),
+             (_sha(job['base']), gap, path, mode, blob, hashlib.sha256(statement.encode()).hexdigest()),
              'readiness does not match the frozen assignment, base and blob')
     _sha(ready.get('verifier'))
     _require(verifier is None or ready['verifier'] == verifier, 'readiness has the wrong verifier pin')
     raw = ready.get('ready_at')
     fields = READY_FIELDS if 'validation' not in ready else READY_FIELDS | {'validation'}
-    _require(ready.keys() == fields and ready.get('validation', 'pinned-build') == 'pinned-build'
+    validation = ready.get('validation')
+    _require(ready.keys() == fields and validation in (None, 'pinned-build', 'full-kernel')
+             and (not _full_check(receipt, mode) or validation == 'full-kernel')
              and isinstance(raw, str) and len(raw) <= 40, 'unexpected readiness fields, validation or time')
     try:
         stamp = dt.datetime.fromisoformat(raw)
@@ -315,6 +334,9 @@ def _defs_backing(base, backing):
 
 
 def _prepare(work, attempt, job, gap, runtime):
+    assignment = _assignment(job)
+    mode = assignment[3]
+    _, path, _ = _candidate(job, assignment)
     base = _base(work)
     pin = _sha(job['base'])
     verifier = _digest(_git(base, 'rev-parse', '--verify', 'HEAD^{commit}'))
@@ -327,16 +349,19 @@ def _prepare(work, attempt, job, gap, runtime):
     _git(tree, 'update-ref', UPSTREAM_REF, accepted)
     _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
-    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
-        raise Settled(f'assigned path already exists on accepted main at {accepted}')
+    settled, collision = path_status(gap, tree, accepted, path, cut=mode == 'reduce', read=_git)
+    if settled:
+        raise Settled(f'assigned proof {settled} already exists on accepted main at {accepted}')
+    if collision:
+        raise CutInUse(f'cut number {job["cut"]} is already in use on accepted main; choose a new cut number')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
     if only_core_imports(gap['imports']):
         _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
              data=b'/*\n!/lean/PEqualNP/Outside/*\n')
     _git(tree, 'checkout', '--quiet', '--detach', pin)
-    _require(not _git(tree, 'ls-tree', '-z', pin, '--', gap['file']), 'assigned path already exists at the frozen base')
-    source = tree / gap['file']
+    _require(not _git(tree, 'ls-tree', '-z', pin, '--', path), 'assigned path already exists at the frozen base')
+    source = tree / path
     _require(source.parent.resolve() == source.parent and not os.path.lexists(source),
              'staged proof path is redirected or already exists')
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -362,18 +387,22 @@ def _prepare(work, attempt, job, gap, runtime):
     shutil.copyfile(base / '.git/index', meta / 'index')
 
     receipt = attempt / 'checker-receipt.json'
-    _save_json(receipt, {'gap': gap, 'lease': {'id': '00000000-0000-0000-0000-000000000000'}})
+    lease = {'id': '00000000-0000-0000-0000-000000000000'}
+    if mode == 'reduce':
+        lease['reductions_open'] = True  # Already checked against the exact private receipt.
+        gap = {**gap, 'reductions': True}
+    _save_json(receipt, {'gap': gap, 'lease': lease})
     # Apply the normal receipt parser before invoking the isolated checker, but never put the real
     # lease, receipt, run or worker tree into the namespace.
     try:
         receipt_fields(receipt)
     except (TypeError, ValueError):
-        raise PublishError('unsupported ordinary assignment metadata') from None
+        raise PublishError('unsupported assigned proof metadata') from None
     receipt.chmod(0o400)
     return verifier, tree, meta, receipt
 
 
-def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
+def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, *, full_check=False, selectors=()):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
@@ -386,15 +415,27 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
             '--new-session', '--clearenv',
             '--ro-bind', STORE, STORE, '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--dir', '/tmp/home',
             '--tmpfs', work, '--ro-bind', base, base, '--ro-bind', meta, base / '.git',
-            '--tmpfs', base / 'lean/.lake', '--remount-ro', base / 'lean/.lake',
+            '--tmpfs', base / 'lean/.lake',
             '--ro-bind', work / 'verifier-objects.git/objects', work / 'verifier-objects.git/objects',
             '--ro-bind', runtime, runtime,
             '--ro-bind', tree, judge, '--bind', tree / 'lean/.lake', judge / 'lean/.lake',
             '--ro-bind', receipt, synthetic]
     argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
+    if full_check:
+        lake = base / 'lean/.lake'
+        build = lake / 'build'
+        verifier = build / 'bin/checklemma'
+        _require(build.resolve() == build and verifier.resolve() == verifier
+                 and verifier.is_file() and os.access(verifier, os.X_OK),
+                 'trusted full checker is not built; prepare the verifier before retrying')
+        # The upstream full checker asks Lake to build its own verifier first.
+        # Give it the compatible prebuilt artifacts, without write access to the
+        # executable or its inputs even after the judged candidate starts.
+        argv += ['--ro-bind', build, build, '--symlink', runtime / 'packages', lake / 'packages']
+    argv += ['--remount-ro', base / 'lean/.lake']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
-    for name in ('check.py', 'brief.py', 'proof.sh'):
+    for name in ('check.py', 'brief.py', 'proof_modes.py', 'proof.sh'):
         file = work.parent / name
         argv += ['--ro-bind', file, file]
     for name, file in tools.items():
@@ -406,7 +447,8 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
         argv += ['--setenv', key, value]
     # This is the sandbox PID namespace's /proc, not the host's. No host home, sockets or env.
     return [*argv, '--remount-ro', '/', '--chdir', work.parent, '--', python,
-            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only']
+            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic,
+            *selectors, *([] if full_check else ['--build-only'])]
 
 
 def _safe_log(raw, work):
@@ -430,14 +472,18 @@ def _rejection(code, log):
 
 
 def verify(work, job, stage):
-    """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
+    """Run a pinned one-file preflight, with full kernel replay for cuts and search witnesses."""
     work = Path(work)
     stage = _stage(work, stage, create=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
     try:
         bwrap, runtime = _sandbox_runtime(work)
-        gap = _gap(job)
+        assignment = _assignment(job)
+        gap = _gap(job, assignment)
+        receipt_data, path, _, mode = assignment
+        full_check = _full_check(receipt_data, mode)
+        selectors = selector_flags(cut=job.get('cut'), value=job.get('value'))
         with (work / 'verifier.lock').open('ab') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -451,8 +497,10 @@ def verify(work, job, stage):
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
                 try:
-                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
+                    argv = _sandbox(work, bwrap, runtime, tree, meta, receipt, backing,
+                                    full_check=full_check, selectors=selectors)
+                    result = _exec(argv, 'isolated checker', {}, deadline=CHECK_TIMEOUT,
+                                   output_limit=8192, cwd=attempt, timeout_code=None)
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
@@ -470,8 +518,9 @@ def verify(work, job, stage):
             raise PublishError(f'isolated checker did not produce readiness (exit {code}); see check.log')
         ready = _json(output, 'isolated checker')
         _ready(job, ready, verifier)
-        _require(ready.get('validation') == 'pinned-build', 'isolated preflight did not identify its validation')
-        _require((tree / gap['file']).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
+        expected = 'full-kernel' if full_check else 'pinned-build'
+        _require(ready.get('validation') == expected, 'isolated checker did not identify its validation')
+        _require((tree / path).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
         _save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': ready})
         return ready
     except (OSError, PublishError) as exc:
@@ -509,10 +558,11 @@ def preflight(work, job, ready, stage):
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
-    # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
+    # race.py --ready checks accepted Git only, with no GitHub credentials.
     label = 'upstream compatibility preflight'
+    selectors = selector_flags(cut=job.get('cut'), value=job.get('value'))
     result = _exec([sys.executable, work.parent / 'race.py', '--receipt', attempt / 'checker-receipt.json',
-                    '--ref', current, '--ready', ready_path], label, env, deadline=45, cwd=work.parent)
+                    '--ref', current, '--ready', ready_path, *selectors], label, env, deadline=45, cwd=work.parent)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
     report = _json(_ok(result, label), label)
@@ -522,6 +572,10 @@ def preflight(work, job, ready, stage):
     _save_json(stage / 'race-submit.json', report)
     if report.get('present') is True:
         raise Settled(f'assigned path already exists on accepted main at {current}')
+    if report.get('cut_collision') is True:
+        raise CutInUse(f'cut number {job["cut"]} is already in use on accepted main; choose a new cut number')
+    if job.get('cut') is not None:
+        _require(report.get('cut_collision') is False, 'upstream preflight did not establish cut number status')
     _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
 
@@ -593,7 +647,10 @@ def make_commit(work, job, ready, stage):
 
 def _branch(job):
     gap, _, _ = _candidate(job)
-    return f"{gap}-{job['source_sha'][:16]}"
+    cut, value = job.get('cut'), job.get('value')
+    selector = f'-cut-{cut}' if cut is not None else f'-value-{value}' if value is not None else ''
+    unleased = '-unleased' if job.get('unleased') is True else ''
+    return f"{gap}{selector}-{job['source_sha'][:16]}{unleased}"
 
 
 def _ssh_git(work, *args, deadline):
@@ -681,8 +738,11 @@ def _pr_identity(pr, job, commit):
         raise PublishError('GitHub did not return a complete PR identity') from None
     _require(matches, 'upstream PR identity differs from the fixed owner, base, head or commit')
     body = pr.get('body')
-    _require(isinstance(body, str) and body.partition('\n')[0].rstrip('\r') == _lease_line(job),
-             'upstream PR does not identify this exact lease')
+    if job.get('unleased') is True:
+        _require(body in ('', None), 'unleased PR unexpectedly contains a body or Lease line')
+    else:
+        _require(isinstance(body, str) and body.partition('\n')[0].rstrip('\r') == _lease_line(job),
+                 'upstream PR does not identify this exact lease')
     return number
 
 
@@ -695,13 +755,14 @@ def find_pr(work, job, commit):
 
 
 def create_pr(_work, job, commit):
-    """Exactly one POST, after the caller has obtained its final exact desk beat."""
+    """Exactly one POST; the caller owns the final beat or explicit unleased authorization."""
     # Pure checks here only: the runner already pinned and checked the commit, looked for a PR,
     # and performed the last desk beat. Do not add any external interaction before the POST.
     _sha(commit)
     branch = _branch(job)
+    body = '' if job.get('unleased') is True else _lease_line(job) + '\n'
     pr = _gh('POST', 'pulls', ('title', job['gap']), ('head', f'{OWNER}:{branch}'),
-             ('base', 'main'), ('body', _lease_line(job) + '\n'))
+             ('base', 'main'), ('body', body))
     return _pr_identity(pr, job, commit)
 
 
