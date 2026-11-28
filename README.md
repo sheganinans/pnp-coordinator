@@ -450,6 +450,8 @@ On authorized EC2, start the one `pnp-ec2-proof-recovery.service` using `bash op
 
 When the desk STOP guard or checked-pool projection cannot read SQLite because of a lock or required hot rollback, Recovery reports `source-hold` with `desk-stop-read-busy` or `desk-projection-read-deferred`. It leaves rollback to the writer, keeps existing research invocations, and withholds new research and pool offers until the read succeeds. It wakes on a journal event or a one-second local deadline. Ordinary intake and lifecycle checks are unchanged; a confirmed STOP still cancels affected work.
 
+Recovery only writes nomination expiry when a nomination is due. If that check or commit hits a busy research journal, `source-hold` reports `research-expiry-deferred`; the controller retains running studies, temporarily withholds new work and pool offers, and rechecks on a journal wake or one-second local deadline. This does not retry external actions or change desk intake.
+
 Within `proof_shell`, `mktemp` can allocate temporary files under `$TMPDIR`. That directory is fresh for every call. Keep anything needed by a second call in the working directory (`/scratch/hypothesis`), which is the only scratch subtree retained.
 
 GitHub throttling pauses only PR corroboration until its reported reset, or until a fresh advisory observation when no reset is supplied. Holds apply to the authenticated transport that observed them, not an older anonymous source. The controller retains pending screenings and reports the hold once; accepted transfers, checked-stage routing, and desk work continue.

@@ -376,6 +376,37 @@ class SlotDispatch(unittest.TestCase):
                 self.assertTrue(ctl.cancel.is_set())
                 self.assertEqual(db.execute('SELECT count(*) FROM research').fetchone()[0], 0)
 
+    def test_nomination_expiry_avoids_idle_writes_and_recovers_from_real_reader_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            path = work / 'research.sqlite3'
+            with controller.connect(path) as db, controller.connect(path) as reader:
+                db.executescript(controller.SCHEMA)
+                db.execute('PRAGMA busy_timeout=0')
+                with db:
+                    feed._offer(db, 'L-study-fixture', controller.nomination.KIND, 'a', 'b' * 40, {'expires': 10})
+                reader.execute('BEGIN')
+                reader.execute('SELECT count(*) FROM observation').fetchone()
+                ctl = controller.Controller(db, path, work, work, work, None, None)
+                running = Future()
+                ctl.active[running] = ('model', 'running', 'L-meta-42', None)
+
+                with (patch.object(controller.desk, '_guard_stop'),
+                      patch.object(feed, 'sync', return_value=False),
+                      patch.object(controller.checked_pool, 'status', return_value={'artifacts': []}),
+                      patch.object(controller.time, 'time', return_value=9) as clock):
+                    self.assertEqual(ctl.step(), 'held')  # Do not attempt a no-op expiry COMMIT.
+                    clock.return_value = 10
+                    self.assertEqual(ctl.step(), 'research-expiry-deferred')
+                    self.assertFalse(db.in_transaction)
+                    self.assertIn(running, ctl.active)
+                    self.assertEqual(reader.execute('SELECT phase FROM observation').fetchone()[0], 'new')
+                    reader.rollback()
+                    self.assertEqual(ctl.step(), 'held')
+                    self.assertEqual(db.execute('SELECT phase FROM observation').fetchone()[0], 'expired')
+                    self.assertIn(running, ctl.active)
+                    self.assertEqual(db.execute('SELECT count(*) FROM research').fetchone()[0], 0)
+
     def test_checked_pool_projection_defers_a_real_hot_desk_journal(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

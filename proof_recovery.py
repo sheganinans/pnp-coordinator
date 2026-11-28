@@ -41,14 +41,19 @@ WATCH_FILES = {'frontier.sqlite3', 'state.sqlite3', 'research.sqlite3', 'opportu
 SESSION = re.compile(r'[a-zA-Z0-9_.-]{1,100}')
 STOP_READ_BUSY = 'desk-stop-read-busy'
 POOL_READ_BUSY = 'desk-projection-read-deferred'
-DESK_READ_HOLDS = (STOP_READ_BUSY, POOL_READ_BUSY)
+EXPIRY_BUSY = 'research-expiry-deferred'
+SQLITE_HOLDS = (STOP_READ_BUSY, POOL_READ_BUSY, EXPIRY_BUSY)
+
+
+def _sqlite_busy(code):
+    return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def _desk_read_blocked(exc):
     code = getattr(exc, 'sqlite_errorcode', 0)
     # In DELETE journal mode a read-only connection must let the writer
     # perform hot rollback. Never follow it into a read-write connection.
-    return code == sqlite3.SQLITE_READONLY_ROLLBACK or (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return code == sqlite3.SQLITE_READONLY_ROLLBACK or _sqlite_busy(code)
 
 
 def connect(path):
@@ -420,8 +425,18 @@ class Controller:
         self.pool_projection = changed
 
     def step(self):
-        with self.db:
-            nomination.expire(self.db, time.time())
+        now = time.time()
+        try:
+            expires = nomination.next_expiry(self.db)
+            if expires is not None and expires <= now:
+                with self.db:
+                    nomination.expire(self.db, now)
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_busy(getattr(exc, 'sqlite_errorcode', 0)):
+                raise
+            # A failed expiry transaction rolls back before this hold. Do not
+            # start any work or replay a larger step across external effects.
+            return EXPIRY_BUSY
         try:
             desk._guard_stop(self.work)
             stopped = False
@@ -492,16 +507,20 @@ def watch(db, database, work, collection, directory):
                 previous = None
                 while True:
                     sources = controller.step()
-                    board = feed.setting(db, 'board')
-                    pool_ready = sources == 'current' and bool(board) and board == feed.setting(db, 'checked_board')
+                    journal_busy = sources == EXPIRY_BUSY
+                    board = feed.setting(db, 'board') if sources == 'current' else None
+                    pool_ready = bool(board) and board == feed.setting(db, 'checked_board')
                     if (sources, pool_ready) != previous:
                         fcntl.flock(gate_stream, fcntl.LOCK_EX if pool_ready else fcntl.LOCK_UN)
-                        problem = {'problem': sources} if sources in DESK_READ_HOLDS else {}
+                        problem = {'problem': sources} if sources in SQLITE_HOLDS else {}
+                        cursor = {} if journal_busy else {key: feed.setting(db, key)
+                                                         for key in ('cursor', 'board_at', 'pin')}
                         emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
-                             **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')}, **problem)
+                             **cursor, **problem)
                         previous = sources, pool_ready
-                    due = [t for t in (github_wait(db, time.time()), nomination.next_expiry(db)) if t]
-                    if sources in DESK_READ_HOLDS:
+                    due = [] if journal_busy else [t for t in (github_wait(db, time.time()),
+                                                               nomination.next_expiry(db)) if t]
+                    if sources in SQLITE_HOLDS:
                         # Lock release or hot rollback may not produce a matching journal event.
                         due.append(time.time() + 1)
                     wake.wait(min(due) if due else None)
