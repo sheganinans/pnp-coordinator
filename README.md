@@ -264,6 +264,17 @@ Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2
 }
 ```
 
+On EC2, adopt one Main journal follower (`async: true`, `timeout: 0`, `notify: '^lifecycle '`):
+
+```sh
+set -o pipefail
+pattern=$(python3 lifecycle_alerts.py --journal-pattern) || exit
+journalctl --user -b -u pnp-ec2-lifecycle.service --lines=0 --follow --no-pager --output=json \
+  --grep="$pattern" | python3 -u lifecycle_alerts.py
+```
+
+An uncertain final beat alerts with the event time and gap, plus run and revision only when the stored request binds them exactly. The follower does not forward the request identifier or exception. Reconcile the exact fence; the alert does not authorize another beat, PR write, or release. On follower replacement, capture the last journal cursor before stopping the old job and use `--no-tail --after-cursor=CURSOR` instead of `--lines=0`. After attaching, reconcile exact current phases with `python3 lifecycle_runner.py status`; journal delivery does not own transitions.
+
 The runner and desk scheduler are separate; checking or pushing does not take the desk transport lock. New automated fork pushes and PR writes require owner authorization and armed intake. Disarming closes this separate write guard but does not stop scheduled releases or renewals. Follow the [full owner pause procedure](#resume-after-compaction) to stop the supervised work and reconcile interrupted operations. Restarting the lifecycle runner does not arm intake.
 
 The runner uses two independent check slots by default and reserves a separate slot for serialized publication and recovery. `run --check-slots 1` is the resource-constrained mode. Each slot checks a different generation; changing the bound requires restarting only the runner after reconciling active checks and pending remote writes.
