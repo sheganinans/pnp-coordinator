@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -277,33 +278,41 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
 
 
 def leads(examples, statement):
+    if not examples:
+        return []
     wanted = terms(statement)
     numbers = set(re.findall(r"\b\d+\b", statement))
     family = family_signature(statement)
-    freq = Counter(term for item in examples for term in item.terms)
-    weights = {term: 1 + math.log((1 + len(examples)) / (1 + n)) for term, n in freq.items()}
-    unseen = 1 + math.log(1 + len(examples))
+    count = len(examples)
+    average_length = sum(len(item.terms) for item in examples) / count or 1.0
+    freq = Counter(term for item in examples for term in item.terms if term in wanted)
+    idf = {term: math.log((count + 1) / (n + 0.5)) for term, n in freq.items()}
+    k1, b = 1.2, 0.75
 
-    def weight(names):
-        return math.fsum(weights.get(t, unseen) for t in sorted(names))
+    def candidates():
+        for item in examples:
+            shared = wanted & item.terms
+            same_family = family is not None and item.family == family
+            if not (item.same_text or same_family or shared - COMMON):
+                continue
+            # The declaration index uses unique identifiers, so term frequency is binary.
+            norm = k1 * (1 - b + b * len(item.terms) / average_length)
+            score = math.fsum(idf[term] for term in shared) * (k1 + 1) / (1 + norm)
+            numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
+            key = (not item.same_text, -score, not same_family, -numeric, item.path, item.line)
+            yield key, item, same_family, shared
 
-    rows = []
-    for item in examples:
-        shared = wanted & item.terms
-        same_family = family is not None and item.family == family
-        if not (item.same_text or same_family or shared - COMMON or len(shared) >= 2):
-            continue
-        overlap = weight(shared) / max(1, weight(wanted | item.terms))
-        numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
-        reasons = sorted(shared, key=lambda t: (-weights[t], t))[:5]
+    result = []
+    for _, item, same_family, shared in heapq.nsmallest(5, candidates(), key=lambda row: row[0]):
         if item.same_text:
-            tier, why = 0, "same whitespace-normalized statement text"
+            why = "same whitespace-normalized statement text"
         elif same_family:
-            tier, why = 1, "same declaration shape with different numeric parameters"
+            why = "same declaration shape with different numeric parameters"
         else:
-            tier, why = 2, "shared names: " + ", ".join(reasons)
-        rows.append((tier, -overlap, -numeric, item.path, item.line, clip(why, 160)))
-    return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
+            reasons = sorted(shared, key=lambda term: (-idf[term], term))[:5]
+            why = "shared names: " + ", ".join(reasons)
+        result.append(f"- `{item.path}:{item.line}` — {clip(why, 160)}")
+    return result
 
 
 @dataclass(frozen=True)
@@ -516,7 +525,9 @@ def brief(args):
         sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
                                                     notes, note_blobs, min(2, 3 - len(note_ids))))
     sections.extend(["## Nearby proofs to inspect",
-                     "Start with the closest applicable proof at this pin, if any. Matches are leads, not equivalences.",
+                     "Up to five leads from accepted proofs at this pin: exact text first, then BM25 similarity "
+                     "among proofs with the same numeric declaration shape or a shared non-generic identifier. "
+                     "Matches do not establish proof equivalence.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
                      "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
                      "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "

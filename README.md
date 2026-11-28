@@ -204,6 +204,8 @@ Core-only grants (`Mathlib`, `PEqualNP.Defs`, and their submodules) get sparse d
 
 `brief.py` caches accepted declarations by path and blob and ranks the entire pinned corpus. The cache contains no grants or proof bodies; a cold or unavailable cache produces the same ranking from local Git without the Frontier archive.
 
+The initial brief lists up to five nearby accepted proofs. Exact statement text comes first; the rest are ranked by BM25 over declaration identifiers and must share a numeric declaration shape or a non-generic identifier. This ranks references already available from the pinned local tree without a new lookup or model call. The results are leads, not evidence that the method transfers.
+
 ### Upstream stops
 
 The root `STOP` file on accepted upstream `main` pauses the project, not just one assignment. Once observed, stop new desk work, dispatch and publication; preserve frozen candidates and reconcile already attempted writes by readback. An honest release already recorded remains eligible. Main checks the trusted ref and actual jobs, relays the stop to affected leads, and rearms only after the marker has cleared and authority and outstanding operations have been reconciled. An inaccessible server or a PR comment is not a project-wide stop.
