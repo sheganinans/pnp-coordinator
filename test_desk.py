@@ -656,11 +656,48 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         start, params = self.now, {"handle": desk.HANDLE}
         with patch.object(desk.upstream, "available", return_value=False):
-            self.run_schedule(jumps=[start + 15], requests=[
+            self.run_schedule(jumps=[start + 5], requests=[
                 (start, "next", params | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
-                (start + 15, "next", params, reply({"gap": None})),
+                (start + 5, "next", params, reply({"gap": None})),
             ])
         self.assertIsNone(self.status()["intake_target"])
+
+    def test_unhinted_named_empty_refills_ordinary_at_spacing_after_restart(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        start, params = self.now, {"handle": desk.HANDLE}
+        self.run_schedule(jumps=[], requests=[
+            (start, "next", params | {"gap": "L-meta-7"}, reply({"gap": None, "note": "unavailable"})),
+        ])
+        self.assertEqual(self.status()["last_intake"]["outcome"], "no_offer")
+        self.assert_timing(start + 5, start + 5)
+        self.now = start + 4
+        self.run_schedule(jumps=[start + 5, start + 19, start + 20], ordinary_only=False, requests=[
+            (start + 5, "next", params, reply({"gap": None})),
+            (start + 20, "next", params | {"hard": "1"}, reply({"gap": None})),
+        ])
+
+    def test_named_empty_does_not_accelerate_another_exact_request(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        start, params = self.now, {"handle": desk.HANDLE}
+        self.run_schedule(jumps=[], requests=[
+            (start, "next", params | {"gap": "L-meta-7"}, reply({"gap": None})),
+        ])
+        self.cmd("queue-unit", "L-meta-8")
+        self.assert_timing(start + 5, start + 15)
+        self.run_schedule(jumps=[start + 5, start + 14, start + 15], requests=[
+            (start + 15, "next", params | {"gap": "L-meta-8"}, reply({"gap": None})),
+        ])
+
+    def test_named_empty_with_an_explicit_hint_keeps_standard_local_poll(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        start, params = self.now, {"handle": desk.HANDLE}
+        self.run_schedule(jumps=[start + 5, start + 15], requests=[
+            (start, "next", params | {"gap": "L-meta-7"}, reply({"gap": None, "retry_after_s": 300})),
+            (start + 15, "next", params, reply({"gap": None})),
+        ])
 
     def test_targeted_refusal_returns_to_ordinary_then_hard_without_retry(self):
         self.cmd("arm")

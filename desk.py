@@ -348,8 +348,13 @@ def _turn_at(db, authority_floor):
     return max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
 
 
-def _poll_delay(body):
-    return SLOW_POLL_INTERVAL if body and body.get("retry_after_s") == SLOW_SIGNAL else POLL_INTERVAL
+def _poll_delay(body, *, named_empty=False):
+    hint = body.get("retry_after_s") if body is not None else None
+    if hint == SLOW_SIGNAL:
+        return SLOW_POLL_INTERVAL
+    if named_empty and body is not None and hint is None:
+        return SPACING
+    return POLL_INTERVAL
 
 
 def _latest_next(db):
@@ -368,12 +373,17 @@ def _next_observation(row):
     return received, response_object(row["body"])
 
 
-def _poll_at(db):
+def _next_floor(row, observed, body, *, ordinary):
+    named_empty = ordinary and row["gap"] is not None and row["outcome"] == "empty"
+    return observed + _poll_delay(body, named_empty=named_empty)
+
+
+def _poll_at(db, *, ordinary):
     row = _latest_next(db)
     if row is None:
         return 0
     observed, body = _next_observation(row)
-    return observed + _poll_delay(body)
+    return _next_floor(row, observed, body, ordinary=ordinary)
 
 
 def _intake_summary(row, body):
@@ -412,15 +422,12 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
             db.execute("BEGIN")
             proof_tables = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone() is not None
+            latest = None
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
                 out["turn_at"] = _turn_at(db, floor)
                 latest = _latest_next(db)
                 observed, body = _next_observation(latest)
-                if latest is not None:
-                    out["not_before"] = max(out["turn_at"], observed + _poll_delay(body))
-                else:
-                    out["not_before"] = out["turn_at"]
                 if _intake_detail:
                     out["last_intake"] = _intake_summary(latest, body)
                     if latest is not None and proof_tables and db.execute(
@@ -467,6 +474,10 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                 if row is not None:
                     out["intake_target"] = row["gap"]
                     out["intake_proof_of"] = True
+            out["not_before"] = out["turn_at"]
+            if latest is not None:
+                out["not_before"] = max(out["turn_at"], _next_floor(
+                    latest, observed, body, ordinary=out["intake_target"] is None))
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -665,9 +676,13 @@ def apply_reply(db, req, reply, received, a, now):
 def finish(db, req, reply, received, a, now, evidence=None):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
-        delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
+        delay = SPACING
+        if req["action"] == "next":
+            delay = _poll_delay(response_object(reply.body),
+                                named_empty=req["gap"] is not None and outcome == "empty")
         floor = received + delay
-        message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
+        timing = "ordinary refill" if req["action"] == "next" and delay == SPACING else "poll"
+        message = f"empty ({delay}-second {timing})" if outcome == "empty" else outcome
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
     return code, message
@@ -715,7 +730,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     if action != "release":
         floor = _turn_at(db, a["not_before"])
         if action == "next":
-            floor = max(floor, _poll_at(db))
+            floor = max(floor, _poll_at(db, ordinary=gap is None and not args.hard))
         require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:

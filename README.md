@@ -304,7 +304,7 @@ Convert a supported pattern into one bounded local comparison on comparable assi
 
 `schedule` starts with an ordinary request, then makes one paired hard request at the next eligible opportunity. Both use the same local intake timer, release and renewal priority, and five-slot cap; requests never overlap. If the ordinary grant fills slot five, skip its hard companion entirely. When capacity clears or the scheduler restarts, start with ordinary. An unanswered unqualified request can reserve one slot as below; named and hard requests pause until resolved. To opt out of hard requests, restart with `schedule --ordinary-only`.
 
-With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, including exact-unit requests. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.
+With a free slot, `next` normally waits 15 seconds from the previous response, or 60 seconds if JSON `retry_after_s` is the number `600`. A confirmed empty reply to an exact-unit request with no non-null `retry_after_s` allows **ordinary refill** at the existing five-second transport spacing. It does not accelerate another exact or hard request. Any other explicit body hint keeps the standard 15-second wait, including a string `"600"`. `Retry-After` headers and HTTP 429 alone do not set a different cadence. An uncertain reply is not an empty reply and retains its recovery gate.
 
 ### Requesting an exact unit
 
