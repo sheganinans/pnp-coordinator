@@ -15,6 +15,7 @@ In status reports use [readiness and hold terms](GLOSSARY.md#readiness-and-holds
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is held for read-only reconciliation, not permission to replay.
    Adopt the [own-PR observer and journal follower](#github-feedback-on-our-pull-requests). On resume, triage pending IDs even if no alert arrived. Reconcile actual feedback jobs and delegate anything requiring action.
    Adopt the [local dispatch sweep](#local-dispatch-sweep) separately. Run `python3 dispatch_sweep.py status` to recover prepared assignments and held-lease exceptions, and compare against actual omp jobs. In the [native live terminal](#native-live-terminal), the host owns dispatch and no waiter is needed. In a stock Main session, adopt or arm its one `wait-ready` fallback while intake is armed.
+   Adopt the single [native dispatch fault follower](#native-dispatch-alerts) in Native Main; a TUI warning alone does not wake Proof Ops.
 4. Look up archived evidence only when it can answer a concrete question. `frontier.py status` reports retained checkpoints, not live upstream freshness. `frontier.py structure GAP --pin SHA` and `history GAP` query the archive; use the fresh accepted Git pin for current proof work.
 
 ### Operator tools
@@ -88,6 +89,19 @@ For an authorized non-EC2 stock-to-native migration, `bash ops/native-main.sh ch
 For a planned Main restart with active leads, use `python3 desk.py drain` instead of `disarm`. This durable gate stops only new grants, including manual `next`, while allowing current grants to finish, publish, renew, and release. Wait for no active grants or publication effects; known quarantines remain fenced. Switch the exact transcript, verify its attached event and supervised services, then run `python3 desk.py undrain`. `undrain` never arms a disarmed desk or clears STOP/uncertainty.
 
 `ops/native-proof-policy.json` controls ordering of ready runs (`ledger` or earliest `expiry` first), prior work notes (0–5), and method guidance for new leads. The host reads it through `native_dispatch.py policy` before each ready batch and records its digest on `invoking`. Validate a candidate off the active path, save the last good bytes, then atomically replace the policy and confirm its digest on a subsequent dispatch. Held leads keep their existing scope; no intake drain or Main restart is needed. An invalid update keeps the last good policy and reports `fault: policy`; an invalid initial policy blocks attachment. Restore the previous valid bytes atomically to roll back. This cannot change grants, tool scopes, receipt ownership or closeout.
+
+#### Native dispatch alerts
+
+Native Main shows a terminal warning and writes a durable `fault` event. Use one local Bash follower in Proof Ops with `async: true`, `timeout: 0`, and `notify: '^native dispatch alert '`. Adopt the existing follower on compaction instead of starting a duplicate:
+
+```sh
+set -o pipefail
+tail -n 0 -F -- .workdir/native-dispatch-events.jsonl |
+  jq --unbuffered -Rr 'fromjson? | select(.event.state == "fault") |
+    "native dispatch alert " + ({at, operation:.event.operation, gap:.event.gap} | tojson)'
+```
+
+After reattaching, review exact saved faults since the last observed event if the follower was absent. On alert, use the timestamp and operation to inspect the exact journal event and compare actual jobs and dispatch status. A `proof-hint` fault affects optional reviewed-card delivery, not intake or worker admission. Do not replay a possibly delivered hint, launch a duplicate worker, or drain intake based on a fault alone. The follower only reads the journal; unsaved TUI warnings are not covered by it.
 
 ### EC2 worker recovery
 
