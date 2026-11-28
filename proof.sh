@@ -28,6 +28,12 @@ verifier_lock() {
   exec 9>>"$work/verifier.lock"
   flock "$1" 9 || fail 'verifier is in use; retry between checks'
 }
+run_diagnostic() {
+  if [[ -e $work/lean-resources.json || -L $work/lean-resources.json ]]; then
+    exec python3 "$root/lean_budget.py" --work "$work" --kind diagnostic -- "$@"
+  fi
+  exec "$@"
+}
 attach() {
   local tree=$1 packages target
   for f in lean/lean-toolchain lean/lake-manifest.json; do
@@ -107,9 +113,9 @@ case ${1:-help} in
     attach "$tree"
     case $action in
       attach) echo 'Pinned packages attached.';;
-      build) verifier_lock -s; cd "$tree/lean"; exec "$base/tools/build.sh" "$@";;
+      build) verifier_lock -s; cd "$tree/lean"; run_diagnostic "$base/tools/build.sh" "$@";;
       serve) cd "$tree/lean"; exec "$PEQUALNP_REAL_LAKE" serve;;
-      check) [[ $# == 3 ]] || fail 'check needs proof file, exact statement file, and check|refute|reduce'; verifier_lock -s; export PEQUALNP_REPO_ROOT="$tree"; exec node "$base/tools/check-lean.mjs" "$(realpath -e "$1")" "$(realpath -e "$2")" "$3";;
+      check) [[ $# == 3 ]] || fail 'check needs proof file, exact statement file, and check|refute|reduce'; verifier_lock -s; export PEQUALNP_REPO_ROOT="$tree"; run_diagnostic node "$base/tools/check-lean.mjs" "$(realpath -e "$1")" "$(realpath -e "$2")" "$3";;
     esac;;
   help) printf '%s\n' 'bash proof.sh prepare [source [ref]] | fetch | compatible OLD NEW | verifier [SHA]' 'bash proof.sh attach | build MODULE | serve | check FILE STATEMENT MODE' 'PNP_TREE selects a prepared task worktree; the runtime is always local.';;
   *) fail 'unknown command; see bash proof.sh help';;

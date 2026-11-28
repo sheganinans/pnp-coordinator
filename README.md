@@ -238,9 +238,18 @@ Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2
   "command": "exec python3 -u lifecycle_runner.py run",
   "pty": true,
   "ready": {"log": "^lifecycle ready", "timeout": 15},
-  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |check-timeout |reconcile |final_beat_)"
+  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |check-(timeout|resource-fault) |reconcile |final_beat_)"
 }
 ```
+
+On EC2, attach one Main journal follower (`async: true`, `timeout: 0`) with notification filter `^lifecycle (candidate-ready|check-timeout|check-resource-fault|repair|blocked|reconcile) `:
+
+```sh
+exec journalctl --user -b -u pnp-ec2-lifecycle.service --lines=0 --follow --no-pager --output=cat \
+  --grep='^lifecycle (candidate-ready|check-timeout|check-resource-fault|repair|blocked|reconcile) '
+```
+
+After attaching, reconcile exact current phases with `python3 lifecycle_runner.py status`; journal delivery does not own transitions.
 
 The runner and desk scheduler are separate; checking or pushing does not take the desk transport lock. New automated fork pushes and PR writes require owner authorization and armed intake. Disarming closes this separate write guard but does not stop scheduled releases or renewals. Follow the [full owner pause procedure](#resume-after-compaction) to stop the supervised work and reconcile interrupted operations. Restarting the lifecycle runner does not arm intake.
 
@@ -285,6 +294,18 @@ If the candidate reached readiness but a newer accepted pin made it incompatible
 If the exact head/ref lookup returns absent after interruption, keep the reservation until Main has independent evidence that the write did not occur. Stop the lifecycle runner after reconciling its active work and run `python3 lifecycle_runner.py resolve-no-effect "$RUN" --evidence 'OBSERVED INDICATION'` for that exact run. It checks the exact remote state again and moves the reservation to `blocked` for operator disposition. It does not requeue the candidate, create a PR, or release the lease.
 
 If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` without POSTing or dropping the fence. Use the same no-effect command only after establishing exact upstream PR absence and reconciling the known fork write; the frozen commit and other evidence are retained.
+
+### Lean build resource boundaries
+
+On the EC2 owner, the private `.workdir/lean-resources.json` opts trusted Bubblewrap checks and local `proof.sh build` / `proof.sh check` diagnostics into the same cgroup v2 resource guard. Each invocation has its own memory and swap counters under `pnp-lean.slice`; the slice can bound their combined usage without reducing the two checker slots. The guard limits the build process tree, not the lead or scheduler. Shell commands that bypass the proof wrapper are not covered; use it for Lean diagnostics, not a direct `lake` invocation.
+
+The policy has `trusted` and `diagnostic` objects, each with `memory_max_bytes` and `swap_max_bytes`. JSON `null` measures without imposing that individual limit. Only use telemetry-only settings while collecting sizing evidence. Keep the policy owner-only. An absent policy preserves portable behavior; an invalid policy or failed scope setup is a local infrastructure fault, not permission to retry unbounded.
+
+Use `memory.json` in the exact lifecycle attempt alongside `check-timings.json` and `check.log`; local diagnostics retain `.workdir/lean-diagnostics/build-*.json`. Compare charged peak memory, swap peak, and kernel OOM counters, not summed RSS. A kernel-confirmed memory kill shows `lifecycle check-resource-fault GAP … revision N`; the revision is `blocked`, not rejected or timed out. Reconcile the exact report before retrying or releasing; do not rerun unchanged bytes under the same exhausted resource envelope. Include `check-resource-fault` in Main's lifecycle alert filter.
+
+For the 32 GiB EC2 owner, install `ops/pnp-lean.slice` under the owner's `~/.config/systemd/user/` and run `systemctl --user daemon-reload`; do not enable it for boot. New scopes activate it as needed. Install `ops/ec2-lean-resources.json` atomically at `.workdir/lean-resources.json` with mode 0600. The initial per-build limits are 24 GiB RAM / 2 GiB swap for a trusted check and 22 GiB / 1 GiB for a diagnostic. The shared ceiling is 24 GiB RAM and 2 GiB swap, leaving about 6.8 GiB outside the slice on this host. A lone trusted check can use the available Lean budget; these caps are protective bounds, not capacity estimates for all proofs.
+
+Verify effective slice limits and exact reports for both build kinds. Change limits only at a build boundary after measuring single and overlapping builds; tightening a slice with live jobs can kill them. Retain the previous policy, logs, and frozen bytes for rollback. Keep the 15-minute trusted wall deadline and two checker slots independent of memory limits. Neither intake nor renewal needs to pause.
 
 ### Measuring throughput
 
@@ -434,9 +455,9 @@ Request isolated manual analysis only for a concrete question. Run `omp --config
 
 ## Upstream policy review
 
-Run one independent service `pnp-upstream-policy`: `exec python3 -u upstream_policy.py watch`, readiness `^upstream policy ready$`, notification `^upstream policy review `. It samples public `join.txt`, the desk frontend, and the accepted Git pin in the trusted proof checkout every five minutes. It does not touch the desk scheduler or fetch Git itself. Repository coverage is `tools/pnp.sh`, `CONTRIBUTING.md`, `tools/check-lean.mjs`, and supported script/workflow files under `.github/` and `tools/bin`. It retains observed versions, not every intermediate deployment or commit. Website UI changes are advisory; an unavailable source is not treated as removed.
+Run one independent service `pnp-upstream-policy`: `exec python3 -u upstream_policy.py watch`, readiness `^upstream policy ready$`, notification `^upstream policy review `. It samples public `join.txt`, the desk frontend, and the accepted Git pin in the trusted proof checkout every five minutes. It does not touch the desk scheduler or fetch Git itself. Repository coverage is `tools/pnp.sh`, `CONTRIBUTING.md`, `tools/check-lean.mjs`, `tools/check-lean-memory.mjs`, and supported script/workflow files under `.github/` and `tools/bin`. It retains observed versions, not every intermediate deployment or commit. Website UI changes are advisory; an unavailable source is not treated as removed.
 
-Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-action|adopted|escalated 'reason'`; `inbox --all` includes reviewed versions. Review admissions/leases, proof/checker, and publication/credit changes against the owning source. A baseline, heuristic triage label, alert, or review record never changes code, credentials, or authority. Resolve consequential differences before affected work; do not silently relax the coordinator's policy. If the watcher is stopped, `scan` takes a one-shot sample under the same lock.
+Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-action|adopted|escalated 'reason'`; `inbox --all` includes reviewed versions. Review admissions/leases, proof/checker, checker/resources, and publication/credit changes against the owning source. For checker/resource changes, compare upstream memory, swap, OOM attribution, and time limits with the local runner and recent per-attempt evidence. Keep local headroom and lease semantics independent of upstream hardware; send material compatibility or throughput changes to Project Lead. A baseline, heuristic triage label, alert, or review record never changes code, credentials, or authority. Resolve consequential differences before affected work. If the watcher is stopped, `scan` takes a one-shot sample under the same lock.
 
 ## Local maintenance
 

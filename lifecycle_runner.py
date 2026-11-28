@@ -76,6 +76,10 @@ class Runner:
         except publisher.CheckTimedOut as exc:
             if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
                 print(f'lifecycle check-timeout {job["gap"]} revision {job["revision"]}; release queued', flush=True)
+        except publisher.CheckResourceFault as exc:
+            if lifecycle.transition(self.work, job, 'blocked', now=self.clock(), message=str(exc)):
+                print(f'lifecycle check-resource-fault {job["gap"]} {Path(job["run"]).name} '
+                      f'revision {job["revision"]}', flush=True)
         except publisher.PublishError as exc:
             self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE:

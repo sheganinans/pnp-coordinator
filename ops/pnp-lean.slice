@@ -1,0 +1,7 @@
+[Unit]
+Description=Combined memory budget for PNP Lean builds on the 32 GiB EC2 owner
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=24G
+MemorySwapMax=2G

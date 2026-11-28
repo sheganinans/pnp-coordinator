@@ -1,0 +1,4 @@
+{
+  "trusted": { "memory_max_bytes": 25769803776, "swap_max_bytes": 2147483648 },
+  "diagnostic": { "memory_max_bytes": 23622320128, "swap_max_bytes": 1073741824 }
+}

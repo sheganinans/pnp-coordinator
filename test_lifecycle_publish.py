@@ -1,11 +1,14 @@
 from argparse import Namespace
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from textwrap import dedent
 import sys
+import time
 import unittest
 from unittest.mock import call, patch
 
@@ -105,6 +108,61 @@ class PublicationBoundaries(unittest.TestCase):
                     publish.verify(work, candidate(), stage)
             self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
 
+    def test_budget_resource_fault_wins_over_checker_output_and_preserves_attempt(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        stage = work / 'verify' / 'memory'
+        sandbox = ['not-a-real-sandbox']
+        metrics = {'outcome': 'oom', 'memory_peak_bytes': 123456789, 'memory_swap_peak_bytes': 0,
+                   'memory_events': {'oom': 1, 'oom_kill': 1}, 'elapsed_seconds': 2.375}
+        before = time.monotonic()
+
+        def killed(budget_work, argv, *, kind, report, deadline, cwd, env, stdin, stdout, stderr):
+            self.assertEqual((budget_work, argv, kind, env, stdin),
+                             (work, sandbox, 'trusted', {}, subprocess.DEVNULL))
+            self.assertEqual(report, cwd / 'memory.json')
+            self.assertEqual(cwd.parent, stage)
+            self.assertGreaterEqual(deadline, before + 900)
+            self.assertLessEqual(deadline, time.monotonic() + 900)
+            report.write_text(json.dumps(metrics))
+            stdout.write(b'x' * 8193)
+            stderr.write(b'x' * publish.LOG_LIMIT + b'\nREJECTED (does-not-compile): fake verdict\n')
+            raise publish.lean_budget.ResourceFault('build was OOM killed')
+
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', return_value=(PIN, None, None, None)),
+              patch.object(publish, '_sandbox', return_value=sandbox),
+              patch.object(publish.lean_budget, 'enabled', return_value=True),
+              patch.object(publish.lean_budget, 'run', side_effect=killed)):
+            with self.assertRaisesRegex(publish.CheckResourceFault, 'no verdict'):
+                publish.verify(work, candidate(), stage)
+
+        attempt, = stage.glob('attempt.*')
+        self.assertEqual(json.loads((attempt / 'memory.json').read_text()), metrics)
+        log = (stage / 'check.log').read_text()
+        self.assertEqual((attempt / 'check.log').read_text(), log)
+        self.assertTrue(log.startswith('[earlier diagnostic omitted]\n'))
+        self.assertIn('fake verdict', log)
+        self.assertIn('exhausted its memory budget', log)
+        self.assertFalse((stage / 'publisher-ready.json').exists())
+
+    def test_budget_timeout_is_distinct_from_child_exit_and_invalid_policy_never_runs(self):
+        work = self.work()
+        budget = (work, work / 'memory.json')
+        argv = ['not-a-real-checker']
+        with (patch.object(publish.lean_budget, 'enabled', return_value=True) as enabled,
+              patch.object(publish.lean_budget, 'run', side_effect=[None, 124]) as run,
+              patch.object(publish.subprocess, 'Popen') as unbounded):
+            timeout = publish._exec(argv, 'checker', {}, deadline=1, timeout_code=None, budget=budget)
+            child_exit = publish._exec(argv, 'checker', {}, deadline=1, timeout_code=None, budget=budget)
+            self.assertEqual(timeout, (None, b'', b'\nchecker: timed out after 1s\n'))
+            self.assertEqual(child_exit, (124, b'', b''))
+            enabled.side_effect = publish.lean_budget.BudgetError('invalid policy')
+            with self.assertRaisesRegex(publish.PublishError, 'Lean build budget'):
+                publish._exec(argv, 'checker', {}, deadline=1, timeout_code=None, budget=budget)
+            self.assertEqual(run.call_count, 2)
+            unbounded.assert_not_called()
+
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):
         gh.return_value = {'login': publish.OWNER}
@@ -201,6 +259,78 @@ class PublicationBoundaries(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('git'), 'local Git required')
 class LocalCommit(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ('bash', 'flock', 'python3')),
+                         'proof.sh diagnostic tools required')
+    def test_proof_sh_diagnostics_opt_in_and_keep_verifier_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / '.workdir'
+            base = work / 'proofs'
+            runtime = work / 'runtime'
+            lean = base / 'lean'
+            lean.mkdir(parents=True)
+            subprocess.run(['git', 'init', '-q', '--template=', base], check=True)
+            shutil.copyfile(race.ROOT / 'proof.sh', root / 'proof.sh')
+            for pin in ('lean-toolchain', 'lake-manifest.json'):
+                (lean / pin).write_text('pinned\n')
+            elan = runtime / 'elan' / 'bin'
+            elan.mkdir(parents=True)
+            for pin in ('lean-toolchain', 'lake-manifest.json'):
+                shutil.copyfile(lean / pin, runtime / pin)
+            lake = elan / 'lake'
+            lake.touch(mode=0o700)
+            mathlib = runtime / 'packages/mathlib/.lake/build/lib/lean'
+            mathlib.mkdir(parents=True)
+            (mathlib / 'Mathlib.olean').touch()
+            tools = base / 'tools'
+            tools.mkdir()
+            build = tools / 'build.sh'
+            build.write_text('#!/usr/bin/env bash\nprintf "build:%s\\n" "$@"\n')
+            build.chmod(0o700)
+            # Replace the backend, not the shell dispatch being tested.
+            (root / 'lean_budget.py').write_text(dedent('''\
+                import fcntl
+                import json
+                import os
+                from pathlib import Path
+                import sys
+
+                work = Path(sys.argv[2])
+                assert os.fstat(9).st_ino == (work / 'verifier.lock').stat().st_ino
+                with (work / 'verifier.lock').open('ab') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError('verifier lock was not held')
+                print(json.dumps([sys.argv[1:], os.getcwd(), os.environ.get('PEQUALNP_REPO_ROOT')]))
+                raise SystemExit(137)
+                '''))
+
+            def proof(*args):
+                return subprocess.run(['bash', root / 'proof.sh', *args], cwd=root,
+                                      env={'PATH': os.environ['PATH'], 'PNP_TREE': str(base)},
+                                      capture_output=True, text=True, timeout=10)
+
+            legacy = proof('build', '+Example')
+            self.assertEqual((legacy.returncode, legacy.stdout), (0, 'build:+Example\n'), legacy.stderr)
+            (work / 'lean-resources.json').touch()
+            attach = proof('attach')
+            self.assertEqual(attach.returncode, 0, attach.stderr)
+            prefix = ['--work', str(work), '--kind', 'diagnostic', '--']
+            result = proof('build', '+Example')
+            self.assertEqual(result.returncode, 137, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [prefix + [str(build), '+Example'], str(lean), None])
+
+            source, statement = root / 'candidate.lean', root / 'statement.txt'
+            source.touch()
+            statement.touch()
+            result = proof('check', source.name, statement.name, 'check')
+            self.assertEqual(result.returncode, 137, result.stderr)
+            command = ['node', str(tools / 'check-lean.mjs'), str(source), str(statement), 'check']
+            self.assertEqual(json.loads(result.stdout), [prefix + command, str(root), str(base)])
+
     def test_preflight_checks_the_exact_accepted_path_and_readiness_pin(self):
         scratch = race.ROOT / '.workdir' / 'verify'
         scratch.mkdir(parents=True, exist_ok=True)

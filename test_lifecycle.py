@@ -299,6 +299,30 @@ class Lifecycle(unittest.TestCase):
         calls.push.assert_not_called()
         calls.create_pr.assert_not_called()
 
+    def test_checker_resource_fault_blocks_without_rejecting_or_releasing(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        message = "isolated checker exhausted its memory budget; no verdict, see check.log"
+        calls.verify.side_effect = publisher.CheckResourceFault(message)
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        output = StringIO()
+        with redirect_stdout(output):
+            runner.verify(self.job())
+        status = self.inspect(cap)
+        self.assertEqual((status["phase"], status["reason"], status["release"], status["pr"]),
+                         ("blocked", None, None, None))
+        self.assertEqual(output.getvalue().splitlines(),
+                         [f"lifecycle check-resource-fault {GAP} {run.name} revision 1"])
+        self.assertEqual(status["message"], message)
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.query("SELECT source FROM lead_job WHERE lease=?", lease)[0][0], SOURCE)
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+        calls.create_pr.assert_not_called()
+
     def test_late_checker_deadline_cannot_release_a_replacement_revision(self):
         _, _, run, cap = self.issue()
         self.write_candidate(run)

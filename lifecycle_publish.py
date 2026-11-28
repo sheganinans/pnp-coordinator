@@ -17,6 +17,7 @@ import time
 import unicodedata
 
 import desk
+import lean_budget
 from brief import only_core_imports, receipt_fields
 from desk import uuid_ok
 from verdict import REPO
@@ -56,6 +57,14 @@ class Rejected(PublishError):
 
 class CheckTimedOut(PublishError):
     """The isolated verifier exhausted its wall-clock budget without a verdict."""
+
+
+class CheckResourceFault(PublishError):
+    """The kernel reported an OOM in the isolated verifier's build cgroup."""
+
+    def __init__(self, message, stderr=b''):
+        super().__init__(message)
+        self.stderr = stderr
 
 
 class Settled(PublishError):
@@ -175,35 +184,53 @@ def _network_env(*, github=False, ssh=False):
     return env
 
 
-def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124):
+def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024,
+          timeout_code=124, budget=None):
     # Neither arbitrary compiler output nor remote messages belong in exceptions or the journal.
     # File-backed capture bounds RAM and keeps tool arguments/parent environment out of errors.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        resource_fault = False
+        returncode = None
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, close_fds=True,
-                                    stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                                    stdout=out, stderr=err)
+            if budget is not None and lean_budget.enabled(budget[0]):
+                returncode = lean_budget.run(budget[0], argv, kind='trusted', report=budget[1],
+                                             deadline=time.monotonic() + deadline,
+                                             cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                             stdout=out, stderr=err)
+            else:
+                proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, close_fds=True,
+                                        stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                        stdout=out, stderr=err)
+                try:
+                    proc.communicate(data, timeout=deadline)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    returncode = None
+                else:
+                    returncode = proc.returncode
+        except lean_budget.ResourceFault:
+            resource_fault = True
+        except lean_budget.BudgetError:
+            raise PublishError(f'{label}: could not establish or account for the Lean build budget') from None
         except OSError:
-            raise PublishError(f'{label}: could not start command') from None
-        try:
-            proc.communicate(data, timeout=deadline)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+            raise PublishError(f'{label}: could not start or wait for command') from None
+        if not resource_fault and returncode is None:
             err.seek(0, os.SEEK_END)
             err.write(f'\n{label}: timed out after {deadline}s\n'.encode())
             returncode = timeout_code
-        else:
-            returncode = proc.returncode
-        out.seek(0)
-        output = out.read(output_limit + 1) if returncode is not None else b''
-        _require(len(output) <= output_limit, f'{label}: oversized response')
         size = err.seek(0, os.SEEK_END)
         err.seek(max(0, size - LOG_LIMIT))
         diagnostic = (b'[earlier diagnostic omitted]\n' if size > LOG_LIMIT else b'') + err.read(LOG_LIMIT)
+        if resource_fault:
+            raise CheckResourceFault('isolated checker exhausted its memory budget; no verdict, see check.log',
+                                     diagnostic)
+        out.seek(0)
+        output = out.read(output_limit + 1) if returncode is not None else b''
+        _require(len(output) <= output_limit, f'{label}: oversized response')
         return returncode, output, diagnostic
 
 
@@ -452,7 +479,13 @@ def verify(work, job, stage):
                 staged = time.monotonic()
                 try:
                     result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
+                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None,
+                                   budget=(work, attempt / 'memory.json'))
+                except CheckResourceFault as exc:
+                    log = _safe_log(exc.stderr, work) + f'\n{exc}\n'
+                    _save(log_path, log.encode())
+                    _save(stage / 'check.log', log.encode())
+                    raise
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
