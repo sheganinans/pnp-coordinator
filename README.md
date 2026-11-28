@@ -114,6 +114,8 @@ Use the same regex for `notify`. Check the existing journal and live status firs
 
 Leads and their specialists may use the optional local tools from assigned scratch without asking Main. New briefs list `SAT_BIN` and `PROOF_TOOLS_BIN`; pass the paths and bounds to specialists. Main provisions the cache once, outside grant preparation, dispatch and the trusted checker. Never install packages per grant or modify a shared environment. If a tool is missing, continue without it.
 
+For a useful standalone SAT probe, start with a 60–150 second wall cap unless the check warrants a different bound. Cap memory and total batch cost, not just each shard. If it times out, test a changed premise (for example, a justified smaller shard or tighter encoding) rather than repeating the batch. Budget several minutes for one selected probe only when prior evidence gives it a concrete path to advance the proof and leaves room to replay or check the result. Record the encoding, shard bounds, cap, outcome, and what would justify continuing. Timeout or `UNKNOWN` is not a verdict; an `UNSAT` result covers only the justified encoded space. Neither a solver cap nor a solver verdict is a lease disposition.
+
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 
 ```sh
