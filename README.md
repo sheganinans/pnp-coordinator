@@ -11,6 +11,7 @@
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
    Adopt the [own-PR observer and journal follower](#github-feedback-on-our-pull-requests). On resume, triage pending IDs even if no alert arrived. Reconcile actual feedback jobs and delegate anything requiring action.
    Adopt the [local dispatch sweep](#local-dispatch-sweep) separately. Run `python3 dispatch_sweep.py status` to recover ready runs and held-lease exceptions, and compare against actual omp jobs. In the [native live terminal](#native-live-terminal), the host owns dispatch and no waiter is needed. In a stock Main session, adopt or arm its one `wait-ready` fallback while intake is armed.
+   On EC2, adopt the sweep's preparation-exception follower separately from native launch alerts. Reconcile retained `fault` and `settled` events for any still-held, unprepared generation.
 4. Look up archived evidence only when it can answer a concrete question. `frontier.py status` reports retained checkpoints, not live upstream freshness. `frontier.py structure GAP --pin SHA` and `history GAP` query the archive; use the fresh accepted Git pin for current proof work.
 
 ### Operator tools
@@ -193,6 +194,14 @@ The top-level `undispatched` list contains gap IDs of registered leases without 
 ### Local dispatch sweep
 
 Adopt `pnp-ec2-dispatch.service` on EC2. With Omp supervision elsewhere, run one `pnp-dispatch-sweep`: `exec python3 -u dispatch_sweep.py watch`, readiness `^dispatch sweep ready`, notification `^dispatch (ready |settled |fault |expired-held |stranded-decision |standby)`. Routine queued and in-flight release transitions stay in the log and status. The sweep reads the local ledger once per second and starts eligible preparations independently; it never launches a lead or takes a desk transport turn. A lost notification cannot stop preparation or erase a ready binding.
+
+On EC2, keep one Proof Ops journal follower for preparation exceptions, separate from native launch and proof-hint alerts. Adopt it from `proc://` on resume. If absent, review retained events for all currently unprepared grants, then follow from the last reviewed cursor (`--after-cursor=CURSOR --no-tail`) to avoid a gap. The fresh-start recipe is one async Bash job with `timeout: 0` and `notify: '^dispatch (fault |settled )'`:
+
+```sh
+exec journalctl --user -b -u pnp-ec2-dispatch.service --lines=0 --follow --no-pager --output=cat --grep='^dispatch (fault |settled )'
+```
+
+A `fault` can leave the grant renewing without a worker. Read the retained attempt and reconcile its exact current generation, local binding, pending desk actions and actual jobs; never infer that a missing worker makes an ambiguous native launch safe to replay. Recover eligible local preparation under the sole sweep owner or close it with an honest disposition. For `settled`, confirm the exact canonical path on trusted accepted main before releasing. Do not stop intake or active workers for a preparation exception.
 
 In the stock Main fallback only, keep **one** asynchronous bash job running `python3 -u dispatch_sweep.py wait-ready` (`async: true`, `timeout: 0`, no `notify`) while intake is armed. It reads the durable ledger immediately and once per second until it finds ready work or intake pauses. Ordinary omp job completion wakes Main without consuming the sweep's notification allowance. The command only reads state and reports the currently ready runs; a lost completion does not consume the ready state.
 
