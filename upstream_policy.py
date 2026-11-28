@@ -21,15 +21,26 @@ _GIT_FILES = ('tools/pnp.sh', 'CONTRIBUTING.md', 'tools/check-lean.mjs')
 _GIT_DIRS = ('.github/workflows', '.github/scripts', 'tools/bin')
 _MAX = 512 * 1024
 _INTERVAL = 300
+_REVIEW_LINE = 32 * 1024  # Keep backlog batches below systemd's default stdout LineMax.
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS policy_version (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, origin TEXT NOT NULL,
     observed INTEGER NOT NULL, digest TEXT, body BLOB, previous INTEGER,
-    categories TEXT NOT NULL, review TEXT, reason TEXT, reviewed INTEGER);
+    categories TEXT NOT NULL, review TEXT, reason TEXT, reviewed INTEGER, event TEXT);
 CREATE INDEX IF NOT EXISTS policy_source ON policy_version(source,id DESC);
 CREATE TABLE IF NOT EXISTS policy_scan (
     source TEXT PRIMARY KEY, observed INTEGER NOT NULL, state TEXT NOT NULL, origin TEXT);
 '''
+# Old journals did not record event labels. The first observed Git pin was the
+# baseline batch; a later first observation of a path is an addition.
+_LEGACY_EVENT = '''
+CASE WHEN digest IS NULL THEN 'removed'
+     WHEN previous IS NOT NULL THEN 'changed'
+     WHEN source='website:join' OR substr(origin,1,40)=(
+         SELECT substr(origin,1,40) FROM policy_version WHERE source GLOB 'git:*' ORDER BY id LIMIT 1
+     ) THEN 'baseline'
+     ELSE 'added'
+END'''
 _CATEGORIES = {
     'admission/leases': r'lease|desk|\b(next|beat|release|hold|held|capacity|cooldown|throttl\w*|stop)\b',
     'proof/checker': r'check\w*|lean|\b(proof|kernel|axiom|format|import|refut\w*|cut|reduction)\b',
@@ -102,6 +113,16 @@ def _classify(source, old, new):
     return matches or ['needs-review']
 
 
+def _has_event(db):
+    return any(row['name'] == 'event' for row in db.execute('PRAGMA table_info(policy_version)'))
+
+
+def _init(db):
+    db.executescript(_SCHEMA)
+    if not _has_event(db):
+        db.execute('ALTER TABLE policy_version ADD COLUMN event TEXT')
+
+
 def _observe(db, source, origin, body, now, *, baseline):
     row = db.execute('SELECT id,digest,body FROM policy_version WHERE source=? ORDER BY id DESC LIMIT 1', (source,)).fetchone()
     digest = sha256(body).hexdigest() if body is not None else None
@@ -109,8 +130,9 @@ def _observe(db, source, origin, body, now, *, baseline):
         return None
     categories = _classify(source, row['body'] if row else None, body)
     event = 'removed' if body is None else ('baseline' if baseline else 'added') if row is None else 'changed'
-    db.execute('INSERT INTO policy_version(source,origin,observed,digest,body,previous,categories) VALUES (?,?,?,?,?,?,?)',
-               (source, origin, now, digest, body, row['id'] if row else None, json.dumps(categories)))
+    db.execute('INSERT INTO policy_version(source,origin,observed,digest,body,previous,categories,event) '
+               'VALUES (?,?,?,?,?,?,?,?)',
+               (source, origin, now, digest, body, row['id'] if row else None, json.dumps(categories), event))
     return {'id': db.execute('SELECT last_insert_rowid()').fetchone()[0], 'source': source,
             'origin': origin, 'change': event, 'categories': categories}
 
@@ -134,11 +156,11 @@ def scan(root, *, clock=time.time):
                     raise ValueError('unexpected join page')
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             with frontier.journal(root, write=True) as db:
-                db.executescript(_SCHEMA)
+                _init(db)
                 _scan_record(db, name, now, 'unavailable')
             continue
         with frontier.journal(root, write=True) as db:
-            db.executescript(_SCHEMA)
+            _init(db)
             baseline = not db.execute("SELECT 1 FROM policy_scan WHERE source=? AND origin IS NOT NULL", (name,)).fetchone()
             _scan_record(db, name, now, 'current', origin)
             data: dict[str, tuple[str, bytes | None]] = dict(body) if isinstance(body, dict) else {name: (origin, body)}
@@ -149,6 +171,55 @@ def scan(root, *, clock=time.time):
                 if change := _observe(db, key, version, raw, now, baseline=baseline):
                     updates.append(change)
     return updates
+
+
+def _alert_state(root, after=0):
+    try:
+        (root / 'frontier.sqlite3').stat()
+    except FileNotFoundError:
+        return [], {}
+    with frontier.journal(root) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='policy_version'").fetchone():
+            return [], {}
+        event = f'coalesce(event, {_LEGACY_EVENT})' if _has_event(db) else _LEGACY_EVENT
+        rows = db.execute(f'''
+            SELECT * FROM (
+                SELECT id,source,origin,{event} AS change,categories FROM policy_version
+                WHERE id>? AND review IS NULL AND (source='website:join' OR source GLOB 'git:*')
+            ) WHERE change!='baseline' ORDER BY id
+        ''', (after,))
+        alerts = [{**dict(row), 'categories': json.loads(row['categories'])} for row in rows]
+        sources = dict(db.execute("SELECT source,state FROM policy_scan WHERE source IN ('git','website:join') "
+                                  "ORDER BY source"))
+        return alerts, sources
+
+
+def _print_reviews(alerts):
+    prefix = 'upstream policy review ['
+    records = []
+    size = len(prefix) + 1
+    for alert in alerts:
+        record = frontier.encode(alert)
+        if records and size + len(record) + 1 > _REVIEW_LINE:
+            print(prefix + ','.join(records) + ']', flush=True)
+            records.clear()
+            size = len(prefix) + 1
+        records.append(record)
+        size += len(record) + 1
+    print(prefix + ','.join(records) + ']', flush=True)
+
+
+def _emit_alerts(root, after=0, previous=None):
+    alerts, sources = _alert_state(root, after)
+    if alerts:
+        _print_reviews(alerts)
+        after = alerts[-1]['id']
+    if previous is not None:
+        for source, state in sources.items():
+            old = previous.get(source)
+            if state != old and 'unavailable' in (state, old):
+                print('upstream policy source ' + frontier.encode({'source': source, 'state': state}), flush=True)
+    return after, sources
 
 
 def _read(root, command, args, clock):
@@ -188,6 +259,7 @@ def main(argv=None, *, root=frontier.DEFAULT, clock=time.time):
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('scan')
     sub.add_parser('watch')
+    sub.add_parser('alerts', help='list exact unreviewed authoritative changes')
     inbox = sub.add_parser('inbox')
     inbox.add_argument('--all', action='store_true', help='include explicitly reviewed versions')
     inbox.add_argument('--limit', type=int, choices=range(1, 65), default=16, metavar='1..64')
@@ -205,13 +277,14 @@ def main(argv=None, *, root=frontier.DEFAULT, clock=time.time):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.command == 'watch':
                     print('upstream policy ready', flush=True)
+                    after, sources = _emit_alerts(root)
                     while True:
-                        changes = [c for c in scan(root, clock=clock)
-                                   if c['change'] != 'baseline' and c['source'] != 'website:desk-ui']
-                        if changes:
-                            print('upstream policy review ' + frontier.encode(changes), flush=True)
+                        scan(root, clock=clock)
+                        after, sources = _emit_alerts(root, after, sources)
                         time.sleep(_INTERVAL)
                 result = scan(root, clock=clock)
+        elif args.command == 'alerts':
+            result, _ = _alert_state(root)
         else:
             result = _read(root, args.command, args, clock)
         print(result if isinstance(result, str) else frontier.encode(result))
