@@ -373,9 +373,16 @@ def _next_observation(row):
     return received, response_object(row["body"])
 
 
-def _next_floor(row, observed, body, *, ordinary):
-    named_empty = ordinary and row["gap"] is not None and row["outcome"] == "empty"
-    return observed + _poll_delay(body, named_empty=named_empty)
+def _next_delay(db, row, outcome, body, *, ordinary):
+    # Only a confirmed ordinary empty is fixed. A captured but unresolved reply,
+    # a throttle, and an old request without its exact mode retain their prior behavior.
+    if (outcome == "empty" and row["gap"] is None and body is not None
+            and body.get("retry_after_s") == SLOW_SIGNAL
+            and db.execute("SELECT 1 FROM sqlite_master WHERE name='request_intake'").fetchone()
+            and db.execute("SELECT 1 FROM request_intake WHERE request=? AND mode='ordinary'",
+                           (row["id"],)).fetchone()):
+        return POLL_INTERVAL
+    return _poll_delay(body, named_empty=ordinary and row["gap"] is not None and outcome == "empty")
 
 
 def _poll_at(db, *, ordinary):
@@ -383,7 +390,7 @@ def _poll_at(db, *, ordinary):
     if row is None:
         return 0
     observed, body = _next_observation(row)
-    return _next_floor(row, observed, body, ordinary=ordinary)
+    return observed + _next_delay(db, row, row["outcome"], body, ordinary=ordinary)
 
 
 def _intake_summary(row, body):
@@ -401,6 +408,9 @@ def _intake_summary(row, body):
     result = {"outcome": outcome, "gap": gap, "sent_at": row["sent"], "http_status": row["status"]}
     if row["gap"] is not None:
         result["requested_gap"] = row["gap"]
+    hint = body.get("retry_after_s") if body is not None else None
+    if row["outcome"] == "empty" and type(hint) in (int, float) and 1 <= hint <= 3600:
+        result["retry_after_s"] = hint
     return result
 
 
@@ -476,8 +486,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                     out["intake_proof_of"] = True
             out["not_before"] = out["turn_at"]
             if latest is not None:
-                out["not_before"] = max(out["turn_at"], _next_floor(
-                    latest, observed, body, ordinary=out["intake_target"] is None))
+                out["not_before"] = max(out["turn_at"], observed + _next_delay(
+                    db, latest, latest["outcome"], body, ordinary=out["intake_target"] is None))
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -685,8 +695,7 @@ def finish(db, req, reply, received, a, now, evidence=None):
         outcome, code = apply_reply(db, req, reply, received, a, now)
         delay = SPACING
         if req["action"] == "next":
-            delay = _poll_delay(response_object(reply.body),
-                                named_empty=req["gap"] is not None and outcome == "empty")
+            delay = _next_delay(db, req, outcome, response_object(reply.body), ordinary=True)
         floor = received + delay
         timing = "ordinary refill" if req["action"] == "next" and delay == SPACING else "poll"
         message = f"empty ({delay}-second {timing})" if outcome == "empty" else outcome
