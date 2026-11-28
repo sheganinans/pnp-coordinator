@@ -658,7 +658,7 @@ class DeskCommands(unittest.TestCase):
         self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, status=200, body=receipt(7)))
         self.assertEqual(self.status()["undispatched"], ["L-meta-7"])
 
-    def test_target_can_be_cancelled_or_satisfied_by_ordinary_intake_under_quarantine(self):
+    def test_isolated_ordinary_timeout_does_not_prevent_one_exact_request(self):
         self.cmd("arm")
         self.cmd("queue-unit", "L-meta-8")
         self.cmd("cancel-unit", "L-meta-8")
@@ -671,12 +671,22 @@ class DeskCommands(unittest.TestCase):
 
         self.run_schedule(jumps=checkpoints(), requests=[
             (start, "next", params, TimeoutError()),
-            (start + 15, "next", params | {"another": "1"}, reply(receipt(7))),
+            (start + 15, "next", params | {"another": "1", "gap": "L-meta-7"}, reply(receipt(7))),
         ])
         state = self.status()
         self.assertTrue(state["quarantined_intake"])
         self.assertIsNone(state["intake_target"])
         self.assertEqual(state["undispatched"], ["L-meta-7"])
+
+    def test_exact_target_is_not_reissued_past_its_own_isolated_request(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        state = self.status()
+        state["pending"] = [{"id": "isolated", "gap": "L-meta-7"}]
+        state["fenced_releases"] = ["isolated"]
+        plan = desk._schedule_plan(state, self.now)
+        self.assertIsNone(plan.action.unit)
+        self.assertTrue(plan.action.ordinary_only)
 
     def test_schedule_ignores_unsent_legacy_nomination_without_mutating_history(self):
         start = self.now

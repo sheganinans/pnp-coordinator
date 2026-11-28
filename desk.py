@@ -671,7 +671,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
                 "five confirmed leases already held")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
-        if isolated and (args.hard or gap is not None):
+        if isolated and args.hard:
             raise _ScheduleChanged
         params = {"handle": HANDLE}
         if active or isolated:
@@ -984,8 +984,11 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
-    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated),
-                                           unit=None if isolated else state.get("intake_target")))
+    target = state.get("intake_target")
+    if target is not None and (any(req.get("gap") == target for req in state["pending"])
+                               or any(lease["gap"] == target for lease in active)):
+        target = None
+    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated), unit=target))
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
