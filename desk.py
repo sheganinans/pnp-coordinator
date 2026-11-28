@@ -74,6 +74,8 @@ GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
 STOP_REFRESH_INTERVAL = 60
 _STOP_TABLE = "CREATE TABLE IF NOT EXISTS upstream_stop (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL)"
 _STOPPED = "upstream STOP is latched; inspect status and explicitly arm after removal"
+_WORKER_1101 = b"error code: 1101\n"
+_ISOLATED_PENDING = ("quarantined_intake", "fenced_intake", "fenced_releases", "fenced_beats")
 
 
 class _UpstreamStopped(Exception):
@@ -159,7 +161,7 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
--- Keep named intake distinct for exact recovery; only ordinary timeouts can be isolated.
+-- Keep the request mode so an ordinary failure can be isolated without treating a named or hard call the same.
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
@@ -294,6 +296,18 @@ def _quarantine_next(db, rid, now):
     return True
 
 
+def _intake_fences(db):
+    """Identify ended ordinary Worker faults without rewriting requests or inferring no grant."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='request_intake'").fetchone():
+        return []
+    return [row[0] for row in db.execute("""
+        SELECT r.id FROM request r JOIN request_intake i ON i.request=r.id
+        WHERE r.outcome IS NULL AND r.action='next' AND i.mode='ordinary'
+          AND r.gap IS NULL AND r.lease IS NULL AND r.status=500 AND r.received IS NOT NULL AND r.body=?
+        ORDER BY r.sent,r.id
+    """, (_WORKER_1101,))]
+
+
 def _lease_fences(db):
     # A pending request still fences its exact generation. The sole transport
     # lock prevents a fresh send until the previous call has ended.
@@ -304,11 +318,11 @@ def _lease_fences(db):
           AND ((r.action='release' AND r.status IS NULL AND r.received IS NULL AND r.body IS NULL)
             OR (r.status=500 AND r.received IS NOT NULL AND r.body=?))
         ORDER BY r.sent,r.id
-    """, (b"error code: 1101\n",))}
+    """, (_WORKER_1101,))}
 
 
 def _isolated_requests(db, fences):
-    return set(_quarantine_rows(db)) | {r["id"] for r in fences.values()}
+    return set(_quarantine_rows(db)) | set(_intake_fences(db)) | {r["id"] for r in fences.values()}
 
 
 def _uses_slot(fence, now):
@@ -476,6 +490,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
                     "SELECT id,action,gap,sent,status FROM request WHERE outcome IS NULL ORDER BY sent")]
                 if quarantine := _quarantine_rows(db):
                     out["quarantined_intake"] = quarantine
+                if intake_fences := _intake_fences(db):
+                    out["fenced_intake"] = intake_fences
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
                 out["queued_releases"] = [dict(r) for r in db.execute(
                     "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
@@ -494,7 +510,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
                     out["intake_proof_of"] = True
             out["not_before"] = out["turn_at"]
             if latest is not None:
-                isolated = out.get("quarantined_intake") or out.get("fenced_beats") or out.get("fenced_releases")
+                isolated = any(out.get(key) for key in _ISOLATED_PENDING)
                 ordinary = out["intake_target"] is None and (not _hard_next or bool(isolated))
                 out["not_before"] = max(out["turn_at"], _next_floor(db, latest, observed, body, ordinary=ordinary))
             out["upstream_stop"] = _latched_stop(db)
@@ -851,7 +867,7 @@ def _empty_board(path, after, now):
 
 def _recover_empty_holding(db, req, path, now):
     require(req["action"] == "next" and req["status"] == 500 and req["received"] is not None
-            and req["body"] == b"error code: 1101\n", "board recovery requires a captured Worker 1101 next reply")
+            and req["body"] == _WORKER_1101, "board recovery requires a captured Worker 1101 next reply")
     require(not held(db) and not db.execute(
         "SELECT 1 FROM request WHERE outcome IS NULL AND id!=?", (req["id"],)
     ).fetchone(), "board recovery requires no open leases or other pending requests")
@@ -868,7 +884,7 @@ def _recover_expired_release_and_quarantine(db, args, now):
             and _quarantine_rows(db) == [args.request], "pending requests do not match the exact quarantined pair")
     release = pending[args.release_request]
     require(release["action"] == "release" and release["status"] == 500 and release["received"] is not None
-            and release["body"] == b"error code: 1101\n", "need the exact captured Worker 1101 release")
+            and release["body"] == _WORKER_1101, "need the exact captured Worker 1101 release")
     leases = db.execute("SELECT id,gap,expiry FROM lease WHERE closed IS NULL").fetchall()
     require(len(leases) == 1 and (leases[0]["id"], leases[0]["gap"]) == (release["lease"], release["gap"])
             and not _publication_busy(db, release["lease"]), "unexpected holding or publication in progress")
@@ -1037,7 +1053,7 @@ def _schedule_plan(state, now):
                 renew = candidate if renew is None else min(renew, candidate)
     if renew is not None and now >= turn:
         return _SchedulePlan(argparse.Namespace(command="beat", gap=renew[1]), "renewal_due", gap=renew[1])
-    isolated = {rid for key in ("quarantined_intake", "fenced_releases", "fenced_beats") for rid in state.get(key, ())}
+    isolated = {rid for key in _ISOLATED_PENDING for rid in state.get(key, ())}
     if any(req["id"] not in isolated for req in state["pending"]):
         return _SchedulePlan(blocker="pending_request")
     if expired:

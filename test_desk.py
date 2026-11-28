@@ -1220,7 +1220,7 @@ class DeskCommands(unittest.TestCase):
             (reply({"gap": None, "retry_after_s": 600, "checker": {"queued": 500}}),
              1, "checker_pressure", None, 200, "retry_floor", 600),
             (reply(receipt(1)), 0, "grant", "L-meta-1", 200, "retry_floor", None),
-            (desk.Reply(500, None, b"error code: 1101\n"), 2, "unresolved", None, 500, "pending_request", None),
+            (desk.Reply(500, None, b"error code: 1101\n"), 2, "unresolved", None, 500, "retry_floor", None),
         )
         for response, code, outcome, gap, http, blocker, hint in cases:
             with self.subTest(outcome=outcome):
@@ -1447,6 +1447,38 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["intake"]["blocker"], "retry_floor")
         self.cmd("next", code=2)
         self.assertEqual(len(self.calls), 3)
+
+    def test_ordinary_worker_fault_preserves_reply_and_refills_without_a_hard_companion(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        fault = desk.Reply(500, None, b"error code: 1101\n")
+        self.run_schedule(
+            ordinary_only=False, jumps=[start + 5, start + 14, start + 15, start + 20, start + 21],
+            requests=[
+                (start, "next", params, fault),
+                (start + 15, "next", params | {"another": "1"}, reply(receipt(1))),
+                (start + 20, "next", params | {"another": "1"}, reply({"gap": None, "retry_after_s": 300})),
+            ],
+        )
+        state = self.status()
+        incident, = state["pending"]
+        self.assertEqual(state["fenced_intake"], [incident["id"]])
+        self.assertNotIn("quarantined_intake", state)
+        self.assertEqual([(row["gap"], row["beat"]) for row in state["active"]], [("L-meta-1", None)])
+        with desk.writer(self.work, blocking=True) as db:
+            retained = db.execute("SELECT status,body,outcome FROM request WHERE id=?", (incident["id"],)).fetchone()
+            self.assertEqual(tuple(retained), (500, fault.body, None))
+        self.cmd("next", code=2)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_exact_worker_fault_does_not_isolate_hard_intake(self):
+        fault = desk.Reply(500, None, b"error code: 1101\n")
+        self.cmd("arm")
+        self.cmd("next", "--hard", response=fault, code=2)
+        self.advance()
+        self.run_schedule(ordinary_only=False, jumps=[self.now + 15], requests=[])
+        self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+        self.assertEqual(len(self.calls), 1)
 
     def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
         first, second = self.two_live_leases()
