@@ -418,7 +418,11 @@ class SlotDispatch(unittest.TestCase):
                 writer.executemany('INSERT INTO scratch VALUES (zeroblob(4096))', [()] * 32)
             with controller.connect(path) as db:
                 db.executescript(controller.SCHEMA)
+                with db:
+                    feed._offer(db, 'L-meta-042', 'accepted-transfer', 'a', 'b' * 40, {})
                 ctl = controller.Controller(db, path, work, work, work, None, None)
+                running = Future()
+                ctl.active[running] = ('model', 'running', 'L-meta-043', None)
 
                 def orphaned_write(*_args, **_kwargs):
                     subprocess.run([sys.executable, '-c',
@@ -428,11 +432,24 @@ class SlotDispatch(unittest.TestCase):
                         "os._exit(0)", str(state)], check=True)
                     return True
 
-                with patch.object(feed, 'sync', side_effect=orphaned_write):
-                    self.assertEqual(ctl.step(), 'desk-projection-read-deferred')
-                with controller.connect(state) as writer:
-                    self.assertEqual(writer.execute(
-                        'SELECT count(*) FROM scratch WHERE blob=zeroblob(4096)').fetchone()[0], 32)
+                project = ctl._project
+
+                def project_then_orphan():
+                    project()
+                    orphaned_write()
+
+                for target, method, interrupt in ((feed, 'sync', orphaned_write),
+                                                  (ctl, '_project', project_then_orphan)):
+                    with self.subTest(read=method):
+                        with (patch.object(feed, 'sync', return_value=True),
+                              patch.object(target, method, side_effect=interrupt)):
+                            self.assertEqual(ctl.step(), 'desk-projection-read-deferred')
+                        self.assertIn(running, ctl.active)
+                        self.assertFalse(ctl.cancel.is_set())
+                        self.assertEqual(db.execute('SELECT phase FROM observation').fetchone()[0], 'new')
+                        with controller.connect(state) as writer:
+                            self.assertEqual(writer.execute(
+                                'SELECT count(*) FROM scratch WHERE blob=zeroblob(4096)').fetchone()[0], 32)
                 with patch.object(feed, 'sync', return_value=False):
                     self.assertEqual(ctl.step(), 'held')
 

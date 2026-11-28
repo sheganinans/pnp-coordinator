@@ -388,10 +388,10 @@ class Controller:
         if previous == 'lead' and not any(job[0] == 'screening' for job in self.active.values()):
             self._start_nomination()
 
-    def _offer_checked(self):
+    def _offer_checked(self, stages):
         pin = feed.setting(self.db, 'pin')
         with self.db:
-            for gap, digest, stage in named_intent.checked_stages(self.work):
+            for gap, digest, stage in stages:
                 if self.db.execute('SELECT 1 FROM board WHERE gap=?', (gap,)).fetchone():
                     feed._offer(self.db, gap, 'checked', digest, pin, {'stage': str(stage)})
 
@@ -462,13 +462,14 @@ class Controller:
                 emit('github-backoff', retry_at=backoff or None)
         try:
             self._project()
+            stages = named_intent.checked_stages(self.work) if source_current and not stopped else ()
         except sqlite3.OperationalError as exc:
             if not _desk_read_blocked(exc):
                 raise
             return POOL_READ_BUSY
         if source_current and not stopped:
             self._fill()
-            self._offer_checked()
+            self._offer_checked(stages)
             pin = feed.setting(self.db, 'pin')
             if pin != self.retired_pin and checked_pool.retire_accepted(self.work):
                 self.retired_pin = pin
