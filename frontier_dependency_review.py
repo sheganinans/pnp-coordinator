@@ -426,7 +426,7 @@ def _check_event(value):
             if ('fallback' in tag or tag.startswith('tool')
                     or any(token in tag for token in ('toolcall', 'toolexecution', 'toolresult'))):
                 raise ModelRejected('fallback or tool activity in model events')
-        if value.get('fallback') or value.get('tools'):
+        if value.get('fallback') or value.get('resolvedModelIsFallback') or value.get('tools'):
             raise ModelRejected('fallback or tools enabled in model events')
         role = value.get('role')
         if role == 'toolResult':

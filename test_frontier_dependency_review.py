@@ -248,6 +248,8 @@ class DependencyProvenance(unittest.TestCase):
         for raw in (
             model_events(payload, model='gpt-6-luna'), model_events(payload, provider='custom'),
             model_events(payload, extra=({'type': 'model_fallback'},)),
+            model_events(payload, extra=({'type': 'model_change', 'model': review.MODEL,
+                                         'resolvedModelIsFallback': True},)),
             model_events(payload, extra=({'type': 'tool_execution_start'},)),
             model_events(payload, extra=({'type': 'message_update', 'assistantMessageEvent': {
                 'type': 'toolCallStart'}},)),

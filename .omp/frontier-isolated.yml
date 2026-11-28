@@ -1,4 +1,4 @@
-# Use only with the isolated frontier operator command in README.md.
+# Process-only overlay for the periodic reviews and isolated frontier operator.
 # This disables capability discovery, not the `openai-codex` model provider.
 disabledProviders: [native, claude, codex, gemini, github, opencode, cursor, windsurf, vscode, omp-plugins, claude-plugins, agent-plugins]
 mcp:
@@ -6,3 +6,13 @@ mcp:
 dev:
   # Keep the effective analyst tool set limited to its reviewed role.
   autoqa: false
+enabledModels: [openai-codex/gpt-6.2-sol]
+retry:
+  modelFallback: false
+contextPromotion:
+  enabled: false
+task:
+  maxEffort: high
+  agentModelOverrides:
+    frontier-analyst: openai-codex/gpt-6.2-sol:high
+    frontier-specialist: openai-codex/gpt-6.2-sol:high
