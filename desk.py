@@ -358,7 +358,7 @@ def _poll_delay(body, *, named_empty=False):
 
 
 def _latest_next(db):
-    return db.execute("SELECT id,gap,sent,received,status,body,evidence,outcome FROM request "
+    return db.execute("SELECT id,gap,sent,received,status,body,evidence,outcome,floor FROM request "
                       "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
 
 
@@ -373,16 +373,24 @@ def _next_observation(row):
     return received, response_object(row["body"])
 
 
-def _next_delay(db, row, outcome, body, *, ordinary):
-    # Only a confirmed ordinary empty is fixed. A captured but unresolved reply,
-    # a throttle, and an old request without its exact mode retain their prior behavior.
-    if (outcome == "empty" and row["gap"] is None and body is not None
-            and body.get("retry_after_s") == SLOW_SIGNAL
+def _next_delay(db, row, outcome, body, *, ordinary, fast_ordinary=True):
+    hint = body.get("retry_after_s") if body is not None else None
+    # The fast floor applies only to another ordinary request, not a hard companion.
+    refill = fast_ordinary and ordinary and hint is None and (outcome == "empty" or (outcome or "").startswith("grant "))
+    fixed_empty = outcome == "empty" and hint == SLOW_SIGNAL
+    if (row["gap"] is None and body is not None and (refill or fixed_empty)
             and db.execute("SELECT 1 FROM sqlite_master WHERE name='request_intake'").fetchone()
             and db.execute("SELECT 1 FROM request_intake WHERE request=? AND mode='ordinary'",
                            (row["id"],)).fetchone()):
-        return POLL_INTERVAL
+        return SPACING if refill else POLL_INTERVAL
     return _poll_delay(body, named_empty=ordinary and row["gap"] is not None and outcome == "empty")
+
+
+def _next_floor(db, row, observed, body, *, ordinary):
+    delay = _next_delay(db, row, row["outcome"], body, ordinary=ordinary)
+    floor = observed + delay
+    # A scheduler replacement must not shorten a floor already journaled.
+    return max(floor, row["floor"]) if delay == SPACING else floor
 
 
 def _poll_at(db, *, ordinary):
@@ -390,7 +398,7 @@ def _poll_at(db, *, ordinary):
     if row is None:
         return 0
     observed, body = _next_observation(row)
-    return observed + _next_delay(db, row, row["outcome"], body, ordinary=ordinary)
+    return _next_floor(db, row, observed, body, ordinary=ordinary)
 
 
 def _intake_summary(row, body):
@@ -414,7 +422,7 @@ def _intake_summary(row, body):
     return result
 
 
-def status(work, now, *, _read_ref=True, _intake_detail=False):
+def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False):
     try:
         a = authority(work)
         mode, floor = "authorized", a["not_before"]
@@ -486,8 +494,9 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                     out["intake_proof_of"] = True
             out["not_before"] = out["turn_at"]
             if latest is not None:
-                out["not_before"] = max(out["turn_at"], observed + _next_delay(
-                    db, latest, latest["outcome"], body, ordinary=out["intake_target"] is None))
+                isolated = out.get("quarantined_intake") or out.get("fenced_beats") or out.get("fenced_releases")
+                ordinary = out["intake_target"] is None and (not _hard_next or bool(isolated))
+                out["not_before"] = max(out["turn_at"], _next_floor(db, latest, observed, body, ordinary=ordinary))
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -690,12 +699,12 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def finish(db, req, reply, received, a, now, evidence=None):
+def finish(db, req, reply, received, a, now, evidence=None, *, scheduled=False):
     with db:
         outcome, code = apply_reply(db, req, reply, received, a, now)
         delay = SPACING
         if req["action"] == "next":
-            delay = _next_delay(db, req, outcome, response_object(reply.body), ordinary=True)
+            delay = _next_delay(db, req, outcome, response_object(reply.body), ordinary=True, fast_ordinary=scheduled)
         floor = received + delay
         timing = "ordinary refill" if req["action"] == "next" and delay == SPACING else "poll"
         message = f"empty ({delay}-second {timing})" if outcome == "empty" else outcome
@@ -766,7 +775,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             raise DeskError("new grants paused for drain")
         if scheduled and action == "next":
             now = clock()
-            plan = _schedule_plan(status(schedule_work, now, _read_ref=False), now)
+            plan = _schedule_plan(status(schedule_work, now, _read_ref=False, _hard_next=args.hard), now)
             if (plan.action is None or plan.action.command != "next" or plan.action.unit != gap
                     or plan.action.proof_of != proof_of):
                 raise _ScheduleChanged
@@ -802,7 +811,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
                    (received, reply.status, reply.body, rid))
     try:
-        return finish(db, req, reply, received, a, clock())
+        return finish(db, req, reply, received, a, clock(), scheduled=scheduled)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -1074,7 +1083,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 refresh_at = time.monotonic() + STOP_REFRESH_INTERVAL
                 refreshing = None
             now = clock()
-            state = status(work, now)
+            state = status(work, now, _hard_next=hard_next)
             require(state["authority"] == "authorized", state["authority"])
             stopped = state["upstream_stop"]
             if stopped and stopped != stop_reported:
@@ -1115,7 +1124,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
             with writer(work, blocking=True) as db:
                 a = authority(work)
                 now = clock()
-                state = status(work, now, _read_ref=plan.action.command != "release")
+                state = status(work, now, _read_ref=plan.action.command != "release", _hard_next=hard_next)
                 args = _schedule_plan(state, now).action
                 if args is None or (plan.action.command == "release" and args.command != "release"):
                     continue
@@ -1125,7 +1134,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                             # A pool candidate uses this existing intake turn,
                             # not another scheduler or a side request.
                             now = clock()
-                            state = status(work, now)
+                            state = status(work, now, _hard_next=hard_next)
                             args = _schedule_plan(state, now).action
                             if args is None or args.command != "next":
                                 continue

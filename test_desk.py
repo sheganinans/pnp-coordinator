@@ -548,20 +548,21 @@ class DeskCommands(unittest.TestCase):
                     self.now += delay - 1
                     self.cmd("next", *options, code=2)
 
-    def test_schedule_sustains_15_second_empty_cadence(self):
+    def test_schedule_accelerates_only_unhinted_ordinary_empties(self):
         empties = [reply(body) for body in ({"gap": None}, {"gap": None, "retry_after_s": 600},
                    {"gap": None, "retry_after_s": 1800}, {"gap": None, "retry_after_s": "600"}, {"gap": None})]
-        slots = [self.now + 15 * i for i in range(5)]
+        slots = [self.now + offset for offset in (0, 5, 20, 35, 50)]
         log = self.run_schedule(
             jumps=[checkpoint for slot in slots[1:] for checkpoint in (slot - 1, slot)],
             requests=[(slot, "next", {"handle": desk.HANDLE}, empty) for slot, empty in zip(slots, empties)],
         )
         self.assertEqual(
             [line for line in log.splitlines() if line.startswith("empty")],
-            ["empty (15-second poll)"] * len(slots),
+            ["empty (5-second ordinary refill)"] + ["empty (15-second poll)"] * 3
+            + ["empty (5-second ordinary refill)"],
         )
         self.assertNotIn("intake cadence reverted", log)
-        self.assertEqual(self.status()["wait_seconds"], 15)
+        self.assertEqual(self.status()["wait_seconds"], 5)
 
     def test_paired_schedule_keeps_15_second_cadence_across_hard_empty_replies(self):
         base = self.now
@@ -697,12 +698,12 @@ class DeskCommands(unittest.TestCase):
         ordinary = {"handle": desk.HANDLE}
         another = ordinary | {"another": "1"}
         with patch.object(desk.upstream, "available", return_value=False):
-            self.run_schedule(jumps=[start + n for n in (15, 30, 35, 50)], requests=[
+            self.run_schedule(jumps=[start + n for n in (4, 5, 10, 19, 20, 25, 30)], requests=[
                 (start, "next", ordinary, reply(receipt(8))),
-                (start + 15, "next", another, reply({"gap": None})),
-                (start + 30, "next", another | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
-                (start + 35, "next", another, reply({"gap": None})),
-                (start + 50, "next", another, reply({"gap": None})),
+                (start + 5, "next", another, reply({"gap": None})),
+                (start + 20, "next", another | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
+                (start + 25, "next", another, reply({"gap": None})),
+                (start + 30, "next", another, reply({"gap": None})),
             ])
         self.assertIsNone(self.status()["intake_target"])
 
@@ -716,7 +717,7 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["last_intake"]["outcome"], "no_offer")
         self.assert_timing(start + 5, start + 5)
         self.now = start + 4
-        self.run_schedule(jumps=[start + 5, start + 19, start + 20], ordinary_only=False, requests=[
+        self.run_schedule(jumps=[start + 5, start + 10, start + 19, start + 20], ordinary_only=False, requests=[
             (start + 5, "next", params, reply({"gap": None})),
             (start + 20, "next", params | {"hard": "1"}, reply({"gap": None})),
         ])
@@ -897,14 +898,14 @@ class DeskCommands(unittest.TestCase):
             self.cmd("release", "L-meta-5", "missing_lemma",
                      response=reply({"released": "L-meta-5", "reason": "missing_lemma"}))
             self.cmd("arm")
-            yield start + 14
-            yield start + 15
+            yield start + 9
+            yield start + 10
 
         ordinary = {"handle": desk.HANDLE, "another": "1"}
         self.run_schedule(
             ordinary_only=False, jumps=checkpoints(),
             requests=[(start, "next", ordinary, reply(receipt(5))),
-                      (start + 15, "next", ordinary, reply(receipt(6)))],
+                      (start + 10, "next", ordinary, reply(receipt(6)))],
         )
 
     def test_legacy_hard_release_precedes_due_beat_and_repeated_backlog_polls(self):
@@ -1124,22 +1125,22 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["pending"], [])
         self.assert_timing(start + 5, start + 15)
         self.run_schedule(
-            jumps=[start + 14, start + 15, start + 29, start + 30],
+            jumps=[start + 14, start + 15, start + 19, start + 20],
             requests=[
                 (start + 15, "next", params, reply({"gap": None})),
-                (start + 30, "next", params, reply({"gap": None, "retry_after_s": 300})),
+                (start + 20, "next", params, reply({"gap": None, "retry_after_s": 300})),
             ],
         )
-        self.assert_timing(start + 35, start + 45)
+        self.assert_timing(start + 25, start + 35)
 
     def test_schedule_fills_five_ordinary_leases_without_dispatch_acknowledgments(self):
         start = self.now
         grants = [f"L-meta-{n}" for n in range(1, 6)]
-        slots = [start + n * 15 for n in range(6)]
+        slots = [start + n * 5 for n in range(6)]
         params = {"handle": desk.HANDLE}
         log = self.run_schedule(
             # The final checkpoint is at the cleared floor for a sixth request.
-            jumps=slots[1:],
+            jumps=[checkpoint for slot in slots[1:] for checkpoint in (slot - 1, slot)],
             requests=[
                 (slots[n - 1], "next", params | ({"another": "1"} if n > 1 else {}), reply(receipt(n)))
                 for n in range(1, 6)
@@ -1170,12 +1171,12 @@ class DeskCommands(unittest.TestCase):
             return reply({"gap": None}, retry="40")
 
         log = self.run_schedule(
-            jumps=[start + 15, start + 30, first_due,
+            jumps=[start + 4, start + 5, start + 19, start + 20, first_due,
                    second_due - 1, second_due, grant_at - 1, grant_at],
             requests=[
                 (start, "next", params, first_response),
-                (start + 15, "next", params, reply(status=429, retry="40")),
-                (start + 30, "next", params, reply(receipt(1), retry="900")),
+                (start + 5, "next", params, reply(status=429, retry="40")),
+                (start + 20, "next", params, reply(receipt(1), retry="900")),
                 (first_due, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second_due, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
                 (grant_at, "next", params, reply(receipt(3))),
@@ -1274,7 +1275,7 @@ class DeskCommands(unittest.TestCase):
         def checkpoints():
             self.cmd("queue-release", third, "other")
             yield start + 1
-            yield from (first + 260, first + 275, first + 290, first + 600, second + 600, first + 800)
+            yield from (first + 260, first + 265, first + 270, first + 600, second + 600, first + 800)
 
         log = self.run_schedule(
             jumps=checkpoints(),
@@ -1283,8 +1284,8 @@ class DeskCommands(unittest.TestCase):
                 (start + 1, "release", {"lease": str(UUID(int=3)), "reason": "other"},
                  reply({"released": third, "reason": "other"})),
                 (first + 260, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(4))),
-                (first + 275, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(5))),
-                (first + 290, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+                (first + 265, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(5))),
+                (first + 270, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
                 (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
@@ -1328,18 +1329,18 @@ class DeskCommands(unittest.TestCase):
             yield start + 1
             incidents.extend(self.status()["pending"])
             yield start + 15
-            yield start + 30
+            yield start + 20
             self.assertEqual(self.status()["pending"], incidents)
             self.assertEqual([r["gap"] for r in self.status()["active"]], [gap])
             self.cmd("queue-release", gap, "missing_lemma")
-            yield start + 31
+            yield start + 21
 
         self.run_schedule(ordinary_only=False, jumps=checkpoints(), requests=[
             (start, "next", params, TimeoutError()),
             (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"}, TimeoutError()),
             (start + 15, "next", params, reply({"gap": None})),
-            (start + 30, "next", params, reply(reoffer)),
-            (start + 31, "release", {"lease": str(UUID(int=2)), "reason": "missing_lemma"},
+            (start + 20, "next", params, reply(reoffer)),
+            (start + 21, "release", {"lease": str(UUID(int=2)), "reason": "missing_lemma"},
              reply({"released": gap, "reason": "missing_lemma"})),
         ])
         self.assertEqual(self.status()["pending"], incidents)
@@ -1472,9 +1473,9 @@ class DeskCommands(unittest.TestCase):
         incident, = self.status()["pending"]
         self.now += desk.SPACING
         start = self.now
-        self.run_schedule(ordinary_only=False, jumps=[start + 15], requests=[
+        self.run_schedule(ordinary_only=False, jumps=[start + 4, start + 5], requests=[
             (start, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(2))),
-            (start + 15, "next", {"handle": desk.HANDLE, "another": "1"}, reply({"gap": None})),
+            (start + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply({"gap": None})),
         ])
         state = self.status()
         self.assertEqual(state["pending"], [incident])
