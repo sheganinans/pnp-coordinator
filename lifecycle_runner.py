@@ -10,6 +10,7 @@ import time
 import _upstream_controls as upstream
 import desk
 import lifecycle
+from lifecycle import PARKED_PUBLICATION, PUBLICATION_PENDING as UNCERTAIN
 import lifecycle_publish as publisher
 
 # More than one GitHub create timeout plus time to journal its result.
@@ -17,8 +18,6 @@ CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
 CHECK_SLOTS = 2
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
-PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
-UNCERTAIN = ('push_pending', 'pr_pending')
 LOCAL_FAILURE = (desk.DeskError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -51,8 +50,7 @@ class Runner:
 
     @staticmethod
     def _parked(job):
-        return (job['phase'] == 'pr_wait' and isinstance(job['message'], str)
-                and job['message'].startswith(PARKED_PUBLICATION))
+        return lifecycle.publication_parked(job['phase'], job['message'])
 
     def verify(self, job):
         try:

@@ -18,7 +18,7 @@ from uuid import UUID
 
 import desk
 import lifecycle
-from lifecycle_runner import Runner, publisher
+from lifecycle_runner import Runner, main as lifecycle_cli, publisher
 
 
 BASE = "a" * 40
@@ -245,6 +245,37 @@ class Lifecycle(unittest.TestCase):
         calls.create_pr.assert_called_once()
         calls.beat.assert_called_once()
         self.assertEqual(self.inspect(cap)["release"], "queued")
+
+    def test_status_separates_local_pass_unconfirmed_pr_and_release(self):
+        runner, calls, lease, _ = self.ready_runner()
+
+        def report():
+            output = StringIO()
+            with (patch.object(desk, "WORK", self.work), patch.object(lifecycle, "_now", return_value=self.now),
+                  patch("sys.argv", ["lifecycle_runner.py", "status"]), redirect_stdout(output)):
+                lifecycle_cli()
+            return json.loads(output.getvalue())[0]
+
+        row = report()
+        self.assertTrue(row["local_check_pass_recorded"])
+        self.assertEqual((row["publication"], row["confirmed_pr"], row["release"]), ("in_progress", None, None))
+
+        calls.confirm_pr.side_effect = OSError("confirmation unavailable")
+        runner.advance(self.job())
+        row = report()
+        self.assertEqual((row["publication"], row["pr"], row["confirmed_pr"], row["release"]),
+                         ("remote_effect_unconfirmed", 12345, None, None))
+
+        calls.confirm_pr.side_effect = None
+        runner.advance(self.job())
+        row = report()
+        self.assertEqual((row["publication"], row["confirmed_pr"], row["release"]),
+                         ("pr_confirmed", 12345, "queued"))
+        self.assertEqual(self.dispatch("release", lambda *_: desk.Reply(
+            200, None, json.dumps({"released": GAP, "reason": "submitted"}).encode()),
+            lease=lease, reason="submitted", program=None), (0, "released"))
+        row = report()
+        self.assertEqual((row["confirmed_pr"], row["release"]), (12345, "confirmed"))
 
     def test_runner_never_creates_after_the_exact_grant_is_lost(self):
         runner, calls, _, cap = self.ready_runner()

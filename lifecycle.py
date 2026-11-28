@@ -17,6 +17,8 @@ MAX_SOURCE = 512 * 1024
 MAX_EVIDENCE = 2048
 MAX_MESSAGE = 4096
 UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
+PUBLICATION_PENDING = ("push_pending", "pr_pending")
+PARKED_PUBLICATION = "Terminal after confirmed fork write; reconcile exact PR before disposition: "
 PUBLICATION_PHASES = ("ready", "push_pending", "pushed", "pr_wait", "pr_pending")
 OPERATIONAL = ("queued", "checking", *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
@@ -319,6 +321,29 @@ def inspect(work, capability, now=None):
         return _status(_known(db, cap_hash), _now(now))
 
 
+def publication_parked(phase, message):
+    return phase == "pr_wait" and isinstance(message, str) and message.startswith(PARKED_PUBLICATION)
+
+
+def _publication_status(row, active, confirmed_pr):
+    phase = row["phase"]
+    if confirmed_pr is not None:
+        return "pr_confirmed"
+    if phase in PUBLICATION_PENDING:
+        return "remote_effect_unconfirmed"
+    if publication_parked(phase, row["message"]):
+        return "parked"
+    if row["ready"] is None:
+        return None
+    if not active:
+        return "inactive_without_confirmed_pr"
+    if phase == "blocked":
+        return "blocked"
+    if phase in PUBLICATION_PHASES:
+        return "in_progress"
+    return None
+
+
 def inventory(work, now=None):
     """List recent redacted runs and the lifecycle timings recorded by Main."""
     with _reader(work) as db:
@@ -336,7 +361,13 @@ def inventory(work, now=None):
         for row in rows:
             status = _status(row, now)
             active = not status["stale"] and status["release"] is None
-            result.append({"run": row["run"], **status, "timings_s": _timings(row, now, active, tracked)})
+            confirmed_pr = row["pr"] if row["phase"] == "submitted" else None
+            result.append({
+                "run": row["run"], **status, "timings_s": _timings(row, now, active, tracked),
+                "local_check_pass_recorded": row["ready"] is not None,
+                "confirmed_pr": confirmed_pr,
+                "publication": _publication_status(row, active, confirmed_pr),
+            })
         return result
 
 
