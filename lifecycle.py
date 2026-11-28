@@ -477,15 +477,15 @@ def retry_check(work, run, revision, now=None, *, pin=None):
                      "expected a live dispatched run without a release decision")
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
-        # A pre-push compatibility block can discard old readiness only by
-        # starting a new isolated check. Never discard a remote reservation.
+        # A forward retry always runs a fresh isolated check, before or after
+        # old readiness. Never discard a remote reservation.
         desk.require(row["commit_sha"] is None and row["pr"] is None,
                      "publication state exists; reconcile it without retrying the checker")
         if pin is None:
             desk.require(row["ready"] is None, "publication state exists; recheck on an accepted pin")
         else:
-            desk.require(row["base"] == previous and row["ready"] is not None and not desk._latched_stop(db),
-                         "expected a locally checked, pre-push block without STOP")
+            desk.require(row["base"] == previous and not desk._latched_stop(db),
+                         "expected the unchanged pre-push block without STOP")
         desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
                                    (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
         source = db.execute("SELECT source FROM lead_job WHERE lease=?", (row["lease"],)).fetchone()[0]

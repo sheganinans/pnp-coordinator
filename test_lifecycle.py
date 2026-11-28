@@ -391,8 +391,8 @@ class Lifecycle(unittest.TestCase):
     def test_forward_recheck_replaces_readiness_not_bytes_and_refuses_a_fork_reservation(self):
         pin = "b" * 40
         accepted = desk.upstream.Accepted(pin, False)
-        for reserved in (False, True):
-            with (self.subTest(reserved=reserved), tempfile.TemporaryDirectory(dir=self.work) as work,
+        for ready, reserved in ((False, False), (True, False), (True, True)):
+            with (self.subTest(ready=ready, reserved=reserved), tempfile.TemporaryDirectory(dir=self.work) as work,
                   patch.object(self, "work", Path(work))):
                 authority = self.work / "authority.json"
                 authority.write_text(json.dumps(self.auth))
@@ -401,7 +401,8 @@ class Lifecycle(unittest.TestCase):
                 candidate = self.write_candidate(run)
                 self.submit(cap)
                 self.assertTrue(self.transition(self.job(), "checking"))
-                self.assertTrue(self.transition(self.job(), "ready", ready={"base": BASE}))
+                if ready:
+                    self.assertTrue(self.transition(self.job(), "ready", ready={"base": BASE}))
                 if reserved:
                     self.assertTrue(self.transition(self.job(), "push_pending", commit_sha="c" * 40))
                 self.assertTrue(self.transition(self.job(), "blocked"))
