@@ -36,7 +36,9 @@ GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 GIT_LOCAL = 45
 GIT_FETCH = 90
 GH_TIMEOUT = 15
-CHECK_TIMEOUT = 15 * 60
+CHECK_TIMEOUT = 20 * 60
+OUTSIDE_IMPORT_TIMEOUT = 4 * 60
+MAX_CHECK_TIMEOUT = 45 * 60
 LOG_LIMIT = 128 * 1024
 SOURCE_LIMIT = 512 * 1024
 READY_FIELDS = {'ready_at', 'base', 'gap', 'mode', 'verifier', 'path', 'git_blob', 'statement_sha256'}
@@ -456,6 +458,28 @@ def _rejection(code, log):
     return None
 
 
+def _check_timeout(work, gap, tree, attempt):
+    if only_core_imports(gap['imports']):
+        return CHECK_TIMEOUT
+    # The public wall budget includes the transitive Outside closure of the
+    # posted import list, not just the imports written in the candidate.
+    # This guard invocation reads accepted files as text; the complete guards
+    # and the only Lean build still run inside the sandbox.
+    imports = attempt / 'deadline-imports.json'
+    _save_json(imports, gap['imports'])
+    guard = _base(work) / '.github/scripts/outside-guard.mjs'
+    code, stdout, stderr = _exec(
+        [_tool('node'), guard, 'closure', tree, imports, gap['file'], attempt, gap['kind']],
+        'checker deadline import closure', {}, deadline=GIT_LOCAL, cwd=attempt,
+    )
+    if code:
+        _save(attempt / 'import-closure.log', _safe_log(stdout + b'\n' + stderr, work).encode())
+        raise PublishError('could not determine the checker deadline; see import-closure.log')
+    with (attempt / 'outside-imports.txt').open('rb') as lines:
+        outside = sum(1 for line in lines if line.strip())
+    return min(CHECK_TIMEOUT + OUTSIDE_IMPORT_TIMEOUT * outside, MAX_CHECK_TIMEOUT)
+
+
 def verify(work, job, stage):
     """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
     work = Path(work)
@@ -473,13 +497,14 @@ def verify(work, job, stage):
             start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
             desk._guard_stop(work)
+            deadline = _check_timeout(work, gap, tree, attempt)
             with tempfile.TemporaryDirectory(prefix='defs.', dir=attempt) as tmp:
                 backing = Path(tmp)
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
                 try:
                     result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None,
+                                   deadline=deadline, output_limit=8192, cwd=attempt, timeout_code=None,
                                    budget=(work, attempt / 'memory.json'))
                 except CheckResourceFault as exc:
                     log = _safe_log(exc.stderr, work) + f'\n{exc}\n'
@@ -489,6 +514,7 @@ def verify(work, job, stage):
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
+                        'wall_limit_s': deadline,
                         'sandbox_s': round(time.monotonic() - staged, 3),
                     })
         code, output, stderr = result
@@ -496,7 +522,7 @@ def verify(work, job, stage):
         _save(log_path, log.encode())
         _save(stage / 'check.log', log.encode())
         if code is None:
-            raise CheckTimedOut(f'isolated checker exceeded {CHECK_TIMEOUT}s; no verdict, see check.log')
+            raise CheckTimedOut(f'isolated checker exceeded {deadline}s; no verdict, see check.log')
         if code:
             if reason := _rejection(code, log):
                 raise Rejected(reason)
