@@ -6,13 +6,15 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { AgentSession } from '@oh-my-pi/pi-coding-agent';
+import type { AgentSessionHandle } from '@oh-my-pi/pi-coding-agent/session/agent-session-handle';
 import type { AsyncJobRunResult } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { attachNativeDispatch, type NativeDispatchReport } from './native_dispatch';
+import { PROOF_DEFAULT_SELECTOR, PROOF_MODEL } from './project-model-routing';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const sdk = (name: string) => import(Bun.resolveSync(`@oh-my-pi/pi-coding-agent${name}`, join(repo, '.workdir/native-runtime')));
-const [{ MAIN_AGENT_ID }, { AsyncJobManager }, { Settings }] = await Promise.all([
-  sdk(''), sdk('/async/job-manager'), sdk('/config/settings'),
+const [{ MAIN_AGENT_ID }, { AsyncJobManager }, { Settings }, { AgentRegistry }] = await Promise.all([
+  sdk(''), sdk('/async/job-manager'), sdk('/config/settings'), sdk('/registry/agent-registry'),
 ]);
 const SESSION = '10000000-0000-0000-0000-000000000000';
 
@@ -69,6 +71,9 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
   const work = new Map<string, ReturnType<typeof Promise.withResolvers<AsyncJobRunResult>>>();
   const releaseReceipt = Promise.withResolvers<void>();
   const manager = new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: () => {} });
+  const registry = AgentRegistry.global();
+  const recipients: string[] = [];
+  const messages: { agent: string; body: string }[] = [];
   const ctl = <T>(...args: string[]): T => JSON.parse(execFileSync(python,
     ['-B', join(root, 'fixture.py'), ...args], { cwd: root, encoding: 'utf8' }));
   const config = join(root, 'ops/native-proof-policy.json');
@@ -79,24 +84,38 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
   const dispatched = (n: number) => reports.some(e => e.state === 'dispatched' && e.gap === `L-meta-${n}`);
   let attach: Awaited<ReturnType<typeof attachNativeDispatch>> | undefined;
   try {
+    await mkdir(join(root, '.workdir/frontier'), { recursive: true, mode: 0o700 });
     await mkdir(join(root, 'ops'));
     await mkdir(join(root, '.workdir/runs'), { recursive: true, mode: 0o700 });
     await Promise.all([
       writeFile(sessionFile, ''), writeFile(join(root, 'fixture.py'), fixture),
+      writeFile(join(root, 'proof_hints.py'), "from pathlib import Path\nprint(Path('hints.json').read_text())\n"),
       ...['dispatch_sweep', 'native_dispatch'].map(name => writeFile(join(root, name + '.py'),
         `${prefix}\nfrom ${name} import main\nraise SystemExit(main(work=work,clock=lambda:now))\n`)),
     ]);
     await policy('Strategy A', 'ledger', 0);
     const first = ctl<string>('grant', '1', '1000');
+    let effort = 'high';
     const fake = {
-      sessionFile, asyncJobManager: manager, settings: Settings.isolated(),
+      sessionFile, asyncJobManager: manager,
+      settings: Settings.isolated({
+        'task.perCallModel': 'on', 'task.perCallModelAllow': [PROOF_MODEL], 'task.maxEffort': 'high',
+      }),
+      model: { provider: 'openai-codex', id: 'gpt-6.2-sol' },
+      get thinkingLevel() { return effort; },
+      configuredThinkingLevel: () => effort,
       getAgentId: () => MAIN_AGENT_ID, sessionManager: { getSessionId: () => SESSION },
       registerSessionChangeCallback: () => () => {}, getPlanModeState: () => undefined,
       hasBuiltInTool: () => true,
       getToolForEvalBridge: (tool: string) => ({
-        async execute(_key: string, params: { code: string; tasks: { name: string; agent: string; task: string; tools: string[] }[] }) {
+        async execute(_key: string, params: { code: string; tasks: {
+          name: string; agent: string; model: string; task: string; tools: string[];
+        }[] }) {
           if (tool === 'eval') {
-            if (params.code.startsWith('%load ')) return { content: [] };
+            if (params.code.startsWith('%load ')) {
+              expect(params.code).toContain('/lead_tools.py');
+              return { content: [] };
+            }
             const match = /mount_lead\((".*")\)\)$/.exec(params.code);
             if (!match) throw new Error('unexpected scoped mount request');
             const run = JSON.parse(match[1]);
@@ -109,8 +128,9 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
           const id = item.name.split('x')[0].replace('Proof', '');
           const scope = item.tools[0];
           expect(item.agent).toBe('task');
+          expect(item.model).toBe(PROOF_DEFAULT_SELECTOR);
           expect(mounts.get(scope)).toBeDefined();
-          expect(item.tools).toEqual([scope, 'frontier_lookup']);
+          expect(item.tools).toEqual([scope]);
           if (invoked.some(x => x.id === id)) throw new Error('duplicate proof invocation');
           const completion = Promise.withResolvers<AsyncJobRunResult>();
           work.set(id, completion);
@@ -154,13 +174,46 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
     expect(invoked[3].text).not.toContain('Must not apply');
 
     await policy('Strategy A', 'ledger', 0);
+    effort = 'xhigh';
     ctl('grant', '5', '500');
+    await until(() => reports.some(e => e.state === 'fault' && e.operation === 'route'));
+    expect(invoked).toHaveLength(4);
+    expect(ctl<string[][]>('claims')).toHaveLength(4);
+    effort = 'low';
     await until(() => dispatched(5));
     expect(invoked[4].text).toContain('Strategy A');
     expect(revisions).toHaveLength(3);
     expect(revisions[0]).toBe(revisions[2]);
     expect(revisions[0]).not.toBe(revisions[1]);
     const claims = ctl<string[][]>('claims');
+    for (const id of ['1', '5']) {
+      const agent = manager.getJob('job-' + id)!.agentId!;
+      recipients.push(agent);
+      registry.register({ id: agent, parentId: MAIN_AGENT_ID, displayName: agent, kind: 'sub',
+        session: { deliverIrcMessage: async ({ body }: { body: string }) => {
+          messages.push({ agent, body });
+          return 'injected';
+        } } as unknown as AgentSessionHandle });
+    }
+    const journal = join(root, '.workdir/frontier/frontier.sqlite3');
+    const hint = (id: string, note: string, body: string) => ({
+      run: mounts.get(invoked.find(item => item.id === id)!.scope), job: 'job-' + id,
+      agent: manager.getJob('job-' + id)!.agentId, expiry: Date.now() / 1000 + 60, hints: [{ note, body }],
+    });
+    const writeHints = async (rows: unknown[], change: string) => {
+      await writeFile(join(root, 'hints.json'), JSON.stringify(rows));
+      await writeFile(journal, change);
+    };
+    const firstHint = hint('1', '41', 'Use the checked first premise.');
+    await writeHints([firstHint], 'new exact card');
+    await until(() => messages.length >= 1);
+    await writeHints([firstHint, hint('5', '42', 'Check the distinct transport premise.')], 'next exact card');
+    await until(() => messages.length >= 2);
+    expect(messages.map(m => m.agent)).toEqual(recipients);
+    expect(messages[0].body).toContain('Use the checked first premise.');
+    expect(messages[1].body).toContain('Check the distinct transport premise.');
+    expect(reports.filter(e => e.state === 'proof-hint').map(e => [e.job, e.agent, e.note]))
+      .toEqual([['job-1', recipients[0], '41'], ['job-5', recipients[1], '42']]);
     expect(claims.map(r => r[4])).toEqual([revisions[0], revisions[1], revisions[1], revisions[1], revisions[0]]);
     expect(claims[0].slice(1, 4)).toEqual(['dispatched', claim[2], 'job-1']);
     expect(mounts.get(invoked[0].scope)).toBe(first);
@@ -173,6 +226,7 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
   } finally {
     releaseReceipt.resolve();
     await attach?.stop();
+    for (const id of recipients) registry.unregister(id);
     for (const completion of work.values()) completion.resolve({ text: 'done' });
     await rm(root, { recursive: true, force: true });
   }

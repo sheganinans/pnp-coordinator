@@ -167,7 +167,11 @@ try {
     const { session, modelFallbackMessage } = await createAgentSession({
       cwd, agentDir: cwd, additionalDirectories: [], bindProcessState: false,
       settings, sessionManager, modelRegistry, model, scopedModels: [{ model }],
-      thinkingLevel: 'high', systemPrompt, deadline,
+      thinkingLevel: 'high', thinkingLevelCeiling: 'high', systemPrompt, deadline,
+      disableModelFallback: true, disableServerSideFallback: true,
+      assertDispatchModel: sent => {
+        if (sent.provider !== provider || sent.id !== id) throw new Error('Recovery model route changed');
+      },
       hasUI: false, autoApprove: true, autoTitle: false, allowSessionModelFallback: false, suppressAutoPrewalk: true,
       disableExtensionDiscovery: true, restrictToolNames: true, toolNames: [toolName],
       allowRestrictedCustomTools: true, customTools: [proofShell],
@@ -175,7 +179,8 @@ try {
       skills: [], rules: [], noContextFiles: true, contextFiles: [], promptTemplates: [], slashCommands: [],
     });
     try {
-      if (modelFallbackMessage || session.model?.provider !== provider || session.model.id !== id) throw new Error();
+      if (modelFallbackMessage || session.model?.provider !== provider || session.model.id !== id ||
+          session.thinkingLevel !== 'high') throw new Error();
       status = 21;
       const onlyProofShell = names => names.length === 1 && names[0] === toolName;
       if (!onlyProofShell(session.getAllToolNames()) || !onlyProofShell(session.getActiveToolNames()) ||
