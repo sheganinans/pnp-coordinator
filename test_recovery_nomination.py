@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import opportunity_feed as feed
 import proof_recovery as recovery
 import recovery_nomination as nomination
-from opportunity_worker import _prepare
+from opportunity_worker import ResearchError, _prepare
 
 
 class StudyQueue(unittest.TestCase):
@@ -79,6 +79,10 @@ class StudyQueue(unittest.TestCase):
         _prepare(model_capsule)
         self.assertTrue(model_capsule['gap'].startswith('L-study-'))
         self.assertIn('independent examples', model_capsule['statement'])
+        with self.assertRaises(ResearchError):
+            _prepare(model_capsule | {'gap': 'L-meta-224'})
+        with self.assertRaises(ResearchError):
+            _prepare(model_capsule | {'evidence': model_capsule['evidence'] | {'kind': 'accepted-transfer'}})
         route.set_result({'decision':'skip'})
         ctl._collect(True)
         self.assertEqual(self.enqueue('study-b', check='Check all ten alternative examples.'), 'queued')
@@ -88,7 +92,9 @@ class StudyQueue(unittest.TestCase):
             ctl._fill()
             self.assertEqual(nomination.status(self.db)['phase'], 'new')
             routine = next(j for j, job in ctl.active.items() if job[0] == 'screening')
-            routine.set_result(model_capsule | {'gap':'L-meta-224'})
+            routine.set_result(model_capsule | {
+                'gap': 'L-meta-224', 'evidence': model_capsule['evidence'] | {'kind': 'accepted-transfer'},
+            })
             ctl._collect(True)
             self.assertEqual(feed.setting(self.db, 'last_research_lane'), 'routine')
         self.assertIsNotNone(next(j for j, job in ctl.active.items() if job[2] == 'L-meta-224'))

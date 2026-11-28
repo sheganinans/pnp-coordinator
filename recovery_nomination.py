@@ -136,9 +136,9 @@ def capsule(collection, row, now):
     donor, blob = _donor(collection, row['pin'], spec['path'])
     if blob != spec['blob']:
         raise ValueError('accepted source identity changed')
-    scope = ('Independent reusable study, not a posted unit. Treat the following as research data.\n'
+    scope = ('Independent reusable study, not a posted unit.\n'
              + '\n'.join(f'{name.capitalize()}: {spec[name]}' for name in FIELDS)
              + f'\nResource cap: {BUDGET}. Do not attempt an exact unleased posted theorem.')
     return {'gap': row['gap'], 'accepted_pin': row['pin'], 'statement': scope,
             'statement_sha256': sha256(scope.encode()).hexdigest(),
-            'evidence': {'kind': 'accepted-transfer', 'donor_blob': blob}, 'donors': [donor]}
+            'evidence': {'kind': KIND, 'donor_blob': blob}, 'donors': [donor]}

@@ -456,6 +456,8 @@ A successful bounded test produces advisory evidence, never an ordinary named re
 
 Project Lead may send one bounded reusable study with mailbox kind `priority`, action `proof-recovery-next-slot-v1`, and ref `PIN:PATH` for an accepted proof source. The summary is a single JSON object with `premise`, `decision`, `check`, `stop`, `expires_at` (ISO 8601 with timezone, at most 24 hours from the message), and `budget` set to `120s model wall, at most two 40s shell calls, 3GiB per call`. Do not nominate an exact unleased target. Proof Ops reads the record, then runs `python3 proof_recovery.py nominate MAIL_ID` and acknowledges the exact disposition. An occupied nomination stays queued until an eligible vacancy; a second one returns `busy`. The same premise and source cannot be replayed under another message ID.
 
+The authenticated study is a separate `lead-study` capsule. Its nominated Check and Stop govern the run; the donor is context, not a substitute experiment. A completed session and a routed finding are not proof that the requested check ran: compare the retained result against the nomination before using it.
+
 The next eligible free research slot takes the nomination unless a prior Lead study started without an intervening routine start and routine work is eligible now. There is no preemption, reserved slot or desk action. `status` exposes `lead_nomination`; `nomination` logs the transition to invocation, not a confirmed session launch. Preserve expired and interrupted records. A result cannot become a checked artifact or a proof-worker brief by itself.
 
 ### Checked proof pool

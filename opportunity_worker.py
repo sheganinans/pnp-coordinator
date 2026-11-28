@@ -44,6 +44,7 @@ _ROLE = _ROOT / '.omp' / 'agents' / 'opportunity' / 'worker.md'
 _HELPER = _ROOT / 'opportunity_workspace.py'
 _TOOL = 'proof_shell'
 _GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
+_STUDY_GAP = re.compile(r'L-study-[a-f0-9]{64}')
 _SHA = re.compile(r'[a-f0-9]{40}')
 _ADVISORY_REF = re.compile(
     r'(?:[1-9][0-9]*|https://github\.com/open-goat/pequalnp-proofs/actions/runs/[1-9][0-9]*'
@@ -167,7 +168,11 @@ try {
     const { session, modelFallbackMessage } = await createAgentSession({
       cwd, agentDir: cwd, additionalDirectories: [], bindProcessState: false,
       settings, sessionManager, modelRegistry, model, scopedModels: [{ model }],
-      thinkingLevel: 'high', systemPrompt, deadline,
+      thinkingLevel: 'high', thinkingLevelCeiling: 'high', systemPrompt, deadline,
+      disableModelFallback: true, disableServerSideFallback: true,
+      assertDispatchModel: sent => {
+        if (sent.provider !== provider || sent.id !== id) throw new Error('Recovery model route changed');
+      },
       hasUI: false, autoApprove: true, autoTitle: false, allowSessionModelFallback: false, suppressAutoPrewalk: true,
       disableExtensionDiscovery: true, restrictToolNames: true, toolNames: [toolName],
       allowRestrictedCustomTools: true, customTools: [proofShell],
@@ -175,7 +180,8 @@ try {
       skills: [], rules: [], noContextFiles: true, contextFiles: [], promptTemplates: [], slashCommands: [],
     });
     try {
-      if (modelFallbackMessage || session.model?.provider !== provider || session.model.id !== id) throw new Error();
+      if (modelFallbackMessage || session.model?.provider !== provider || session.model.id !== id ||
+          session.thinkingLevel !== 'high') throw new Error();
       status = 21;
       const onlyProofShell = names => names.length === 1 && names[0] === toolName;
       if (!onlyProofShell(session.getAllToolNames()) || !onlyProofShell(session.getActiveToolNames()) ||
@@ -263,7 +269,9 @@ def _prepare(capsule: dict) -> tuple[bytes, set[str]]:
     evidence = capsule['evidence']
     if (not isinstance(evidence, dict)
             or set(evidence) not in ({'kind', 'donor_blob'}, {'kind', 'donor_blob', 'pr'})
-            or evidence['kind'] not in ('accepted-transfer', 'checker-fault')
+            or evidence['kind'] not in ('accepted-transfer', 'checker-fault', 'lead-study')
+            or (evidence['kind'] == 'lead-study') != _matches(_STUDY_GAP, capsule['gap'])
+            or (evidence['kind'] == 'lead-study' and 'pr' in evidence)
             or not _matches(_SHA, evidence['donor_blob'])
             or (evidence['kind'] == 'checker-fault' and 'pr' not in evidence)
             or ('pr' in evidence and not _pr_advisory(evidence['pr']))):
