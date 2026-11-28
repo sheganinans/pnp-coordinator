@@ -13,6 +13,7 @@ import subprocess
 import brief
 from frontier import get, journal
 from frontier_catalog import ACCEPTED_REF
+from frontier_sources import PR_TRANSPORT
 from frontier_grants import valid_gap
 from named_intent import GAP
 
@@ -21,6 +22,8 @@ SHA = re.compile(r'[a-f0-9]{40}')
 BOARD_LIMIT = 4 * 1024 * 1024
 PROOF_LIMIT = 2 * 1024 * 1024
 NOMINATIONS = 3
+GH_RETRY = 'github_gh_retry_at'
+GH_ADVISORY_HOLD = 'github_gh_advisory_hold'
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS checkpoint (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS board (gap TEXT PRIMARY KEY, title TEXT NOT NULL) WITHOUT ROWID;
@@ -183,7 +186,7 @@ def sync(db, collection, *, observe=None):
     """Advance the cursor only after durable board notification and nominations."""
     cursor = setting(db, 'cursor')
     cursor = int(cursor) if cursor is not None else None
-    previous_retry = int(setting(db, 'github_retry_at') or 0)
+    previous_retry = int(setting(db, GH_RETRY) or 0)
     old_digest, old_attempt = setting(db, 'board'), setting(db, 'advisory_attempt')
     store = collection / 'main.git'
     with journal(collection) as source:
@@ -191,7 +194,7 @@ def sync(db, collection, *, observe=None):
         accepted = get(source, 'accepted_tip')
         board = get(source, 'desk_board_source', {})
         advisory = get(source, 'advisory_source', {})
-        retry = advisory.get('retry_at')
+        retry = advisory.get('retry_at') if advisory.get('transport') == PR_TRANSPORT else None
         retry = max(previous_retry, retry) if type(retry) is int else previous_retry
         digest = board.get('sha256')
         board_pending = observe is not None and digest not in (
@@ -250,7 +253,7 @@ def sync(db, collection, *, observe=None):
         mark(db, 'pin', accepted)
         mark(db, 'advisory_attempt', attempt)
         if retry > previous_retry:
-            mark(db, 'github_retry_at', str(retry))
+            mark(db, GH_RETRY, str(retry))
     return True
 
 

@@ -200,10 +200,17 @@ class EventIntake(unittest.TestCase):
         self.assertEqual([tuple(row) for row in self.db.execute('SELECT gap,pin FROM observation ORDER BY id')],
                          [('L-meta-1', pin), ('L-meta-3', pin)])
 
-    def test_retained_provider_reset_is_visible_without_a_new_pr_observation(self):
+    def test_retained_authenticated_reset_survives_but_anonymous_reset_does_not_transfer(self):
         self.assertTrue(feed.sync(self.db, self.collection))
+        with self.db:
+            feed.mark(self.db, 'github_retry_at', '5000')
         with journal(self.collection, write=True) as db:
-            put(db, 'advisory_source', {'retry_at': 1200})
+            put(db, 'advisory_source', {'retry_at': 5000})
+        self.assertTrue(feed.sync(self.db, self.collection))
+        self.assertIsNone(controller.github_wait(self.db, 1199))
+        self.assertEqual(feed.setting(self.db, 'github_retry_at'), '5000')
+        with journal(self.collection, write=True) as db:
+            put(db, 'advisory_source', {'retry_at': 1200, 'transport': 'gh'})
         self.assertTrue(feed.sync(self.db, self.collection))
         self.assertEqual(controller.github_wait(self.db, 1199), 1200)
         self.assertIsNone(controller.github_wait(self.db, 1200))

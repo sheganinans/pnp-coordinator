@@ -40,6 +40,8 @@ PR_WATCH_LIMIT = 3
 PR_GENERAL_LIMIT = 2
 PR_BUDGET = 18
 PR_BYTES = 2 * 1024 * 1024
+PR_TRANSPORT = 'gh'
+_PR_ENDPOINT = re.compile(r'/[a-zA-Z0-9_./-]+(?:\?[a-zA-Z0-9_=-]+(?:&[a-zA-Z0-9_=-]+)*)?')
 
 
 class SourceError(RuntimeError):
@@ -298,26 +300,51 @@ def _retry_at(retry: bytes, remaining: bytes, reset: bytes) -> int | None:
 
 
 def _pr_get(endpoint: str, deadline: float):
+    # Reuse the bounded runner and owner gh environment used by the feedback
+    # reader. Keep that environment out of the Git mirror and worker sandboxes.
+    import lifecycle_publish as publish
+
     remaining = deadline - time.monotonic()
-    if remaining <= 0.1:
+    path = endpoint.partition('?')[0]
+    if (remaining <= 0.1 or len(endpoint) > 512 or not _PR_ENDPOINT.fullmatch(endpoint)
+            or set(path[1:].split('/')).intersection(('', '.', '..'))):
         raise _PRFailure()
-    limit = min(4.0, remaining)
     try:
-        result = subprocess.run(
-            ['curl', '-q', '--silent', '--proto', '=https', '--noproxy', '*',
-             '--request', 'GET', '--connect-timeout', '3', '--max-time', f'{limit:.3f}',
-             '--max-filesize', str(PR_BYTES), '--header', 'Accept: application/vnd.github+json',
-             '--header', 'X-GitHub-Api-Version: 2022-11-28', '--header', 'Cache-Control: no-cache',
-             '--write-out', '\n%{response_code}\n%header{retry-after}\n%header{x-ratelimit-remaining}\n%header{x-ratelimit-reset}',
-             API_URL + endpoint], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, env=_env(), timeout=limit + 0.25, check=False)
-        body, code, retry, requests, reset = result.stdout.rsplit(b'\n', 4)
-        if code in (b'403', b'429'):
-            raise _PRFailure(_retry_at(retry, requests, reset), throttled=True)
-        if result.returncode or code != b'200' or len(body) > PR_BYTES:
+        code, raw, _ = publish._exec(
+            [publish._tool('gh'), 'api', '--hostname', 'github.com', '--method', 'GET', '--include',
+             '--header', 'Accept: application/vnd.github+json', '--header', 'X-GitHub-Api-Version: 2022-11-28',
+             f'repos/{REPO}{endpoint}'],
+            'GitHub read', publish._network_env(github=True), cwd=publish.ROOT,
+            deadline=min(4.0, remaining), output_limit=PR_BYTES + 16384)
+        headers, separator, body = raw.partition(b'\r\n\r\n')
+        if not separator:
+            headers, separator, body = raw.partition(b'\n\n')
+        lines = headers.splitlines()
+        status = re.fullmatch(rb'HTTP/[0-9.]+ ([0-9]{3})(?: [^\r\n]*)?', lines[0]) if lines else None
+        if not separator or not status or len(headers) > 16384 or len(body) > PR_BYTES:
+            raise _PRFailure()
+        if status[1] in (b'403', b'429'):
+            fields = {}
+            for line in lines[1:]:
+                key, separator, value = line.partition(b':')
+                if separator:
+                    fields[key.lower()] = value.strip()
+            retry = _retry_at(fields.get(b'retry-after', b''), fields.get(b'x-ratelimit-remaining', b''),
+                              fields.get(b'x-ratelimit-reset', b''))
+            # A permission 403 is not a quota signal. GitHub can return a
+            # secondary limit without response headers that name a reset.
+            try:
+                error = json.loads(body)
+            except (ValueError, RecursionError):
+                error = None
+            message = error.get('message') if isinstance(error, dict) else None
+            throttled = (status[1] == b'429' or fields.get(b'x-ratelimit-remaining') == b'0'
+                         or retry is not None or isinstance(message, str) and 'rate limit' in message.lower())
+            raise _PRFailure(retry, throttled=throttled)
+        if code != 0 or status[1] != b'200':
             raise _PRFailure()
         return json.loads(body)
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError, publish.PublishError):
         raise _PRFailure() from None
 
 

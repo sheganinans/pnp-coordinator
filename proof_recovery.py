@@ -187,11 +187,11 @@ def checked_artifact(work, row):
 
 def github_wait(db, now):
     """None when eligible, 0 when waiting for a source observation, otherwise the provider's reset."""
-    reset_at = int(feed.setting(db, 'github_retry_at') or 0)
+    reset_at = int(feed.setting(db, feed.GH_RETRY) or 0)
     if reset_at > now:
         return reset_at
     attempt = feed.setting(db, 'advisory_attempt') or ''
-    return 0 if feed.setting(db, 'github_advisory_hold') == attempt else None
+    return 0 if feed.setting(db, feed.GH_ADVISORY_HOLD) == attempt else None
 
 
 class Controller:
@@ -269,10 +269,10 @@ class Controller:
             except evidence.EvidenceThrottled as exc:
                 with self.db:
                     if exc.retry_at and exc.retry_at > time.time():
-                        old = int(feed.setting(self.db, 'github_retry_at') or 0)
-                        feed.mark(self.db, 'github_retry_at', str(max(old, exc.retry_at)))
+                        old = int(feed.setting(self.db, feed.GH_RETRY) or 0)
+                        feed.mark(self.db, feed.GH_RETRY, str(max(old, exc.retry_at)))
                     else:
-                        feed.mark(self.db, 'github_advisory_hold', feed.setting(self.db, 'advisory_attempt') or '')
+                        feed.mark(self.db, feed.GH_ADVISORY_HOLD, feed.setting(self.db, 'advisory_attempt') or '')
                     self.db.execute("UPDATE observation SET phase='new' WHERE id=?", (value['id'],))
             except (worker.ResearchError, evidence.EvidenceUnavailable, named_intent.NotAdmissible,
                     OSError, ValueError, subprocess.SubprocessError, sqlite3.Error) as exc:

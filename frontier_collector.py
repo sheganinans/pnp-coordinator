@@ -104,7 +104,8 @@ def scan(root, *, seed=None):
         known_hub = {row['item_key']: row['ref'] for row in db.execute(
             "SELECT item_key,json_extract(data,'$.ref') AS ref FROM item WHERE kind='hub' AND current=1"
         )} if hub_due else {}
-        retry_at = max(advisory.get('retry_at') or 0, advisory.get('attempt', -ADVISORY_POLL) + ADVISORY_POLL)
+        retry_at = (max(advisory.get('retry_at') or 0, advisory.get('attempt', 0) + ADVISORY_POLL)
+                    if advisory.get('transport') == sources.PR_TRANSPORT else 0)
     # Never hold a journal write lock during network I/O.
     accepted = _collect_accepted(root, previous, now)
     if not retry_at or now >= retry_at:
@@ -117,7 +118,7 @@ def scan(root, *, seed=None):
                 # Timestamps and discovery order are not changes in what was observed.
                 data = {k: v for k, v in row.items() if k not in ('observed_at', 'updated_at')}
                 observe(db, 'advisory', f"{row['number']}:{row['path']}", row['path'], data, now)
-            put(db, 'advisory_source', {**info, 'attempt': now})
+            put(db, 'advisory_source', {**info, 'attempt': now, 'transport': sources.PR_TRANSPORT})
     if hub_due:
         rows, info = hub_snapshot(known_hub)
         with journal(root, write=True) as db:
