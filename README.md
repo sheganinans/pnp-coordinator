@@ -380,6 +380,8 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
 
    Keep the launch prompt about ownership, paths and completion. The brief holds the proof approach and puts pinned examples and retained evidence ahead of optional tools. Delegate only questions whose answer could change the next proof decision; neither a specialist nor a solver run is required.
 
+   The ordinary proof brief names the required helper namespace and final fully qualified top-level theorem from the assigned module. This mirrors the pinned format guard; it adds no separate preflight or submission gate.
+
    If a reviewed frontier note clearly fits, pass its link at handoff; manual preparation also supports `--frontier-note ID` (up to three). Don't delay dispatch hunting for a note. `brief.py` includes older reviewed notes only if their accepted source blobs still match the run's exact pin. Nearby-proof ranking and reoffer evidence remain independent.
 
    Load `%load frontier_tools.py` in Main's Python eval once, then add `tools: ["frontier_lookup"]` to the proof lead's native `task` item when available. Use the prepared proof pin for `catalog` and `commits`. The lookup is local and has a 1.5-second wall-time budget per call; a miss, unindexed pin or timeout means continue from the brief and proof tree without waiting for a replacement lookup. A lead passes the relevant excerpt and its limits to specialists by default, not the tool or the whole catalog.

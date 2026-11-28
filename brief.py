@@ -495,6 +495,10 @@ def brief(args):
             "search. Keep helpers in the assigned file. Scale effort with leased points and the chance of closing "
             "the proof. Stop on lease loss or confirmed settlement, not on a competing PR.",
         ])
+        if gap.get("kind", "check") == "check" and "search_assignment" not in gap:
+            module = gap["module"]
+            sections.append(f"Put helpers inside `namespace {module}` … `end {module}`. "
+                            f"After closing it, put `theorem {module}` last at top level.")
     if args.evidence:
         with args.evidence.open("rb") as src:
             data = src.read(65537)
