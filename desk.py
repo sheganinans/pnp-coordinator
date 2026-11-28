@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
--- Keep the historical named mode distinguishable from ordinary and hard.
+-- Keep named intake distinct for exact recovery; only ordinary timeouts can be isolated.
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
@@ -169,6 +169,7 @@ CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)));
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
 CREATE TABLE IF NOT EXISTS intake_drain (id INTEGER PRIMARY KEY CHECK(id=1));
+CREATE TABLE IF NOT EXISTS intake_target (id INTEGER PRIMARY KEY CHECK(id=1), gap TEXT NOT NULL);
 """ + _STOP_TABLE + ";"
 
 
@@ -348,7 +349,7 @@ def _poll_delay(body):
 
 
 def _latest_next(db):
-    return db.execute("SELECT sent,received,status,body,evidence,outcome FROM request "
+    return db.execute("SELECT gap,sent,received,status,body,evidence,outcome FROM request "
                       "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
 
 
@@ -383,7 +384,10 @@ def _intake_summary(row, body):
     elif outcome.startswith("grant "):
         gap = outcome.removeprefix("grant ")
         outcome = "grant"
-    return {"outcome": outcome, "gap": gap, "sent_at": row["sent"], "http_status": row["status"]}
+    result = {"outcome": outcome, "gap": gap, "sent_at": row["sent"], "http_status": row["status"]}
+    if row["gap"] is not None:
+        result["requested_gap"] = row["gap"]
+    return result
 
 
 def status(work, now, *, _read_ref=True, _intake_detail=False):
@@ -393,7 +397,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
     except DeskError as exc:
         mode, floor = str(exc), 0
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
-           "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None}
+           "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None,
+           "intake_target": None}
     if _intake_detail:
         out["last_intake"] = None
     path = work / "desk" / "state.sqlite3"
@@ -444,6 +449,10 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
             out["intake_draining"] = _draining(db)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_target'").fetchone():
+                row = db.execute("SELECT gap FROM intake_target WHERE id=1").fetchone()
+                if row is not None:
+                    out["intake_target"] = row["gap"]
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -614,11 +623,12 @@ def apply_reply(db, req, reply, received, a, now):
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
-        if requested is not None:
-            # A historical named request can still be recovered in place.
-            changed = db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?",
-                                 (token, req["id"])).rowcount
-            require(changed == 1, "named request has no linked review")
+        db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
+        if requested is not None and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='named_intent'"
+        ).fetchone():
+            # Preserve the old review binding when recovering a historical attempt.
+            db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?", (token, req["id"]))
         return "grant " + gap, 0 if expiry > now else 1
     if action == "beat":
         token, expiry = lease_info(body)
@@ -655,15 +665,19 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     target = reason = gap = None
     isolated = set()
     if action == "next":
+        gap = getattr(args, "unit", None) if scheduled else None
         fences = _lease_fences(db) if scheduled else {}
         isolated = _isolated_requests(db, fences) if scheduled else set()
         require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
                 "five confirmed leases already held")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
-        require(not isolated or not args.hard, "only ordinary intake while a request is isolated")
+        if isolated and (args.hard or gap is not None):
+            raise _ScheduleChanged
         params = {"handle": HANDLE}
         if active or isolated:
             params["another"] = "1"
+        if gap is not None:
+            params["gap"] = gap
         if args.hard:
             params["hard"] = "1"
     else:
@@ -703,13 +717,15 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         if scheduled and action == "next":
             now = clock()
             plan = _schedule_plan(status(schedule_work, now, _read_ref=False), now)
-            if plan.action is None or plan.action.command != "next":
+            if plan.action is None or plan.action.command != "next" or plan.action.unit != gap:
                 raise _ScheduleChanged
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
         if action == "next":
-            intake_mode = "hard" if args.hard else "ordinary"
+            intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
+            if gap is not None:
+                db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -968,7 +984,8 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
-    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
+    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated),
+                                           unit=None if isolated else state.get("intake_target")))
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
@@ -1039,7 +1056,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 if args is None or (plan.action.command == "release" and args.command != "release"):
                     continue
                 if args.command == "next":
-                    args.hard = hard_next and not args.ordinary_only
+                    args.hard = hard_next and not args.ordinary_only and args.unit is None
                 try:
                     code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
@@ -1053,11 +1070,13 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                     continue
                 if args.command == "next":
                     filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
-                    hard_next = with_hard and not args.hard and not filled and not args.ordinary_only
+                    hard_next = with_hard and not args.hard and not filled and not args.ordinary_only and args.unit is None
             if args.command == "release":
                 message = f"release {message} {args.gap}"
             elif message in ("gone", "renewal_expired"):
                 message = f"{message} {args.gap}"
+            elif args.command == "next" and args.unit is not None and not message.startswith("grant "):
+                message = f"named next {args.unit}: {message}"
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
@@ -1066,6 +1085,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
     sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    sub.add_parser("queue-unit", help="ask the scheduler to request one exact unit once").add_argument("gap")
+    sub.add_parser("cancel-unit", help="cancel an unsent exact-unit request").add_argument("gap")
     check_step = sub.add_parser("check-step", help="public preflight: exit 3 on terminal step, 120 on upstream STOP")
     check_step.add_argument("gap")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
@@ -1152,6 +1173,26 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 else:
                     db.execute("DELETE FROM intake_drain")
             code, message = 0, "new grants draining" if args.command == "drain" else "new grant drain cleared"
+        elif args.command in ("queue-unit", "cancel-unit"):
+            require(valid_gap(args.gap) and re.fullmatch(r"L-[a-z]+-[0-9]+", args.gap), "invalid exact-unit gap ID")
+            authority(work)
+            with _local_writer(work) as db:
+                authority(work)
+                current = db.execute("SELECT gap FROM intake_target WHERE id=1").fetchone()
+                if args.command == "queue-unit":
+                    require(current is None or current["gap"] == args.gap,
+                            "another exact unit is already queued; cancel it first")
+                    require(not db.execute("SELECT 1 FROM lease WHERE gap=? AND closed IS NULL", (args.gap,)).fetchone(),
+                            "gap already has an unclosed local lease")
+                    require(not db.execute("SELECT 1 FROM request WHERE action='next' AND gap=? AND outcome IS NULL",
+                                           (args.gap,)).fetchone(), "exact unit has an unresolved request")
+                    db.execute("INSERT OR IGNORE INTO intake_target VALUES (1,?)", (args.gap,))
+                    code, message = 0, f"queued exact unit {args.gap}"
+                else:
+                    require(current is not None and current["gap"] == args.gap,
+                            "no matching unsent exact unit; inspect status")
+                    db.execute("DELETE FROM intake_target WHERE id=1")
+                    code, message = 0, f"cancelled exact unit {args.gap}"
         elif args.command in ("dispatched", "queue-release"):
             authority(work)
             if args.command == "dispatched":

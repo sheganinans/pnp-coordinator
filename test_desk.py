@@ -597,6 +597,87 @@ class DeskCommands(unittest.TestCase):
         self.assertFalse(state.get("quarantined_intake"))
         self.assertEqual([row["id"] for row in state["pending"]], [rid])
 
+    def test_targeted_intake_waits_for_turnover_and_dispatches_as_a_normal_grant(self):
+        for n in range(1, 6):
+            self.acquire(n)
+        self.advance()
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        self.cmd("queue-unit", "L-meta-8", code=2)
+        self.run_schedule(jumps=[], requests=[])
+        self.assertEqual(self.status()["intake_target"], "L-meta-7")
+        self.cmd("queue-release", "L-meta-1", "other")
+        now = self.now
+        self.run_schedule(jumps=[now + 5], requests=[
+            (now, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+             reply({"released": "L-meta-1", "reason": "other"})),
+            (now + 5, "next", {"handle": desk.HANDLE, "another": "1", "gap": "L-meta-7"}, reply(receipt(7))),
+        ])
+        state = self.status()
+        self.assertIn("L-meta-7", state["undispatched"])
+        self.assertEqual(len(state["active"]), 5)
+        self.assertEqual(state["last_intake"]["requested_gap"], "L-meta-7")
+        self.assertIsNone(state["intake_target"])
+
+    def test_targeted_refusal_returns_to_ordinary_then_hard_without_retry(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        self.cmd("drain")
+        self.run_schedule(jumps=[], requests=[])
+        self.cmd("undrain")
+        start, params = self.now, {"handle": desk.HANDLE}
+
+        def checkpoints():
+            self.assertEqual(self.status()["last_intake"]["requested_gap"], "L-meta-7")
+            self.assertEqual(self.status()["last_intake"]["outcome"], "checker_pressure")
+            yield from (start + 59, start + 60, start + 75)
+
+        log = self.run_schedule(jumps=checkpoints(), ordinary_only=False, requests=[
+            (start, "next", params | {"gap": "L-meta-7"}, reply({"gap": None, "retry_after_s": 600})),
+            (start + 60, "next", params, reply({"gap": None})),
+            (start + 75, "next", params | {"hard": "1"}, reply({"gap": None})),
+        ])
+        self.assertIn("named next L-meta-7: empty (60-second poll)", log)
+        self.assertIsNone(self.status()["intake_target"])
+
+    def test_targeted_timeout_cannot_be_resubmitted_and_recovers_exact_grant(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-7")
+        start = self.now
+        self.run_schedule(jumps=[start + desk.REQUEST_TIMEOUT], requests=[
+            (start, "next", {"handle": desk.HANDLE, "gap": "L-meta-7"}, TimeoutError()),
+        ])
+        state = self.status()
+        pending, = state["pending"]
+        self.assertEqual((pending["action"], pending["gap"]), ("next", "L-meta-7"))
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertIsNone(state["intake_target"])
+        self.cmd("cancel-unit", "L-meta-7", code=2)
+        self.cmd("queue-unit", "L-meta-7", code=2)
+        self.cmd("quarantine-next", pending["id"], code=2)
+        self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, status=200, body=receipt(7)))
+        self.assertEqual(self.status()["undispatched"], ["L-meta-7"])
+
+    def test_target_can_be_cancelled_or_satisfied_by_ordinary_intake_under_quarantine(self):
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-8")
+        self.cmd("cancel-unit", "L-meta-8")
+        start, params = self.now, {"handle": desk.HANDLE}
+
+        def checkpoints():
+            self.cmd("queue-unit", "L-meta-7")
+            self.assertEqual(self.status()["intake_target"], "L-meta-7")
+            yield start + 15
+
+        self.run_schedule(jumps=checkpoints(), requests=[
+            (start, "next", params, TimeoutError()),
+            (start + 15, "next", params | {"another": "1"}, reply(receipt(7))),
+        ])
+        state = self.status()
+        self.assertTrue(state["quarantined_intake"])
+        self.assertIsNone(state["intake_target"])
+        self.assertEqual(state["undispatched"], ["L-meta-7"])
+
     def test_schedule_ignores_unsent_legacy_nomination_without_mutating_history(self):
         start = self.now
         gap = "L-meta-7"

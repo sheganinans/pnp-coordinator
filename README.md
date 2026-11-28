@@ -304,7 +304,13 @@ Convert a supported pattern into one bounded local comparison on comparable assi
 
 `schedule` starts with an ordinary request, then makes one paired hard request at the next eligible opportunity. Both use the same local intake timer, release and renewal priority, and five-slot cap; requests never overlap. If the ordinary grant fills slot five, skip its hard companion entirely. When capacity clears or the scheduler restarts, start with ordinary. An unanswered unqualified request can reserve one slot as below; named and hard requests pause until resolved. To opt out of hard requests, restart with `schedule --ordinary-only`.
 
-With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, ordinary or hard. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.
+With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, including exact-unit requests. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.
+
+### Requesting an exact unit
+
+To resume a known unfinished unit, first verify it is still posted (`python3 desk.py check-step GAP`) and absent from fresh accepted `main`. Then run `python3 desk.py queue-unit GAP`. This queues one durable intent locally; it does not contact the desk, preempt held work, arm intake, or claim to have a checked proof. The existing scheduler sends one `next` with `gap=GAP` at the next eligible intake turn, ahead of either ordinary or hard. Release and renewal priority, timing, five-slot capacity, drain, STOP, and existing uncertainty guards apply. When isolated incidents allow only ordinary intake, the target stays queued; a natural grant for it satisfies the intent.
+
+`desk.py status` shows an unsent `intake_target` and, while it is the latest attempt, `last_intake.requested_gap`. `python3 desk.py cancel-unit GAP` cancels only that exact unsent intent. On send the intent is consumed atomically with journaling the request. A confirmed grant uses normal dispatch and reoffer evidence. A known refusal returns to ordinary intake without requeuing; an uncertain outcome uses exact desk recovery, never another named request for that unit. Do not run upstream `next --unit`, `next --proof-of`, or `submit` beside the coordinator.
 
 ## One assignment, end to end
 
