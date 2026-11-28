@@ -14,10 +14,15 @@
 
 | Term | Meaning |
 |---|---|
-| **Desk / grant / lease** | The desk issues a grant for a gap (one exact posted unit). Its lease is the exact generation that grants authority; a reoffer has a different lease even if the gap ID is unchanged. |
+| **Desk / gap / lease / assignment** | The desk offers a **grant** for a gap, one exact posted proof target. Its lease authorizes that exact generation; a reoffer uses a different lease. The assignment is the work Native Main dispatches under the lease. |
 | **Run / pin** | A private workspace and record for one lease generation; its pin is the exact accepted Git commit used to prepare it. |
-| **Frozen candidate / checked artifact** | Immutable proposed proof bytes versus those exact bytes after a trusted isolated build. Neither means a PR was confirmed or upstream accepted the proof. |
-| **Proof-of** | The scheduler's `--proof-of` route for retained, checked bytes of an exact unit. Publication still requires its normal authority and checks. |
+| **Diagnostic check / trusted check** | A diagnostic is feedback for the Proof Worker. The trusted check verifies exact frozen candidate bytes under the pinned environment and gates local publication. It is not the upstream checker’s verdict. |
+| **Frozen candidate / checked artifact** | A candidate is immutable proposed proof bytes. A checked artifact is those exact bytes plus their successful trusted-check record. |
+| **PR confirmed / accepted upstream** | Confirmation means the exact PR was observed. Acceptance means the contribution landed on trusted upstream `main`. |
+| **Release / expiry / fence** | Release is the observed, correlated desk disposition. Expiry is a time boundary; it does not settle an uncertain operation. A fence prevents retry or conflicting action while outcome or eligibility is unresolved. It is not a rejection. |
+| **Checked-proof recovery / same-PR repair** | Recovery routes eligible checked bytes through the scheduler's `--proof-of` path and normal checks. Same-PR repair addresses feedback on an existing PR without opening a competing PR. |
+| **Research slot / proof slot** | A research slot runs one independent reusable-method study without a lease. A proof slot is desk capacity occupied by a live grant, including before dispatch. |
+| **Proof Worker pool / checked-proof pool** | The workers handling assignments versus the retained checked artifacts eligible for recovery. Avoid “proof pool” on its own. |
 | **Frontier** | Retained public Git, board, or PR evidence used to find reusable methods. A snapshot is not desk state or an upstream verdict. |
 
 Use these role names in operator summaries and new guidance. Historic receipts, CLI names, and state fields keep their original spelling.
