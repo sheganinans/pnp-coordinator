@@ -293,7 +293,8 @@ class Controller:
                                         (encode({'problem': problem}), value))
                     else:
                         self.db.execute("UPDATE observation SET phase='failed' WHERE id=?", (value['id'],))
-                emit('attention', gap=gap, problem=problem, attempt=value if kind == 'model' else value['id'])
+                emit('attention', gap=gap, problem=problem, attempt=value if kind == 'model' else value['id'],
+                     **getattr(exc, 'fetch', {}))
             else:
                 if kind == 'screening':
                     if allow:

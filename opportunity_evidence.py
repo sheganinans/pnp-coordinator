@@ -17,8 +17,9 @@ class EvidenceUnavailable(RuntimeError):
 
 
 class _StatementUnavailable(EvidenceUnavailable):
-    def __init__(self, code: str):
+    def __init__(self, code: str, **fetch: str | int):
         self.code = code
+        self.fetch = fetch
         super().__init__('public statement could not be corroborated')
 
 
@@ -47,11 +48,14 @@ _NOT_TYPE = re.compile(
 )
 
 
-def _read_site(get, ref, cap, deadline, digest=None):
+def _read_site(get, ref, cap, deadline, stage, digest=None):
     try:
         raw = get(ref, cap, deadline)
+    except hub._FetchFailed as exc:
+        fields = {'http_status': exc.status} if exc.status is not None else {}
+        raise _StatementUnavailable('statement-fetch', fetch_stage=stage, fetch_reason=exc.reason, **fields) from None
     except (hub._Invalid, OSError, ValueError, RecursionError):
-        raise _StatementUnavailable('statement-fetch') from None
+        raise _StatementUnavailable('statement-fetch', fetch_stage=stage, fetch_reason='transport') from None
     if not isinstance(raw, bytes) or not raw or len(raw) > cap:
         raise hub._Invalid()
     if digest is not None and sha256(raw).hexdigest()[:12] != digest:
@@ -75,14 +79,14 @@ def statement(gap: str, *, get=hub._fetch) -> dict | None:
         return None
     deadline = time.monotonic() + hub._BUDGET
     try:
-        head = _read_site(get, hub._HEAD, hub._HEAD_BYTES, deadline)
+        head = _read_site(get, hub._HEAD, hub._HEAD_BYTES, deadline, 'head')
         files = head.get('files')
         map_ref = files.get('map') if isinstance(files, dict) else None
         versioned = _MAP.fullmatch(map_ref) if isinstance(map_ref, str) and len(map_ref) <= 64 else None
         if (head.get('layout') != hub._LAYOUT or not hub._matches(head.get('version'), hub._VERSION, 16)
                 or versioned is None or not isinstance(map_ref, str)):
             raise hub._Invalid()
-        overview = _read_site(get, map_ref, 192 * 1024, deadline, versioned[1])
+        overview = _read_site(get, map_ref, 192 * 1024, deadline, 'overview', versioned[1])
         programs = hub._records(overview, 'programs', 128)
         if not all(isinstance(p, dict) for p in programs):
             raise hub._Invalid()
@@ -103,7 +107,7 @@ def statement(gap: str, *, get=hub._fetch) -> dict | None:
                 or not program_ref.startswith(prefix) or not program_ref.endswith('.json')
                 or not _REF.fullmatch(program_ref[len(prefix):-5])):
             raise hub._Invalid()
-        export = _read_site(get, program_ref, _PROGRAM_CAP, deadline, program_ref[-17:-5])
+        export = _read_site(get, program_ref, _PROGRAM_CAP, deadline, 'program', program_ref[-17:-5])
         if (export.get('key'), export.get('program')) != (key, program):
             raise hub._Invalid()
         node = None
@@ -117,7 +121,7 @@ def statement(gap: str, *, get=hub._fetch) -> dict | None:
         if node is None:
             raise hub._Invalid()
         ref = f'data/lemma/{gap}.{node[3]}.json'
-        item = _read_site(get, ref, _LEMMA_CAP, deadline, node[3])
+        item = _read_site(get, ref, _LEMMA_CAP, deadline, 'lemma', node[3])
         if (item.get('id'), item.get('program'), item.get('status')) != (gap, program, _STATUS[letter]):
             raise hub._Invalid()
         text = item.get('formal_statement')

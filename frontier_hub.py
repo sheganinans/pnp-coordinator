@@ -28,10 +28,18 @@ class _Invalid(Exception):
     """Unusable upstream input; the detail is deliberately not reported."""
 
 
+class _FetchFailed(_Invalid):
+    """Only the bounded transport classification, never bytes or stderr."""
+
+    def __init__(self, reason: str, status: int | None = None):
+        self.reason = reason
+        self.status = status
+
+
 def _fetch(ref: str, cap: int, deadline: float) -> bytes:
     remaining = deadline - time.monotonic()
     if remaining < 0.1:
-        raise _Invalid()
+        raise _FetchFailed('budget')
     limit = min(4.0, remaining)
     try:
         result = subprocess.run(
@@ -44,11 +52,23 @@ def _fetch(ref: str, cap: int, deadline: float) -> bytes:
             env=dict(PATH=os.environ.get('PATH', os.defpath), HOME='/dev/null',
                      XDG_CONFIG_HOME='/dev/null', LC_ALL='C'),
             timeout=min(remaining, limit + 0.25), check=False)
+    except subprocess.TimeoutExpired:
+        raise _FetchFailed('timeout') from None
     except (OSError, subprocess.SubprocessError):
-        raise _Invalid() from None
-    if result.returncode or len(result.stdout) > cap + 4 or not result.stdout.endswith(b'\n200'):
-        raise _Invalid()
-    return result.stdout[:-4]
+        raise _FetchFailed('local-error') from None
+    if not result.returncode and len(result.stdout) <= cap + 4 and result.stdout.endswith(b'\n200'):
+        return result.stdout[:-4]
+    suffix = result.stdout[-4:]
+    status = int(suffix[1:]) if re.fullmatch(rb'\n[1-5][0-9]{2}', suffix) else None
+    if result.returncode == 28:
+        reason = 'timeout'
+    elif result.returncode == 63 or len(result.stdout) > cap + 4:
+        reason = 'size-limit'
+    elif status is not None and status != 200:
+        reason = 'http-status'
+    else:
+        reason = 'transport'
+    raise _FetchFailed(reason, status)
 
 
 def _object(pairs) -> dict:

@@ -106,15 +106,28 @@ class StatementTest(unittest.TestCase):
             evidence.statement(GAP, get=lambda _ref, cap, _deadline: b'x' * (cap + 1))
 
     def test_fetch_and_validation_failures_are_distinct_and_redacted(self):
-        cases = (
-            (CompletedProcess([], 28, b'\n000', b'transport detail'), 'statement-fetch'),
-            (CompletedProcess([], 0, b'{"unexpected":"raw upstream data"}\n200'), 'statement-validation'),
-        )
-        for response, expected in cases:
-            with self.subTest(expected=expected), patch.object(evidence.hub.subprocess, 'run', return_value=response):
-                with self.assertRaisesRegex(evidence.EvidenceUnavailable, '^public statement could not be corroborated$') as failure:
+        for stage, ref in zip(('head', 'overview', 'program', 'lemma'), self.fixture()):
+            for reason, code, status in (('timeout', 28, None), ('size-limit', 63, 200), ('http-status', 22, 404)):
+                fixture = self.fixture()
+                responses = [CompletedProcess([], 0, raw + b'\n200') if src != ref else
+                             CompletedProcess([], code, b'private diagnostic\n' + str(status or '000').encode())
+                             for src, raw in fixture.items()]
+                with (self.subTest(stage=stage, reason=reason),
+                      patch.object(evidence.hub.subprocess, 'run', side_effect=responses),
+                      self.assertRaisesRegex(evidence.EvidenceUnavailable,
+                                             '^public statement could not be corroborated$') as failure):
                     evidence.statement(GAP)
-                self.assertEqual(getattr(failure.exception, 'code', None), expected)
+                self.assertEqual(failure.exception.code, 'statement-fetch')
+                expected = {'fetch_stage': stage, 'fetch_reason': reason}
+                if status is not None:
+                    expected['http_status'] = status
+                self.assertEqual(failure.exception.fetch, expected)
+        malformed = CompletedProcess([], 0, b'{"unexpected":"raw upstream data"}\n200')
+        with (patch.object(evidence.hub.subprocess, 'run', return_value=malformed),
+              self.assertRaisesRegex(evidence.EvidenceUnavailable,
+                                     '^public statement could not be corroborated$') as failure):
+            evidence.statement(GAP)
+        self.assertEqual((failure.exception.code, failure.exception.fetch), ('statement-validation', {}))
 
 
 NUMBER = 42

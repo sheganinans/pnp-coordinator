@@ -245,6 +245,35 @@ class SlotDispatch(unittest.TestCase):
                     self.assertEqual({active[2] for active in ctl.active.values()}, {'L-meta-2', 'L-meta-3', 'L-meta-4'})
                     self.assertEqual(len(set(ctl.active).intersection(before)), 2)
 
+    def test_failed_statement_screen_reports_only_redacted_transport_facts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            path = work / 'research.sqlite3'
+            with controller.connect(path) as db:
+                db.executescript(controller.SCHEMA)
+                gap = 'L-meta-042'
+                with db:
+                    feed._offer(db, gap, 'accepted-transfer', 'a', 'b' * 40, {})
+                    row = db.execute("SELECT * FROM observation").fetchone()
+                    db.execute("UPDATE observation SET phase='screening' WHERE id=?", (row['id'],))
+                future = Future()
+                ctl = controller.Controller(db, path, work, work, work, None, None)
+                ctl.active[future] = ('screening', row, gap, None)
+                response = subprocess.CompletedProcess([], 22, b'raw body\n404', b'raw transport failure')
+                with patch.object(subprocess, 'run', return_value=response):
+                    try:
+                        controller.screen(path, work, row)
+                    except controller.evidence.EvidenceUnavailable as exc:
+                        future.set_exception(exc)
+                self.assertTrue(future.done())
+                with patch.object(controller, 'emit') as alert:
+                    ctl._collect(True)
+                alert.assert_called_once_with('attention', gap=gap, attempt=row['id'],
+                                              problem='statement-fetch', fetch_stage='head',
+                                              fetch_reason='http-status', http_status=404)
+                self.assertEqual(db.execute('SELECT phase FROM observation').fetchone()[0], 'failed')
+                self.assertEqual(db.execute('SELECT count(*) FROM research').fetchone()[0], 0)
+
     def test_throttled_checker_screen_is_retained_but_other_sources_keep_launching(self):
         class Executor:
             def submit(self, fn, *args):

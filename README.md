@@ -452,7 +452,7 @@ GitHub throttling pauses only PR corroboration until its reported reset, or unti
 
 Shortlist public open ordinary proofs against new accepted donor evidence, or an exact public checker fault with an applicable donor. Board weight, holder churn and an unlinked failure are not new proof evidence. Resolve the current public Lean statement and accepted donor bytes before launch. Workers can test reusable methods or independent examples; they do not draft an exact unleased proof. Unchanged statement and material evidence cannot launch a second model turn.
 
-In Recovery `attention` alerts, `statement-fetch` means the bounded export fetch did not return usable bytes, and `statement-validation` means returned data failed the statement gate. Both leave the evidence unknown; neither reports a proof verdict, triggers a retry, or exposes raw upstream data.
+In Recovery `attention` alerts, `statement-fetch` means the bounded export fetch did not return usable bytes. It includes the fixed `fetch_stage` (`head`, `overview`, `program`, or `lemma`), a redacted `fetch_reason`, and an HTTP status when available. `statement-validation` means returned data failed the statement gate. Both leave the evidence unknown; neither reports a proof verdict, triggers a retry, or exposes request URLs, response bytes, or stderr.
 
 A successful bounded test produces advisory evidence, never an ordinary named request or a checked artifact. `python3 proof_recovery.py finding ATTEMPT` reads that result. A matching new lead may get the note only if its statement digest and donor bytes at the dispatch pin match, without waiting for research. Actionable own PRs stay on the existing same-PR repair path; a public timeout is not permission to copy or resubmit another contributor's work.
 
