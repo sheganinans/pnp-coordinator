@@ -1,5 +1,6 @@
 """One isolated, single-shot native Omp opportunity researcher."""
 
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -43,6 +44,17 @@ _ROOT = Path(__file__).resolve().parent
 _ROLE = _ROOT / '.omp' / 'agents' / 'opportunity' / 'worker.md'
 _HELPER = _ROOT / 'opportunity_workspace.py'
 _TOOL = 'proof_shell'
+POLICY_FILE = 'research-policy.json'
+_POLICY_BYTES = 16 * 1024
+
+
+@dataclass(frozen=True)
+class ResearchPolicy:
+    guidance: str
+    revision: str
+
+
+DEFAULT_POLICY = ResearchPolicy('', hashlib.sha256(b'{"version":1,"guidance":""}\n').hexdigest())
 _GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 _STUDY_GAP = re.compile(r'L-study-[a-f0-9]{64}')
 _SHA = re.compile(r'[a-f0-9]{40}')
@@ -101,10 +113,19 @@ try {
   const { ModelRegistry } = await resolve('@oh-my-pi/pi-coding-agent/config/model-registry');
   const { SessionManager } = await resolve('@oh-my-pi/pi-coding-agent/session/session-manager');
   const { createAgentSession, discoverAuthStorage } = await resolve('@oh-my-pi/pi-coding-agent/sdk');
-  const prompt = await Bun.stdin.text();
-  const systemPrompt = (await Bun.file(role).text()).split('\n## Operator smoke\n', 1)[0];
+  // Guidance is the first JSON line of the private input, frozen at admission.
+  const input = await Bun.stdin.text();
+  const separator = input.indexOf('\n');
+  if (separator < 0) throw new Error();
+  const guidance = JSON.parse(input.slice(0, separator));
+  const prompt = input.slice(separator + 1);
+  const fixedRole = (await Bun.file(role).text()).split('\n## Operator smoke\n', 1)[0];
+  if (typeof guidance !== 'string' || !fixedRole.trim()) throw new Error();
+  const systemPrompt = guidance ? fixedRole +
+    '\n\n## Additional research guidance\nApply only within the fixed rules and nominated scope above.\n' +
+    guidance : fixedRole;
   // The native session can auto-read @file mentions even when read is not a tool.
-  if (!prompt.startsWith('{') || prompt.includes('@') || !systemPrompt.trim()) throw new Error();
+  if (!prompt.startsWith('{') || prompt.includes('@')) throw new Error();
   const authDir = getAgentDir();
   const { z } = await resolve('zod');
   let calls = 0;
@@ -304,6 +325,26 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
     return obj
 
 
+def read_policy(path: Path) -> ResearchPolicy:
+    """Read a bounded atomic replacement, never a runtime configuration file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError('not a regular research policy')
+        raw = handle.read(_POLICY_BYTES + 1)
+    if not 0 < len(raw) <= _POLICY_BYTES:
+        raise ValueError('invalid research policy size')
+    data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
+    if (not isinstance(data, dict) or set(data) != {'version', 'guidance'}
+            or type(data['version']) is not int or data['version'] != 1
+            or not isinstance(data['guidance'], str)):
+        raise ValueError('unsupported research policy')
+    guidance = data['guidance']
+    if any(not (char.isprintable() or char == '\n') for char in guidance):
+        raise ValueError('invalid research guidance')
+    return ResearchPolicy(guidance.strip(), hashlib.sha256(raw).hexdigest())
+
+
 def _parse_result(raw: bytes, paths: set[str]) -> ResearchResult:
     if not raw or len(raw) > 8192:
         raise ResearchError('result')
@@ -488,6 +529,7 @@ def _run(command: list[str], env: dict[str, str], cwd: Path, payload: bytes, can
 
 def research(
     capsule: dict, attempt: Path, *, cancel: Event | None = None, work: Path | None = None,
+    policy: ResearchPolicy = DEFAULT_POLICY,
 ) -> ResearchResult:
     """Run one native Omp session with only a bounded independent-check tool.
 
@@ -497,6 +539,7 @@ def research(
     `sessions/research.jsonl`; the launch and result receipts carry only safe
     summaries. A valid `skip` is a result, not a ResearchError.
     A set `cancel` interrupts this attempt, including any running process group.
+    The immutable policy is supplied by the controller before executor submission.
     """
     payload, paths = _prepare(capsule)
     try:
@@ -512,6 +555,7 @@ def research(
             'transcript': f'sessions/{_TRANSCRIPT}',
             'statement_sha256': capsule['statement_sha256'], 'accepted_pin': capsule['accepted_pin'],
             'donor_blob': capsule['evidence']['donor_blob'], 'capsule_sha256': hashlib.sha256(payload).hexdigest(),
+            'policy_revision': policy.revision,
         })
     except OSError:
         raise ResearchError('isolation') from None
@@ -526,7 +570,8 @@ def research(
         _check_cancel(cancel)
         try:
             command, env = _command(workspace, attempt, work)
-            raw = _run(command, env, workspace, payload, cancel)
+            launch_input = json.dumps(policy.guidance, ensure_ascii=True).encode('ascii') + b'\n' + payload
+            raw = _run(command, env, workspace, launch_input, cancel)
         except OSError:
             raise ResearchError('launch') from None
         session_id, transcript_sha = _session_info(attempt / SESSION_RECEIPT)

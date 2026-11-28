@@ -194,8 +194,10 @@ class NativeEvidenceTests(unittest.TestCase):
                 attempt.mkdir(mode=0o700)
                 value = capsule()
 
-                def run(_cmd, _env, cwd, payload, _cancel):
+                def run(_cmd, _env, cwd, launch_input, _cancel):
                     prepare.assert_called_once_with(work, value['accepted_pin'], attempt)
+                    guidance, payload = launch_input.split(b'\n', 1)
+                    self.assertEqual(json.loads(guidance), '')
                     self.assertEqual(json.loads(payload), value)
                     digest = write_native_transcript(cwd / 'research.jsonl', observation=observed)
                     (attempt / SESSION_RECEIPT).write_text(json.dumps(

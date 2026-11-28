@@ -460,6 +460,14 @@ In Recovery `attention` alerts, `statement-fetch` means the bounded export fetch
 
 A successful bounded test produces advisory evidence, never an ordinary named request or a checked artifact. `python3 proof_recovery.py finding ATTEMPT` reads that result. A matching new lead may get the note only if its statement digest and donor bytes at the dispatch pin match, without waiting for research. Actionable own PRs stay on the existing same-PR repair path; a public timeout is not permission to copy or resubmit another contributor's work.
 
+### Next-study guidance
+
+Proof Ops can atomically replace `.workdir/proof-recovery/research-policy.json` with a regular UTF-8 JSON file of at most 16 KiB: `{"version":1,"guidance":"..."}`. Write a temporary file in the same directory and rename it over the policy. The next admitted study reads it before submitting to the executor. Running studies keep their original guidance, and a revision does not make any prior study eligible again. Guidance is additive: it cannot change the fixed role, nominated check or stop, tools, limits, or desk and publication authority.
+
+Missing on first start means no additional guidance. A malformed update keeps the running controller's last valid policy and reports `research-policy-rejected` once until a valid read. This also holds if the active file is removed; to clear guidance, replace it with `{"version":1,"guidance":""}`. To roll back, restore the exact prior bytes. Last-good state is process-local; on restart without a valid file, the controller uses the fixed role alone. No watcher or restart is required after installation.
+
+`opportunity-launch.json` records `policy_revision`, the SHA-256 of the exact accepted bytes (or of the canonical empty policy, including the final newline). Pair it with the same attempt's `opportunity-session.json` to distinguish an admitted start from a confirmed native session. Do not publish guidance or transcripts in alerts.
+
 ### Project Lead study nominations
 
 Project Lead may send one bounded reusable study with mailbox kind `priority`, action `proof-recovery-next-slot-v1`, and ref `PIN:PATH` for an accepted proof source. The summary is a single JSON object with `premise`, `decision`, `check`, `stop`, `expires_at` (ISO 8601 with timezone, at most 24 hours from the message), and `budget` set to `120s model wall, at most two 40s shell calls, 3GiB per call`. Do not nominate an exact unleased target. Proof Ops reads the record, then runs `python3 proof_recovery.py nominate MAIL_ID` and acknowledges the exact disposition. An occupied nomination stays queued until an eligible vacancy; a second one returns `busy`. The same premise and source cannot be replayed under another message ID.

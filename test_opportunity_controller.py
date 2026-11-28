@@ -1,5 +1,5 @@
 """Independent controller test: real retained Git/SQLite and sole desk queue, no remote writes."""
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha1, sha256
 import json
 from pathlib import Path
@@ -7,8 +7,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import desk
@@ -22,6 +23,7 @@ import opportunity_feed as feed
 import test_desk
 from test_desk import receipt, reply
 from test_checked_pool import producer_gate
+from test_opportunity_worker import SESSION, capsule, write_native_transcript
 
 
 class DeskHandoff(unittest.TestCase):
@@ -219,6 +221,100 @@ class EventIntake(unittest.TestCase):
 
 
 class SlotDispatch(unittest.TestCase):
+    def test_policy_swap_pins_overlapping_studies_and_rejects_malformed_updates(self):
+        class Executor:
+            # Leave A inside workspace preparation; other workers run on this thread.
+            def submit(self, fn, payload, directory, **kwargs):
+                if directory.name == a_key:
+                    return first_worker.submit(fn, payload, directory, **kwargs)
+                job = Future()
+                job.set_result(fn(payload, directory, **kwargs))
+                return job
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as first_worker:
+            work = Path(tmp)
+            state = work / named_intent.STATE_DIRECTORY
+            attempts = state / 'attempts'
+            attempts.mkdir(parents=True)
+            path = state / 'research.sqlite3'
+            entered, release = Event(), Event()
+            seen = {}
+            a_key = controller.key_for(capsule())
+            a_raw = b'{"version":1,"guidance":"Prefer A."}\n'
+            b_raw = b'{"version":1,"guidance":"Prefer B.\\nRecord the first blocker."}\n'
+
+            def prepare(_work, _pin, attempt):
+                if attempt.name == a_key:
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError('A was not allowed to continue')
+
+            def run(_cmd, _env, cwd, data, _cancel):
+                guidance, payload = data.split(b'\n', 1)
+                self.assertNotIn(b'@', payload)
+                attempt = cwd.parent
+                seen[attempt.name] = json.loads(guidance)
+                launch = json.loads((attempt / 'opportunity-launch.json').read_text())
+                self.assertEqual(launch['capsule_sha256'], sha256(payload).hexdigest())
+                digest = write_native_transcript(cwd / 'research.jsonl')
+                (attempt / controller.worker.SESSION_RECEIPT).write_text(json.dumps({
+                    'session_id': SESSION, 'model': controller.worker.MODEL, 'active_tools': ['proof_shell'],
+                    'transcript_sha256': digest,
+                }))
+                return b'{"decision":"skip","premise":"Offline fixture.","approach":"","donor_path":""}'
+
+            with (controller.connect(path) as db, patch.object(controller.worker.opportunity_workspace, 'prepare', prepare),
+                  patch.object(controller.worker, '_command', return_value=([], {})),
+                  patch.object(controller.worker, '_run', run),
+                  patch.object(controller, 'emit') as emit):
+                db.executescript(controller.SCHEMA)
+                ctl = controller.Controller(db, path, work, work, attempts, Executor(), Mock())
+
+                def replace(raw):
+                    pending = ctl.policy_path.with_suffix('.new')
+                    pending.write_bytes(raw)
+                    pending.replace(ctl.policy_path)
+
+                def start(n, *, cause=None):
+                    value = capsule() | {'gap': f'L-meta-{n}'}
+                    with db:
+                        feed._offer(db, value['gap'], 'accepted-transfer', cause or str(n), 'a' * 40, {})
+                    row = db.execute('SELECT * FROM observation ORDER BY id DESC LIMIT 1').fetchone()
+                    before = set(ctl.active)
+                    ctl._prepare(row, value)
+                    new = set(ctl.active) - before
+                    return (new.pop(), controller.key_for(value)) if new else None
+
+                def observed(job, key, raw, guidance):
+                    job.result(timeout=5)
+                    self.assertEqual(seen[key], guidance)
+                    launch = json.loads((attempts / key / 'opportunity-launch.json').read_text())
+                    self.assertEqual(launch['policy_revision'], sha256(raw).hexdigest())
+                    ctl._collect(True)
+
+                with patch.object(ctl, 'viewing', return_value=True):
+                    replace(a_raw)
+                    first, key = start(1)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        replace(b_raw)
+                        observed(*start(2), b_raw, 'Prefer B.\nRecord the first blocker.')
+                        self.assertFalse(first.done())
+                        replace(b'{"version":1,"guidance":"Other","guidance":"Duplicate"}')
+                        observed(*start(3), b_raw, 'Prefer B.\nRecord the first blocker.')
+                        self.assertIn(first, ctl.active)
+                        replace(a_raw)
+                        observed(*start(4), a_raw, 'Prefer A.')
+                        self.assertIsNone(start(2, cause='same-material-evidence'))
+                        self.assertEqual(db.execute("SELECT phase FROM observation ORDER BY id DESC LIMIT 1").fetchone()[0],
+                                         'duplicate')
+                    finally:
+                        release.set()
+                    observed(first, key, a_raw, 'Prefer A.')
+                rejects = [call.kwargs for call in emit.call_args_list if call.args == ('attention',)]
+                self.assertEqual(rejects, [{'problem': 'research-policy-rejected',
+                                            'policy_revision': sha256(b_raw).hexdigest()}])
+
     def test_one_completion_refills_only_its_slot_without_waiting_for_other_jobs(self):
         class Executor:
             def submit(self, fn, *args):

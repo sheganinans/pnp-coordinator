@@ -215,6 +215,9 @@ class Controller:
         self.github_reported = None
         self.pool_projection = {}
         self.retired_pin = None
+        self.policy_path = work / named_intent.STATE_DIRECTORY / worker.POLICY_FILE
+        self.policy = worker.DEFAULT_POLICY
+        self.policy_fault = False
 
     def recover(self):
         with self.db:
@@ -243,12 +246,29 @@ class Controller:
             self.reported.add(key)
             emit('session', attempt=key, session=session_id)
 
-    def _launch(self, key, capsule):
+    def _policy_for_start(self):
+        try:
+            policy = worker.read_policy(self.policy_path)
+        except FileNotFoundError:
+            if self.policy == worker.DEFAULT_POLICY:
+                return self.policy
+        except (OSError, ValueError, RecursionError):
+            pass
+        else:
+            self.policy = policy
+            self.policy_fault = False
+            return policy
+        if not self.policy_fault:
+            emit('attention', problem='research-policy-rejected', policy_revision=self.policy.revision)
+            self.policy_fault = True
+        return self.policy
+
+    def _launch(self, key, capsule, policy):
         directory = self.attempts / key
         directory.mkdir(mode=0o700)
         watch = self.wake.watch(directory)
         payload = {k: v for k, v in capsule.items() if k not in ('statement_source', 'donor_blobs')}
-        job = self.executor.submit(worker.research, payload, directory, work=self.work, cancel=self.cancel)
+        job = self.executor.submit(worker.research, payload, directory, work=self.work, cancel=self.cancel, policy=policy)
         job.add_done_callback(self.wake.completed)
         self.active[job] = ('model', key, capsule['gap'], watch)
 
@@ -271,9 +291,10 @@ class Controller:
             if inserted:
                 feed.mark(self.db, 'last_research_lane', 'lead' if priority else 'routine')
         if inserted:
+            policy = self._policy_for_start()
             if priority:
                 emit('nomination', mail=json.loads(item['data'])['mail'], state='invoking', attempt=key)
-            self._launch(key, capsule)
+            self._launch(key, capsule, policy)
 
     def _collect(self, allow):
         for future, (kind, value, gap, watch) in tuple(self.active.items()):
@@ -489,7 +510,14 @@ def watch(db, database, work, collection, directory):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f'Optional next-study guidance: atomically replace {named_intent.STATE_DIRECTORY}/{worker.POLICY_FILE} '
+               'under --work with JSON {"version":1,"guidance":"..."}. Running studies retain their revision. '
+               'Invalid replacements keep the last valid policy in the running controller; '
+               'on startup without a valid file, the fixed role runs with no additive guidance. '
+               'Restore prior bytes to roll back future starts.',
+    )
     parser.add_argument('--work', type=Path, default=desk.WORK)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('watch')
