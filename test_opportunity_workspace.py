@@ -193,8 +193,11 @@ for family in (socket.AF_UNIX, socket.AF_INET, socket.AF_VSOCK):
     else:
         raise AssertionError(family)
 PY
-        printf 'import Mathlib\nexample : (2 : Nat) + 2 = 4 := by norm_num\n' > Hypothesis.lean
-        lean Hypothesis.lean
+        d=$(mktemp -d "$TMPDIR/lean-check.XXXXXXXX")
+        printf 'import Mathlib\nexample : (2 : Nat) + 2 = 4 := by norm_num\n' > "$d/Hypothesis.lean"
+        (cd "$d" && lean -o Hypothesis.olean Hypothesis.lean)
+        test -s "$d/Hypothesis.olean"
+        cp "$d/Hypothesis.lean" .
         printf '(check-sat)\n' | z3 -in | grep -qx sat
         cadical --version
         printf 'remember\n' > first.txt

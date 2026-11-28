@@ -34,7 +34,8 @@ OUTPUT_LIMIT = 9600
 SCRATCH_LIMIT = 32 << 20
 WALL_SECONDS = 40
 TOOLS = ('bash', 'env', 'cat', 'cmp', 'cp', 'cut', 'diff', 'dirname', 'find', 'grep', 'head', 'ln',
-         'ls', 'mkdir', 'mv', 'readlink', 'realpath', 'rm', 'sed', 'sort', 'tail', 'tee', 'timeout', 'tr', 'wc', 'xargs')
+         'ls', 'mkdir', 'mktemp', 'mv', 'readlink', 'realpath', 'rm', 'sed', 'sort', 'tail', 'tee', 'timeout', 'tr',
+         'wc', 'xargs')
 SOLVERS = ('bliss', 'cvc5', 'drat-trim', 'labelg', 'lrat-check', 'yosys', 'yosys-abc', 'z3')
 GIT_ENV = {'PATH': SYSTEM_BIN, 'LC_ALL': 'C.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1', 'GIT_OPTIONAL_LOCKS': '0',
