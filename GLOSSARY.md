@@ -33,7 +33,7 @@ Research is an activity, not a third service. Report a study's state and result 
 | **Diagnostic check / trusted check** | A diagnostic is feedback for the Proof Worker. The trusted check verifies exact frozen candidate bytes under the pinned environment and gates local publication. It is not the upstream checker’s verdict. |
 | **Frozen candidate / checked artifact** | A candidate is immutable proposed proof bytes. A checked artifact is those exact bytes plus their successful trusted-check record. |
 | **PR confirmed / upstream checker accepted / merged upstream** | The exact PR was observed; the upstream checker passed its exact head; the contribution landed on trusted upstream `main`. Each is a separate milestone. In accepted-source contexts, *accepted upstream* means landed on trusted `main`. |
-| **Release / expiry / fence** | Release is the observed, correlated desk disposition. Expiry is a time boundary; it does not settle an uncertain operation. A fence prevents retry or conflicting action while outcome or eligibility is unresolved. It is not a rejection. |
+| **Expiry / fence** | Expiry is a time boundary; it does not settle an uncertain operation. A fence prevents retry or conflicting action while outcome or eligibility is unresolved. It is not a rejection. |
 | **Proof slot / Proof Worker pool** | A proof slot is desk capacity occupied by a live grant, including before dispatch. The Proof Worker pool is the workers handling assignments. Neither is the checked-proof pool. |
 
 Use these names in operator summaries and new guidance. Historical receipts, CLI names, and state fields keep their original spelling.
@@ -49,6 +49,14 @@ Use these names in operator summaries and new guidance. Historical receipts, CLI
 | **Known blocker** | Name the first evidenced condition preventing progress, such as checker-input drift. A blocked check does not imply a proof rejection. |
 | **Held for reconciliation** | A recorded lease, launch, release, or remote-write effect is uncertain. Establish the exact outcome before acting again; an unconfirmed effect is not a failed action. |
 | **Explicit policy hold / STOP** | A named operator or trusted upstream gate is known to prevent an action. Report the gate and scope; this is not uncertainty about an attempted mutation. |
+
+## Release status
+
+| Term | Evidence and action |
+|---|---|
+| **Release queued** | The exact lease generation has a locally queued decision and no unresolved release request. Let the sole scheduler send it when eligible; the generation and pending-operation fences still apply. |
+| **Release request journaled; outcome unconfirmed** | The exact release reservation exists without a correlated outcome. Let active transport settle or reconcile by exact readback. Keep the fence; do not replay. Say “sent” only with transport evidence. |
+| **Release confirmed** | A correlated desk reply confirms the exact generation's release disposition. A `gone` reply establishes lease loss and clears that generation, not that the requested reason was applied. Expiry alone proves neither. |
 
 ## Note types
 
