@@ -6,6 +6,7 @@ root=$(cd -- "$(dirname -- "$0")" && pwd -P)
 work=$root/.workdir
 base=$work/proofs
 runtime=$work/runtime
+warmed_pin=$work/verifier-warmed
 export ELAN_HOME="$runtime/elan" MATHLIB_CACHE_DIR="$work/mathlib-cache" PEQUALNP_HOME="$work/build-queue"
 export PEQUALNP_REAL_LAKE="$ELAN_HOME/bin/lake" PATH="$ELAN_HOME/bin:$PATH"
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -14,14 +15,18 @@ accepted() {
     git -C "$base" merge-base --is-ancestor "$1" refs/remotes/upstream/main ||
     fail 'expected an exact commit on fetched upstream/main'
 }
-compatible() {
-  local changed
-  accepted "$1"; accepted "$2"
+compatibility_paths() {
+  local old=$1 new=$2; shift 2
+  accepted "$old"; accepted "$new"
   # Compare the verifier, policy scripts, Lean environment and queue it runs
   # through, not unrelated tooling or newly accepted proof exemplars.
-  changed=$(git -C "$base" diff --name-only --no-renames "$1" "$2" -- \
+  git -C "$base" diff --name-only --no-renames "$@" "$old" "$new" -- \
     .github/scripts tools/build.sh tools/bin tools/check-lean.mjs \
-    lean ':(exclude)lean/PEqualNP/Outside')
+    lean ':(exclude)lean/PEqualNP/Outside'
+}
+compatible() {
+  local changed
+  changed=$(compatibility_paths "$1" "$2")
   [[ -z $changed ]] || fail "checker/build inputs changed; reconcile and recheck before use: $changed"
 }
 verifier_lock() {
@@ -73,6 +78,14 @@ case ${1:-help} in
   compatible)
     [[ $# == 3 ]] || fail 'compatible needs two exact accepted commits'
     compatible "$2" "$3";;
+  verifier-drift)
+    [[ $# == 2 ]] || fail 'verifier-drift needs one exact accepted SHA'
+    verifier_lock -sn
+    [[ -f $warmed_pin ]] || fail 'no successful verifier warm recorded'
+    read -r warmed < "$warmed_pin"
+    [[ $warmed == "$(git -C "$base" rev-parse HEAD)" ]] || fail 'verifier warm does not match HEAD'
+    printf '%s\0' "$warmed"
+    compatibility_paths "$warmed" "$2" -z;;
   verifier)
     [[ $# -le 2 ]] || fail 'verifier takes at most one exact accepted SHA'
     verifier_lock -xn
@@ -86,6 +99,7 @@ case ${1:-help} in
       done
       git -C "$base" switch --detach "$sha"
     fi
+    rm -f -- "$warmed_pin"
     attach "$base"
     (cd "$base/lean" && LAKE_ARTIFACT_CACHE=false "$base/tools/build.sh" checklemma +PEqualNP.Defs)
     # NixOS: a freshly linked executable can name the FHS stub instead of the
@@ -94,11 +108,15 @@ case ${1:-help} in
     if [[ -e $runtime/nix-runtime ]]; then
       interp=$(realpath -e "$runtime/nix-runtime/lib/ld-linux-x86-64.so.2")
       patcher=${PATCHELF:-$runtime/patchelf/bin/patchelf}
-      [[ $("$patcher" --print-interpreter "$exe") == "$interp" ]] && exit 0
-      tmp=$(mktemp "${exe}.XXXXXXXX"); trap 'rm -f -- "$tmp"' EXIT
-      cp -- "$exe" "$tmp"; chmod u+rwx "$tmp"
-      "$patcher" --set-interpreter "$interp" "$tmp"; mv -fT "$tmp" "$exe"; trap - EXIT
-    fi;;
+      if [[ $("$patcher" --print-interpreter "$exe") != "$interp" ]]; then
+        tmp=$(mktemp "${exe}.XXXXXXXX"); trap 'rm -f -- "$tmp"' EXIT
+        cp -- "$exe" "$tmp"; chmod u+rwx "$tmp"
+        "$patcher" --set-interpreter "$interp" "$tmp"; mv -fT "$tmp" "$exe"; trap - EXIT
+      fi
+    fi
+    tmp=$(mktemp "$warmed_pin.XXXXXXXX"); trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$sha" > "$tmp"
+    mv -fT -- "$tmp" "$warmed_pin"; trap - EXIT;;
   attach|build|serve|check)
     action=$1; shift; default_tree=$base
     if [[ $action == serve && -f $PWD/lean/lakefile.toml ]]; then default_tree=$PWD; fi

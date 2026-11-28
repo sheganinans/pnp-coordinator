@@ -19,6 +19,7 @@ _DESK = _SITE + '/desk'
 _ASSET = re.compile(rb'\bsrc=[\'"]/?(assets/[0-9a-f]{8,64}/js/desk\.js)[\'"]')
 _GIT_FILES = ('tools/pnp.sh', 'CONTRIBUTING.md', 'tools/check-lean.mjs')
 _GIT_DIRS = ('.github/workflows', '.github/scripts', 'tools/bin')
+_VERIFIER_SOURCE = 'verifier:compatibility'
 _MAX = 512 * 1024
 _INTERVAL = 300
 _SCHEMA = '''
@@ -88,9 +89,26 @@ def _git_snapshot(root):
     return pin, files
 
 
+def _verifier_drift(root, accepted):
+    script = root.parent.parent / 'proof.sh'
+    try:
+        raw = subprocess.check_output(
+            ['bash', script, 'verifier-drift', accepted], stderr=subprocess.DEVNULL, timeout=8,
+            env={'PATH': os.environ.get('PATH', ''), 'GIT_NO_LAZY_FETCH': '1', 'GIT_NO_REPLACE_OBJECTS': '1',
+                 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pin, _, paths = raw.partition(b'\0')
+    if re.fullmatch(rb'[a-f0-9]{40}', pin) and raw.endswith(b'\0'):
+        return pin.decode('ascii'), paths[:-1].split(b'\0') if paths else []
+    return None
+
+
 def _classify(source, old, new):
     if source == 'website:desk-ui':
         return ['website-advisory']
+    if source == _VERIFIER_SOURCE:
+        return ['proof/checker']
     if old is None or new is None:
         if source in ('website:join', 'git:tools/pnp.sh', 'git:CONTRIBUTING.md'):
             return list(_CATEGORIES)
@@ -102,10 +120,10 @@ def _classify(source, old, new):
     return matches or ['needs-review']
 
 
-def _observe(db, source, origin, body, now, *, baseline):
+def _observe(db, source, origin, body, now, *, baseline, repeat=False):
     row = db.execute('SELECT id,digest,body FROM policy_version WHERE source=? ORDER BY id DESC LIMIT 1', (source,)).fetchone()
     digest = sha256(body).hexdigest() if body is not None else None
-    if (row is None and body is None) or (row is not None and row['digest'] == digest):
+    if not repeat and ((row is None and body is None) or (row is not None and row['digest'] == digest)):
         return None
     categories = _classify(source, row['body'] if row else None, body)
     event = 'removed' if body is None else ('baseline' if baseline else 'added') if row is None else 'changed'
@@ -119,6 +137,19 @@ def _scan_record(db, name, now, state, origin=None):
     db.execute('INSERT INTO policy_scan VALUES (?,?,?,?) ON CONFLICT(source) DO UPDATE SET '
                'observed=excluded.observed,state=excluded.state,origin=coalesce(excluded.origin,policy_scan.origin)',
                (name, now, state, origin))
+
+
+def _observe_verifier(db, accepted, observation, now):
+    warmed, paths = observation
+    previous = db.execute('SELECT state,origin FROM policy_scan WHERE source=?', (_VERIFIER_SOURCE,)).fetchone()
+    state = 'incompatible' if paths else 'compatible'
+    _scan_record(db, _VERIFIER_SOURCE, now, state, warmed)
+    if not paths or (previous is not None and tuple(previous) == (state, warmed)):
+        return None
+    body = (f'Warmed verifier {warmed}\nAccepted pin {accepted}\n'
+            f'Changed compatibility paths ({len(paths)} total, up to 8 shown):\n' +
+            ''.join(json.dumps(os.fsdecode(path[:240])) + '\n' for path in paths[:8])).encode()
+    return _observe(db, _VERIFIER_SOURCE, f'{accepted}:verifier:{warmed}', body, now, baseline=False, repeat=True)
 
 
 def scan(root, *, clock=time.time):
@@ -137,6 +168,7 @@ def scan(root, *, clock=time.time):
                 db.executescript(_SCHEMA)
                 _scan_record(db, name, now, 'unavailable')
             continue
+        drift = _verifier_drift(root, origin) if name == 'git' else None
         with frontier.journal(root, write=True) as db:
             db.executescript(_SCHEMA)
             baseline = not db.execute("SELECT 1 FROM policy_scan WHERE source=? AND origin IS NOT NULL", (name,)).fetchone()
@@ -148,6 +180,8 @@ def scan(root, *, clock=time.time):
             for key, (version, raw) in sorted(data.items()):
                 if change := _observe(db, key, version, raw, now, baseline=baseline):
                     updates.append(change)
+            if drift is not None and (change := _observe_verifier(db, origin, drift, now)):
+                updates.append(change)
     return updates
 
 
