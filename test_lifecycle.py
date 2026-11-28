@@ -269,6 +269,9 @@ class Lifecycle(unittest.TestCase):
         runner.resolve_no_effect(run, "independent evidence")
         self.assertEqual(self.inspect(cap)["phase"], "blocked")
         self.assertIsNone(self.inspect(cap)["release"])
+        with self.assertRaisesRegex(desk.DeskError, "not accepting a lead release"):
+            self.finish(cap, "other", "publication state must still be reconciled")
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
         calls.create_pr.assert_called_once()
         with self.assertRaisesRegex(desk.DeskError, "publication state exists"):
             lifecycle.retry_check(self.work, run, 1, now=self.now)
@@ -299,7 +302,7 @@ class Lifecycle(unittest.TestCase):
         calls.push.assert_not_called()
         calls.create_pr.assert_not_called()
 
-    def test_checker_resource_fault_blocks_without_rejecting_or_releasing(self):
+    def test_checker_memory_fault_preserves_candidate_until_scoped_finish(self):
         lease, _, run, cap = self.issue()
         self.write_candidate(run)
         self.submit(cap)
@@ -322,6 +325,10 @@ class Lifecycle(unittest.TestCase):
         calls.make_commit.assert_not_called()
         calls.push.assert_not_called()
         calls.create_pr.assert_not_called()
+        self.finish(cap, "other", "trusted memory kill; no feasible smaller path")
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
+        self.assertEqual(self.inspect(cap)["phase"], "release")
+        self.assertEqual(self.query("SELECT source FROM lead_job WHERE lease=?", lease)[0][0], SOURCE)
 
     def test_resource_reopen_checks_replacement_and_leaves_submission_to_the_lead(self):
         lease, _, run, cap = self.issue()

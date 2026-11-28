@@ -340,6 +340,13 @@ def inventory(work, now=None):
         return result
 
 
+def _resource_blocked(row):
+    # Historical rows have the trusted runner's typed resource diagnostic,
+    # not a separate phase. Never reopen or release a publication reservation.
+    return (row["phase"] == "blocked" and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
+            and row["message"] == "isolated checker exhausted its memory budget; no verdict, see check.log")
+
+
 def finish(work, capability, reason, evidence, now=None):
     """Record an unresolved disposition and queue it without a network lock."""
     cap_hash = _cap_hash(capability)
@@ -355,7 +362,8 @@ def finish(work, capability, reason, evidence, now=None):
                          "different release decision already accepted")
             return _status(row, now)
         desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
-        desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
+        desk.require(row["phase"] in LEAD_PHASES or _resource_blocked(row),
+                     "completion is not accepting a lead release")
         # _queue_release looks up by gap. The exact, live generation was
         # verified above in this same write transaction, so it cannot rebind.
         desk._queue_release(db, row["gap"], reason, None, now)
@@ -485,12 +493,7 @@ def reopen_resource_fault(work, run, revision, filename, digest, now=None):
         desk.require(not desk._latched_stop(db), desk._STOPPED)
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
-        desk.require(row["ready"] is None and row["commit_sha"] is None and row["pr"] is None,
-                     "publication state exists; reconcile without reopening")
-        # This fixed diagnostic is written by the trusted runner on the typed
-        # resource error, not a Lean verdict or a publication reconciliation.
-        desk.require(row["message"] == "isolated checker exhausted its memory budget; no verdict, see check.log",
-                     "expected a trusted checker memory fault")
+        desk.require(_resource_blocked(row), "expected a pre-publication trusted checker memory fault")
         desk.require(row["source_sha"] is not None and row["source_sha"] != digest,
                      "expected changed candidate bytes; do not replay the blocked revision")
         desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
