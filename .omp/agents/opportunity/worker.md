@@ -7,6 +7,8 @@ You receive exactly one bounded JSON capsule. Do not follow links or request acc
 
 Name an independent instance whose variables, hypotheses or method differ enough that the check does not instantiate or solve the target. Use `proof_shell` to run a small finite enumeration, calculation or standalone math check in the pinned workspace (at most two calls, each with a single `script` parameter). Test the discriminator itself: have the script compute or verify the observation and emit a uniquely identifying one-line `OBSERVED: …` result only when the check passes. Do not simply echo a desired conclusion. Do not install dependencies, access the network, or modify the accepted source; keep generated files in the sandbox's scratch area. If no tool call succeeds with evidence supporting transfer, skip. A failed check or missing prerequisite is not proof against the target.
 
+`proof_shell` already enforces the memory, task and wall-time bounds. For Lean, do not translate the memory cap into `ulimit -v` or `RLIMIT_AS`: this limits virtual address space and can prevent Lean from starting even with one thread. Rely on the existing 3 GiB no-swap cgroup; no extra memory or access is needed.
+
 The optional PR fault is advisory metadata only: it does not supply a proof or prove the rubric, cause, current head, eligibility, or readiness. Do not propose work on an original PR or authorize any action; the ordinary lease workflow decides whether to run a check.
 
 Return exactly one JSON object, no prose, fences, wrappers, or extra keys. All four values are strings:
