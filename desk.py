@@ -170,6 +170,10 @@ CREATE TABLE IF NOT EXISTS intake (armed INTEGER NOT NULL CHECK(armed IN (0,1)))
 INSERT INTO intake SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM intake);
 CREATE TABLE IF NOT EXISTS intake_drain (id INTEGER PRIMARY KEY CHECK(id=1));
 CREATE TABLE IF NOT EXISTS intake_target (id INTEGER PRIMARY KEY CHECK(id=1), gap TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS intake_proof_target (
+    id INTEGER PRIMARY KEY CHECK(id=1), gap TEXT NOT NULL, stage TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS intake_proof_request (
+    request TEXT PRIMARY KEY REFERENCES request(id), stage TEXT NOT NULL);
 """ + _STOP_TABLE + ";"
 
 
@@ -349,7 +353,7 @@ def _poll_delay(body):
 
 
 def _latest_next(db):
-    return db.execute("SELECT gap,sent,received,status,body,evidence,outcome FROM request "
+    return db.execute("SELECT id,gap,sent,received,status,body,evidence,outcome FROM request "
                       "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
 
 
@@ -406,6 +410,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
+            proof_tables = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone() is not None
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
                 out["turn_at"] = _turn_at(db, floor)
@@ -417,6 +423,9 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                     out["not_before"] = out["turn_at"]
                 if _intake_detail:
                     out["last_intake"] = _intake_summary(latest, body)
+                    if latest is not None and proof_tables and db.execute(
+                            "SELECT 1 FROM intake_proof_request WHERE request=?", (latest["id"],)).fetchone():
+                        out["last_intake"]["proof_of"] = True
                 fences = _lease_fences(db)
                 out["active"] = []
                 for row in db.execute("SELECT id,gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap"):
@@ -453,6 +462,11 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                 row = db.execute("SELECT gap FROM intake_target WHERE id=1").fetchone()
                 if row is not None:
                     out["intake_target"] = row["gap"]
+            if proof_tables:
+                row = db.execute("SELECT gap FROM intake_proof_target WHERE id=1").fetchone()
+                if row is not None:
+                    out["intake_target"] = row["gap"]
+                    out["intake_proof_of"] = True
             out["upstream_stop"] = _latched_stop(db)
     if not out["upstream_stop"] and _read_ref:
         out["upstream_stop"] = _observed_stop(work)
@@ -624,6 +638,8 @@ def apply_reply(db, req, reply, received, a, now):
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone():
+            db.execute("DELETE FROM intake_proof_target WHERE gap=?", (gap,))
         if requested is not None and db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='named_intent'"
         ).fetchone():
@@ -666,6 +682,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     isolated = set()
     if action == "next":
         gap = getattr(args, "unit", None) if scheduled else None
+        proof_of = bool(gap and getattr(args, "proof_of", False))
         fences = _lease_fences(db) if scheduled else {}
         isolated = _isolated_requests(db, fences) if scheduled else set()
         require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
@@ -678,6 +695,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             params["another"] = "1"
         if gap is not None:
             params["gap"] = gap
+        if proof_of:
+            params["have"] = "proof"
         if args.hard:
             params["hard"] = "1"
     else:
@@ -717,7 +736,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         if scheduled and action == "next":
             now = clock()
             plan = _schedule_plan(status(schedule_work, now, _read_ref=False), now)
-            if plan.action is None or plan.action.command != "next" or plan.action.unit != gap:
+            if (plan.action is None or plan.action.command != "next" or plan.action.unit != gap
+                    or plan.action.proof_of != proof_of):
                 raise _ScheduleChanged
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
@@ -726,6 +746,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
             if gap is not None:
                 db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
+                if proof_of:
+                    db.execute("INSERT INTO intake_proof_request SELECT ?,stage FROM intake_proof_target WHERE gap=?",
+                               (rid, gap))
+                    db.execute("DELETE FROM intake_proof_target WHERE gap=?", (gap,))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -988,7 +1012,8 @@ def _schedule_plan(state, now):
     if target is not None and (any(req.get("gap") == target for req in state["pending"])
                                or any(lease["gap"] == target for lease in active)):
         target = None
-    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated), unit=target))
+    return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated), unit=target,
+                                             proof_of=bool(target and state.get("intake_proof_of"))))
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
@@ -1083,11 +1108,44 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
             print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
+def _checked_intake_stage(work, gap, stage):
+    """Accept a retained publisher build of the exact previously assigned statement."""
+    import lifecycle_publish as publish
+
+    try:
+        stage = publish._stage(work, stage.absolute())
+        ready = json.loads(_private_bytes(stage / "publisher-ready.json"))["ready"]
+        require(ready.get("validation") == "pinned-build" and ready.get("gap") == gap,
+                "expected an exact pinned build record for this gap")
+        tree, attempt = publish._verified(stage, ready)
+        path = tree / _proof_path(gap)
+        require(path.resolve(strict=True) == path, "checked proof path moved")
+        source = _private_bytes(path)
+        metadata = json.loads(_private_bytes(attempt / "checker-receipt.json"))["gap"]
+        job = {"gap": gap, "source": source, "source_sha": sha256(source).hexdigest(),
+               "base": ready["base"], "receipt": json.dumps({"gap": metadata})}
+        publish._ready(job, ready)
+        accepted = upstream.accepted(work)
+        require(accepted is not None and not accepted.stopped, "could not establish current accepted proof state")
+        base = upstream._base(work)
+        upstream._git(base, "merge-base", "--is-ancestor", ready["base"], accepted.sha)
+        require(not upstream._git(base, "ls-tree", "-z", accepted.sha, "--", _proof_path(gap)),
+                "proof path is already on accepted main")
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError,
+            publish.PublishError) as exc:
+        raise DeskError("could not verify the retained checked proof stage") from exc
+    return stage, metadata
+
+
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):
     parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes intake, renewal and queued releases.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
-    sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    next_cmd = sub.add_parser("next", help="request at most one new grant")
+    option = next_cmd.add_mutually_exclusive_group()
+    option.add_argument("--hard", action="store_true")
+    option.add_argument("--proof-of", metavar="GAP", help="queue an exact request for an already checked proof")
+    next_cmd.add_argument("--checked-stage", type=Path, help="retained isolated pinned build for --proof-of")
     sub.add_parser("queue-unit", help="ask the scheduler to request one exact unit once").add_argument("gap")
     sub.add_parser("cancel-unit", help="cancel an unsent exact-unit request").add_argument("gap")
     check_step = sub.add_parser("check-step", help="public preflight: exit 3 on terminal step, 120 on upstream STOP")
@@ -1154,6 +1212,10 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only)
             return 0
         if args.command == "next":
+            require(bool(args.proof_of) == bool(args.checked_stage), "use --proof-of and --checked-stage together")
+            if args.proof_of:
+                args.command, args.gap = "queue-proof-of", args.proof_of
+        if args.command == "next":
             authority(work)
             with _desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"):
                 _observe_stop(work, upstream.refresh(work))
@@ -1176,25 +1238,54 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 else:
                     db.execute("DELETE FROM intake_drain")
             code, message = 0, "new grants draining" if args.command == "drain" else "new grant drain cleared"
-        elif args.command in ("queue-unit", "cancel-unit"):
+        elif args.command in ("queue-unit", "queue-proof-of", "cancel-unit"):
             require(valid_gap(args.gap) and re.fullmatch(r"L-[a-z]+-[0-9]+", args.gap), "invalid exact-unit gap ID")
             authority(work)
+            stage = None
+            if args.command == "queue-proof-of":
+                _guard_stop(work)
+                stage, metadata = _checked_intake_stage(work, args.gap, args.checked_stage)
             with _local_writer(work) as db:
                 authority(work)
-                current = db.execute("SELECT gap FROM intake_target WHERE id=1").fetchone()
-                if args.command == "queue-unit":
-                    require(current is None or current["gap"] == args.gap,
-                            "another exact unit is already queued; cancel it first")
+                current = db.execute("SELECT gap,0 AS proof_of,NULL AS stage FROM intake_target "
+                                     "UNION ALL SELECT gap,1,stage FROM intake_proof_target").fetchone()
+                if args.command != "cancel-unit":
+                    proof = stage is not None
+                    require(current is None or tuple(current) == (args.gap, int(proof), str(stage) if proof else None),
+                            "another exact request is already queued; cancel it first")
                     require(not db.execute("SELECT 1 FROM lease WHERE gap=? AND closed IS NULL", (args.gap,)).fetchone(),
                             "gap already has an unclosed local lease")
                     require(not db.execute("SELECT 1 FROM request WHERE action='next' AND gap=? AND outcome IS NULL",
                                            (args.gap,)).fetchone(), "exact unit has an unresolved request")
-                    db.execute("INSERT OR IGNORE INTO intake_target VALUES (1,?)", (args.gap,))
-                    code, message = 0, f"queued exact unit {args.gap}"
+                    if proof:
+                        previous = db.execute(
+                            "SELECT receipt,closed FROM lease WHERE gap=? ORDER BY expiry DESC LIMIT 1", (args.gap,)
+                        ).fetchone()
+                        require(previous is not None and previous["closed"] in REASONS
+                                and previous["closed"] not in ("submitted", "reduced"),
+                                "expected an exact previously released assignment")
+                        original = json.loads(previous["receipt"])
+                        posted = original["gap"]
+                        keys = ("id", "file", "module", "statement", "imports")
+                        require(not any(original.get(k) is not None for k in ("shard", "shards"))
+                                and not posted.get("shard_spec") and all(posted.get(k) == metadata.get(k) for k in keys)
+                                and posted.get("kind", "check") == metadata.get("kind", "check") == "check",
+                                "checked stage did not match the previously assigned ordinary proof")
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_job'").fetchone():
+                            require(not db.execute(
+                                "SELECT 1 FROM lead_job j JOIN lease l ON l.id=j.lease WHERE l.gap=? "
+                                "AND (j.commit_sha IS NOT NULL OR j.pr IS NOT NULL)", (args.gap,)
+                            ).fetchone(), "an exact publication is already recorded")
+                        db.execute("INSERT OR IGNORE INTO intake_proof_target VALUES(1,?,?)", (args.gap, str(stage)))
+                    else:
+                        db.execute("INSERT OR IGNORE INTO intake_target VALUES (1,?)", (args.gap,))
+                    label = "proof-of" if proof else "exact unit"
+                    code, message = 0, f"queued {label} {args.gap}"
                 else:
                     require(current is not None and current["gap"] == args.gap,
                             "no matching unsent exact unit; inspect status")
-                    db.execute("DELETE FROM intake_target WHERE id=1")
+                    table = "intake_proof_target" if current["proof_of"] else "intake_target"
+                    db.execute(f"DELETE FROM {table} WHERE id=1")
                     code, message = 0, f"cancelled exact unit {args.gap}"
         elif args.command in ("dispatched", "queue-release"):
             authority(work)

@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
 import io
+from hashlib import sha1, sha256
 import json
 from pathlib import Path
 import subprocess
@@ -618,6 +619,48 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(len(state["active"]), 5)
         self.assertEqual(state["last_intake"]["requested_gap"], "L-meta-7")
         self.assertIsNone(state["intake_target"])
+
+    def test_proof_of_rejects_changed_bytes_then_sends_one_exact_checked_request(self):
+        previous = receipt(7)
+        del previous["shard"], previous["shards"]
+        gap = previous["gap"]
+        self.cmd("next", response=reply(previous))
+        self.cmd("release", gap["id"], "out_of_time",
+                 response=reply({"released": gap["id"], "reason": "out_of_time"}))
+        _, git = self.proof_repo()
+        git("commit", "--allow-empty", "-qm", "accepted")
+        pin = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/upstream/main", pin)
+        stage = self.work / "verify" / "checked-proof"
+        attempt = stage / "attempt.fixture"
+        source = attempt / "tree" / gap["file"]
+        source.parent.mkdir(parents=True, mode=0o700)
+        stage.chmod(0o700)
+        data = b"theorem PEqualNP.Outside.L_meta_7 : True := by trivial\n"
+        ready = {"ready_at": "2025-01-01T00:00:00+00:00", "base": pin, "gap": gap["id"],
+                 "mode": "check", "verifier": pin, "path": gap["file"],
+                 "git_blob": sha1(b"blob %d\0" % len(data) + data).hexdigest(),
+                 "statement_sha256": sha256(gap["statement"].encode()).hexdigest(), "validation": "pinned-build"}
+        self.file("verify/checked-proof/publisher-ready.json", {"attempt": attempt.name, "ready": ready})
+        self.file("verify/checked-proof/attempt.fixture/checker-receipt.json", {"gap": gap})
+        source.write_bytes(data + b"\n")
+        source.chmod(0o400)
+        args = ("next", "--proof-of", gap["id"], "--checked-stage", str(stage))
+        self.cmd(*args, code=2)
+        self.assertIsNone(self.status()["intake_target"])
+        source.chmod(0o600)
+        source.write_bytes(data)
+        self.cmd(*args)
+        self.cmd("queue-unit", gap["id"], code=2)
+        self.cmd("arm")
+        self.advance()
+        start, params = self.now, {"handle": desk.HANDLE}
+        with patch.object(desk.upstream, "available", return_value=False):
+            self.run_schedule(jumps=[start + 15], requests=[
+                (start, "next", params | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
+                (start + 15, "next", params, reply({"gap": None})),
+            ])
+        self.assertIsNone(self.status()["intake_target"])
 
     def test_targeted_refusal_returns_to_ordinary_then_hard_without_retry(self):
         self.cmd("arm")
