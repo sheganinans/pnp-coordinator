@@ -490,33 +490,10 @@ def brief(args):
     else:
         sections.extend([
             "## Submission goal",
-            "Close the exact posted statement and mode with a complete one-file Lean candidate. "
-            "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
-            "input or bound before formalizing. On a reoffer, compare the prior run to this statement and "
-            "reuse its applicable evidence; do not rerun excluded searches or retry an unchanged near-witness. "
-            "Keep reusable helpers in the assigned file, not in unleased PRs.",
-            "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
-            "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
-            "the chance the next check will close the proof, not with tool use or time spent.",
-            "Prefer an equivalent proof that is cheaper to check. If a scoped diagnostic exposes avoidable "
-            "repeated search, simplification, or replay, try an applicable lemma, a small helper proved once, "
-            "or a certificate shard with its rejoin. Weigh whole-check time and memory against rewrite cost. "
-            "Do not profile by default or duplicate a full build. Cost alone is not evidence against the "
-            "statement or a reason to withhold a complete eligible candidate.",
-            "Use the least work needed to complete the exact task. Take the cheaper direct route and reuse "
-            "existing evidence when it settles the next decision. If a full exploratory run is likely to stall, "
-            "substitute a short check of the same bottleneck only if it costs less and can change the next step. "
-            "Otherwise skip it. A small result does not establish full-case feasibility. Do not add a probe "
-            "or delay submission of a complete candidate.",
-            "Submit a complete candidate promptly. At closeout, give the first evidenced blocker and a concrete "
-            "next check that changes a premise, or why none is viable. Keep the exact checked components and name "
-            "the unclosed obligation; if kernel replay or rejoin is the blocker, prefer a small end-to-end check "
-            "to a larger trace. A timeout, UNKNOWN, or a restricted exclusion not covering the claim does not "
-            "justify `statement_seems_false`; use it only with affirmative evidence against the exact statement.",
-            "Record a supported ordinary release promptly. For an early voluntary `out_of_time` on a still-live "
-            "assignment, hand off to Proof Ops instead of calling `finish`. Continue a safe useful step if "
-            "available; otherwise preserve the evidence and stop. Do not idle for a reply or run a probe just "
-            "for the handoff. Stop on lease loss or confirmed settlement, not merely on a competing PR.",
+            "Prove the exact posted statement and mode in one file. Prefer a direct construction or checked reuse; "
+            "test the first changed premise. On reoffer, reuse matching evidence rather than repeating an excluded "
+            "search. Keep helpers in the assigned file. Scale effort with leased points and the chance of closing "
+            "the proof. Stop on lease loss or confirmed settlement, not on a competing PR.",
         ])
     if args.evidence:
         with args.evidence.open("rb") as src:
@@ -530,18 +507,14 @@ def brief(args):
     if automatic:
         sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
                                                     notes, note_blobs, min(2, 3 - len(note_ids))))
-    sections.extend(["## Nearby proofs to inspect",
-                     "Start with the closest applicable proof at this pin, if any. Matches are leads, not equivalences.",
+    sections.extend(["## Optional nearby proof leads",
+                     "Up to five leads at the accepted pin, exact text first. Inspect only those that could remove a blocker.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
-                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
-                     "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
-                     "If a pinned accepted helper matches, you may port its necessary implementation into the "
-                     "assigned file's helper namespace; independent reimplementation is not required. Attribute the "
-                     "source commit and path, retain applicable notices, and identify adaptations in checker-safe "
-                     "comments. Use only the posted dependency list and check the exact posted theorem.",
-                     f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
-                     f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
-                     f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
+                     "Before reuse, check the hypotheses and exact theorem. You may port a matching helper into "
+                     "the assigned namespace using only posted dependencies; credit its commit and path, keep "
+                     "applicable notices, and note adaptations in checker-safe comments.",
+                     f"`Outside` may be sparse. Use `git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside` "
+                     f"or `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
                      ])
     sections.append("## Desk notes (advisory, not additional hypotheses)")
     for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
@@ -554,16 +527,11 @@ def brief(args):
     if not present:
         sections.extend([
             "## Optional delegation",
-            ("On hard/open work, consider an independent specialist when it could close the proof. "
+            ("For hard/open work, consider a specialist for an independent check that could close the proof. "
              if gap.get("level") in ("hard", "open") else "") +
-            "Delegate a question only if its answer could change your next move: verify one transfer premise, "
-            "find a witness meeting a bound, or rule out a specific route. Give the exact hypotheses, mode, pin, "
-            "writable scratch and stop condition; ask for evidence and what it establishes. "
-            "Keep tightly coupled work with the lead. Do not pass completion tools.",
-            "## Optional frontier lookup",
-            f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
-            "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
-            "Pass relevant excerpts and their limits to specialists, not the tool.",
+            "Delegate only to resolve a specific blocker. Give the exact hypotheses, mode, pin, scratch and stop "
+            "condition. Share relevant checked evidence and its limits. Integrate results yourself; keep tightly "
+            "coupled work and the completion tool with you.",
         ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
         solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
@@ -609,11 +577,21 @@ def brief(args):
             "of the posted statement.",
         ])
     sections.extend(["## Return condition",
-                     "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
-                     "tool supplied in the launch when available. Without it, use the pinned diagnostic command "
-                     "from the handoff, record the evidence in `work.md`, and return the complete candidate and "
-                     "actual check result, or the exact blocker and bounds, to Main. "
-                     "A diagnostic build is not checker acceptance. No raw desk or GitHub actions."])
+                     "Submit a complete eligible candidate promptly with the exact-run completion tool. Own routine "
+                     "repairs; local preflight is not upstream acceptance. Never pass the tool to a specialist. "
+                     "Without it, return the candidate and actual check result, or the exact blocker and bounds, "
+                     "to Main. No raw desk or GitHub actions.",
+                     "Follow pinned `CONTRIBUTING.md`. Use the least work that solves the task: go direct or reuse "
+                     "sufficient evidence. Rewrite for a concrete saving in whole-check time or memory. Substitute "
+                     "a short diagnostic of the same bottleneck for a likely stalled run only if cheaper and "
+                     "decision-changing. A small pass is not a full verdict. Skip default profiling and duplicate builds.",
+                     "If unresolved, record the supported reason before nonessential notes. `statement_seems_false` "
+                     "requires affirmative evidence; a timeout, `UNKNOWN`, or an incomplete exclusion is not enough. "
+                     "Retain checked components and the first unclosed obligation in `work.md`; name a viable next "
+                     "step or why none remains. For early voluntary `out_of_time` on a live assignment, hand off to "
+                     "Proof Ops instead of calling `finish`. Continue safe useful work or preserve evidence and "
+                     "stop; do not idle or run another probe just for the handoff. Draft salvage is optional "
+                     "and only for artifacts already in hand."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")

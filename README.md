@@ -118,9 +118,7 @@ Upstream [`check --allow-sorry`](https://github.com/open-goat/pequalnp-proofs/bl
 
 If an observed Lean limit warrants it, upstream permits `set_option <name> <number> in` directly above the declaration for `maxRecDepth`, `maxHeartbeats`, `synthInstance.maxSize`, or `synthInstance.maxHeartbeats`. These are optional and do not raise sandbox wall or memory budgets.
 
-Prefer a cheaper equivalent proof of the exact posted statement when a scoped diagnostic identifies repeated search, simplification, or replay. Consider a pinned lemma, a helper proved once, or a certificate shard with its rejoin. Weigh end-to-end time and memory against rewrite cost; do not default to profiling or duplicate builds. If no viable cheaper route remains, preserve the checked components and use the existing handoff. Cost informs route choice, not validity or eligibility: submit complete candidates promptly. The trusted wall budget is unchanged.
-
-Use the least work that completes the exact task. Take the direct route if it is cheaper, and reuse existing evidence if it already settles the next decision. For an exploratory full run likely to stall, substitute a short representative check of the same bottleneck only when it is cheaper and could change the next step. Otherwise skip it. A small result does not establish full-case feasibility. Do not add a probe or delay submission of a complete candidate.
+Use the least work that proves the exact theorem. Go direct or reuse sufficient evidence. Rewrite for a concrete saving in total checker time or memory. Substitute a small representative diagnostic of the same bottleneck for a likely stalled full run only if it is cheaper and could change the next step. A small pass is not a full verdict. Skip default profiling and duplicate builds. Submit a complete eligible candidate promptly; cost alone does not change eligibility or checker limits.
 
 ### Shared search tools
 
