@@ -24,6 +24,7 @@ import named_intent
 import opportunity_evidence as evidence
 import opportunity_feed as feed
 import opportunity_worker as worker
+import recovery_nomination as nomination
 from frontier import COLLECTION, journal
 
 SLOTS = 3
@@ -242,7 +243,12 @@ class Controller:
         self.active[job] = ('model', key, capsule['gap'], watch)
 
     def _prepare(self, item, capsule):
-        if capsule is None or not self.viewing(item):
+        priority = item['kind'] == nomination.KIND
+        if priority and json.loads(item['data'])['expires'] <= time.time():
+            with self.db:
+                nomination.expire(self.db, time.time())
+            return
+        if capsule is None or (not priority and not self.viewing(item)):
             with self.db:
                 self.db.execute("UPDATE observation SET phase='ineligible' WHERE id=?", (item['id'],))
             return
@@ -252,7 +258,11 @@ class Controller:
                                        (key, item['id'], 'model', encode(capsule))).rowcount
             self.db.execute('UPDATE observation SET phase=? WHERE id=?',
                             ('routed' if inserted else 'duplicate', item['id']))
+            if inserted:
+                feed.mark(self.db, 'last_research_lane', 'lead' if priority else 'routine')
         if inserted:
+            if priority:
+                emit('nomination', mail=json.loads(item['data'])['mail'], state='invoking', attempt=key)
             self._launch(key, capsule)
 
     def _collect(self, allow):
@@ -301,11 +311,28 @@ class Controller:
             if kind == 'model':
                 self.reported.discard(value)
 
+    def _start_nomination(self):
+        row = self.db.execute("SELECT * FROM observation WHERE kind=? AND phase='new' ORDER BY id LIMIT 1",
+                              (nomination.KIND,)).fetchone()
+        if row is None or len(self.active) >= SLOTS:
+            return
+        try:
+            capsule = nomination.capsule(self.collection, row, time.time())
+        except (ValueError, OSError, subprocess.SubprocessError):
+            capsule = None
+        self._prepare(row, capsule)
+        if capsule is None:
+            emit('nomination', mail=json.loads(row['data'])['mail'], state='ineligible')
+
     def _fill(self):
+        previous = feed.setting(self.db, 'last_research_lane')
+        if previous != 'lead':
+            self._start_nomination()
         blocked = github_wait(self.db, time.time()) is not None
-        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new' AND kind!='checked'
-            AND (NOT ? OR kind!='checker-fault')
-            ORDER BY CASE kind WHEN 'accepted-transfer' THEN 0 ELSE 1 END,id''', (blocked,)).fetchall():
+        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new'
+            AND kind NOT IN ('checked', ?) AND (NOT ? OR kind!='checker-fault')
+            ORDER BY CASE kind WHEN 'accepted-transfer' THEN 0 ELSE 1 END,id''',
+                                   (nomination.KIND, blocked)).fetchall():
             if len(self.active) >= SLOTS:
                 return
             if any(active[2] == row['gap'] for active in self.active.values()):
@@ -319,6 +346,10 @@ class Controller:
             job = self.executor.submit(screen, self.database, self.collection, row)
             self.active[job] = ('screening', row, row['gap'], None)
             job.add_done_callback(self.wake.completed)
+        # Following a Lead start, a routine model admission (not just a
+        # failed screen) resets fairness if routine work was available.
+        if previous == 'lead' and not any(job[0] == 'screening' for job in self.active.values()):
+            self._start_nomination()
 
     def _offer_checked(self):
         pin = feed.setting(self.db, 'pin')
@@ -357,6 +388,8 @@ class Controller:
         self.pool_projection = changed
 
     def step(self):
+        with self.db:
+            nomination.expire(self.db, time.time())
         try:
             desk._guard_stop(self.work)
             stopped = False
@@ -392,6 +425,7 @@ def status(db, work):
             'pending': counts.get('new', 0), 'observations': counts,
             'checked_pool': checked_pool.status(work),
             'pool_enabled': checked_pool._active(work),
+            'lead_nomination': nomination.status(db),
             'github_backoff': github_wait(db, time.time()),
             'cursor': feed.setting(db, 'cursor'), 'board_at': feed.setting(db, 'board_at'),
             'accepted_pin': feed.setting(db, 'pin'), 'attempts': [
@@ -422,7 +456,8 @@ def watch(db, database, work, collection, directory):
                         emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
                              **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
                         previous = sources, pool_ready
-                    wake.wait(github_wait(db, time.time()) or None)
+                    due = [t for t in (github_wait(db, time.time()), nomination.next_expiry(db)) if t]
+                    wake.wait(min(due) if due else None)
         finally:
             wake.close()
 
@@ -435,6 +470,8 @@ def main(argv=None):
     sub.add_parser('status')
     finding = sub.add_parser('finding', help='read an exact independent research finding')
     finding.add_argument('attempt')
+    nominate = sub.add_parser('nominate', help='queue one independent study from authenticated Lead mail')
+    nominate.add_argument('mail')
     ready = sub.add_parser('offer-checked', help='submit a retained pinned build for checked-pool verification')
     ready.add_argument('gap')
     ready.add_argument('stage', type=Path)
@@ -452,6 +489,12 @@ def main(argv=None):
             watch(db, database, work, collection, directory)
         elif args.command == 'status':
             print(encode(status(db, work)))
+        elif args.command == 'nominate':
+            try:
+                state = nomination.enqueue(db, collection, nomination.read(args.mail), args.mail, time.time())
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                parser.error(str(exc) if isinstance(exc, ValueError) else 'could not verify the accepted study source')
+            print(encode({'mail': args.mail, 'state': state}))
         elif args.command == 'finding':
             row = db.execute("SELECT capsule,result FROM research WHERE id=? AND phase='finding'",
                              (args.attempt,)).fetchone()
