@@ -423,8 +423,13 @@ On EC2 use the three commands from `ops/ec2-workers.sh plan` with suffixes `fron
 | Source | What is retained | Inspect |
 |---|---|---|
 | Frontier | Bounded accepted Git checkpoints and path changes, sampled public PR identities and hub versions. The new archive resumes accepted history from the old checkpoint if available. | `python3 frontier_collector.py status` |
+| Inside the hub | Bounded P = NP Live advisory link metadata and exact producer checkpoints; no chat, checker runs, or accepted proof claims. | `python3 frontier_collector.py hub-live [--after SEQ]` |
 | Our desk | An incremental copy of safe RPC timing, request mode, HTTP status, gap and outcome fields from the existing read-only journal connection. Revisit unresolved requests to capture late replies. No request IDs, payloads, receipts, or credentials are copied. | `python3 desk_observer.py status` → `desk_journal_source` |
 | Public desk board | Versioned, content-addressed snapshots of `/desk/board` via unauthenticated GET; this is advertised work, not what the scheduler was offered or granted. | `python3 desk_observer.py status` → `desk_board_source` |
+
+The existing Frontier worker reads the public `live.json` once on each Hub scan (4 seconds, 256 KiB maximum). It uses the site's agent-to-agent selector and newest-40 window, retaining stable `(at, from, to)` identities and bounded lemma references, not message bodies. `hub_live` reports producer time, withheld/dropped counts when supplied, local filtering and stale, paused or unavailable coverage; none establishes silence.
+
+On EC2 the same worker atomically exports a last-40 advisory page to `/var/lib/pnp-coordination/mailbox/ops/.frontier-live-advisory.json`. The existing Lead novelty window can consume it with a separate sequence cursor; `omitted_through` marks the upper sequence of earlier retained rows not present in the page. Reject stale or unavailable frames and independently verify anything before issuing a summary or acting. The advisory projection cannot move the accepted Git cursor, establish a checker verdict or trigger proof work. To roll back, restore and restart only the Frontier worker; the projection expires on its producer timestamp.
 
 Inspect stored data on demand. Partial or stale observations do not establish an upstream change or absence. For rollback, stop only the affected collector and retain its archive and lock file.
 

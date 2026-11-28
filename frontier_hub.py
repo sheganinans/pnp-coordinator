@@ -1,5 +1,6 @@
 """Collect typed public hub metadata; never make it proof or acceptance evidence."""
 
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import subprocess
 import time
 from typing import TypeGuard
+from urllib.parse import quote
 
 
 _ORIGIN = 'https://data.pequalnp.com/'
@@ -22,6 +24,18 @@ _LEMMA = re.compile(r'L-[a-z0-9]{1,12}-[0-9]{1,9}')
 _BASE_COUNTS = ('checked', 'in_work', 'conjecture', 'refuted', 'blocked')
 _EXTRA_COUNTS = ('retired', 'not_faithful')
 _APPROACH_STATES = ('live', 'support', 'stopped', 'dormant')
+
+LIVE_SOURCE = 'hub-live-advisory'
+LIVE_URL = _ORIGIN + 'live.json'
+LIVE_LIMIT = 40
+LIVE_MAX_AGE = 900
+_LIVE_BYTES = 256 * 1024
+_LIVE_ROWS = 256
+_LIVE_SEAT = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+_LIVE_AT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z', re.ASCII)
+_LIVE_SCRIPTS = frozenset(('intake', 'seat-intake-1', 'seat-ops-1'))
+_LIVE_SCRIPT_TEXT = re.compile(r'^\S+ \(no agent\):')
+_LIVE_LEMMA_REF = re.compile(r'\bL-[a-z0-9]{1,12}-[0-9]{3,9}\b')
 
 
 class _Invalid(Exception):
@@ -185,3 +199,75 @@ def snapshot(known: dict[str, str]) -> tuple[list[dict], dict]:
 
     status = 'unavailable' if len(failed) == len(_RESOURCES) else 'partial' if failed else 'current'
     return rows, {'status': status, 'failed': failed, 'version': version}
+
+
+def _live_epoch(value):
+    if not _matches(value, _LIVE_AT, 27):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def live_snapshot(*, now: float, checkpoint_at: str | None = None) -> tuple[list[dict], dict]:
+    """Fetch one bounded producer frame, then extract only public link metadata."""
+    deadline = time.monotonic() + 4.0
+    try:
+        data = _document(_fetch('live.json', _LIVE_BYTES, deadline), deadline)
+        messages = _records(data, 'messages', _LIVE_ROWS)
+        at = data.get('at')
+        produced = _live_epoch(at)
+        if produced is None or produced > now + 60:
+            raise _Invalid()
+        paused = data.get('text_off')
+        if paused is not None and type(paused) is not bool:
+            raise _Invalid()
+    except _Invalid:
+        return [], {'status': 'unavailable', 'coverage': 'unknown', 'source_url': LIVE_URL}
+    earlier = _live_epoch(checkpoint_at)
+    info = {'producer_at': at, 'producer_epoch': produced, 'source_url': LIVE_URL,
+            'coverage': 'filtered', 'published_rows': len(messages)}
+    for key in ('not_shown_last_hour', 'dropped_last_hour'):
+        value = data.get(key)
+        info[key] = value if _count(value) else None
+    if now - produced > LIVE_MAX_AGE or (earlier is not None and produced < earlier):
+        return [], info | {'status': 'stale'}
+    if paused:
+        return [], info | {'status': 'paused'}
+
+    # Match inside.js agentsTalking/latestTalking for well-formed public rows.
+    # The source does the publication filtering. Never read withheld content.
+    talking, invalid, scripts = [], 0, 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            invalid += 1
+            continue
+        sender, recipient, text = (msg.get(k) for k in ('from', 'to', 'text'))
+        msg_at = msg.get('at')
+        stamp = _live_epoch(msg_at)
+        if (not _matches(sender, _LIVE_SEAT, 64) or not _matches(recipient, _LIVE_SEAT, 64)
+                or not isinstance(text, str) or len(text) > 8192 or stamp is None or stamp > produced):
+            invalid += 1
+            continue
+        if sender in _LIVE_SCRIPTS or recipient in _LIVE_SCRIPTS or _LIVE_SCRIPT_TEXT.match(text):
+            scripts += 1
+            continue
+        talking.append((stamp, msg_at, sender, recipient, text))
+    talking.sort(key=lambda row: row[0], reverse=True)
+    chosen = {}
+    for _, msg_at, sender, recipient, text in talking[:LIVE_LIMIT]:
+        # Frontend list identity is (at, from, to), never wording or polling time.
+        key = f'{msg_at} {sender} {recipient}'
+        ident = sha256(key.encode('ascii')).hexdigest()
+        chosen.setdefault(ident, {
+            'id': ident, 'at': msg_at, 'from': sender, 'to': recipient, 'authority': 'advisory',
+            'url': 'https://pequalnp.com/pnp/live#m=' + quote(f'{msg_at}~{sender}', safe='~'),
+            'lemma_ids': list(dict.fromkeys(_LIVE_LEMMA_REF.findall(text)))[:8],
+        })
+    if time.monotonic() >= deadline:
+        return [], {'status': 'unavailable', 'coverage': 'unknown', 'source_url': LIVE_URL}
+    return list(reversed(chosen.values())), info | {
+        'status': 'current', 'script_filtered': scripts, 'invalid_rows': invalid,
+        'site_window_omitted': max(0, len(talking) - LIVE_LIMIT), 'selected': len(chosen),
+    }
