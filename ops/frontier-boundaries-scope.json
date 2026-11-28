@@ -1,0 +1,18 @@
+{
+  "name": "projective-plane-boundaries",
+  "question": "Does an accepted result remove an actual rejection or charging hypothesis in projective-plane circuit lower bounds? Distinguish the posted small-line promise from all inputs, flat or one-nested-pair circuits from unrestricted nesting, OR cost from total cost, and a bounded-order consequence from an unbounded family. Name the exact premise that still needs an independent check; a missing source or advisory claim is not a counterexample.",
+  "paths": [
+    "lean/PEqualNP/Outside/L_meta_7909.lean",
+    "lean/PEqualNP/Outside/L_meta_8805.lean",
+    "lean/PEqualNP/Outside/L_meta_8811.lean",
+    "lean/PEqualNP/Outside/L_meta_8851.lean",
+    "lean/PEqualNP/Outside/L_meta_17138.lean",
+    "lean/PEqualNP/Outside/L_meta_17599.lean",
+    "lean/PEqualNP/Outside/L_meta_18023.lean",
+    "lean/PEqualNP/Outside/L_meta_18367.lean"
+  ],
+  "anchors": [
+    "lean/PEqualNP/Outside/L_meta_8805.lean",
+    "lean/PEqualNP/Outside/L_meta_18367.lean"
+  ]
+}

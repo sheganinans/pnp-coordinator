@@ -1,0 +1,15 @@
+{
+  "name": "signed-matching-to-tm2",
+  "question": "The current priority is checking the exact residual-to-posted signed count identity, especially labels and multiplicities, before optimizing TM2 framing. Does the accepted delta change that priority or close a different dependency? Distinguish the identity, count generation, and machine framing and polynomial cost. Give a changed research decision only when the accepted evidence warrants it.",
+  "paths": [
+    "lean/PEqualNP/Outside/L_meta_32050.lean",
+    "lean/PEqualNP/Outside/L_meta_32063.lean",
+    "lean/PEqualNP/Outside/L_meta_33617.lean",
+    "lean/PEqualNP/Outside/L_meta_33641.lean",
+    "lean/PEqualNP/Outside/L_meta_33668.lean",
+    "lean/PEqualNP/Outside/L_meta_33669.lean"
+  ],
+  "anchors": [
+    "lean/PEqualNP/Outside/L_meta_32063.lean"
+  ]
+}

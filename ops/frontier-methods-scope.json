@@ -1,0 +1,19 @@
+{
+  "name": "charged-graph-methods",
+  "question": "Does an accepted result supply a reusable monotone-replacement construction or charged restriction beyond the already known K5 and fixed-setting projections? Identify the graph and gate basis, distinguish total from non-NOT gate cost, and name the first essential-input/nonconstant-cofactor or witness replay a different instance would need. Prefer an exact new transfer over another worked example of the same method.",
+  "paths": [
+    "lean/PEqualNP/Outside/L_meta_10568.lean",
+    "lean/PEqualNP/Outside/L_meta_11113.lean",
+    "lean/PEqualNP/Outside/L_meta_11693.lean",
+    "lean/PEqualNP/Outside/L_meta_34138.lean",
+    "lean/PEqualNP/Outside/L_meta_35025.lean",
+    "lean/PEqualNP/Outside/L_meta_35437.lean",
+    "lean/PEqualNP/Outside/L_meta_35598.lean",
+    "lean/PEqualNP/Outside/L_meta_35663.lean",
+    "lean/PEqualNP/Outside/L_meta_35947.lean"
+  ],
+  "anchors": [
+    "lean/PEqualNP/Outside/L_meta_10568.lean",
+    "lean/PEqualNP/Outside/L_meta_11693.lean"
+  ]
+}
