@@ -135,10 +135,17 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
             try:
                 transfer = named_intent.for_grant(work, posted, lease, run / 'scratch')
             except (desk.DeskError, OSError, ValueError, sqlite3.Error):
-                transfer = ('Opportunity handoff could not be verified against this generation. '
+                transfer = ('Checked recovery could not be verified against this generation. '
                             'No archived bytes are authorized; use the assignment and normal checker.')
             if transfer:
-                out.write(('\n## Opportunity handoff\n\n' + fence(transfer) + '\n').encode())
+                out.write(('\n## Checked proof recovery\n\n' + fence(transfer) + '\n').encode())
+            else:
+                try:
+                    note = named_intent.finding(work, posted, ref)
+                except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+                    note = None  # Optional advice cannot block preparation.
+                if note:
+                    out.write(('\n## Independent method finding\n\n' + fence(note) + '\n').encode())
     phases['total'] = round(time.monotonic() - started, 3)
     (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
     return ref, present

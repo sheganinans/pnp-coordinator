@@ -420,7 +420,7 @@ Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS
 
 ## Frontier knowledge
 
-The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. Collectors never execute agents or decide work. The separate [opportunity controller](#opportunity-controller) can read accepted, advisory, and board observations; it does not consume our desk telemetry or replace exact own-PR feedback. Fresh accepted proof pins still come from `proof.sh fetch`.
+The passive collectors write to `.workdir/frontier/collection/`, separate from the historical proof-facing archive. Collectors never execute agents or decide work. [Proof recovery](#proof-recovery) reads their accepted, advisory, and board observations as a separate service. It does not consume our desk telemetry or replace exact own-PR feedback. Fresh accepted proof pins still come from `proof.sh fetch`.
 
 Use `python3 frontier.py status` for recorded checkpoints, `history GAP` or `history '#PR'` for retained versions, and `research [PATH]` or `hub [map|graveyard|papers]` for archived publications. Absence from the archive says nothing about current upstream. `core`, `notes`, `catalog`, `commits`, and `structure` provide bounded local lookup. Keep the returned pin when paging. The optional `frontier_lookup` tool provides these bounded views without network access or a model request.
 
@@ -440,26 +440,32 @@ Proof briefs may reuse an existing reviewed card only when its exact statement a
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
 
-## Opportunity controller
+## Proof recovery
 
-On authorized EC2, adopt or start the one `pnp-ec2-opportunity.service` using `bash ops/ec2-workers.sh plan opportunity`. It owns **three concurrent research slots**, separate from the five leases and two checker slots. Each model job is its own native Omp session with a private transcript and no tools, MCP, plugins, or desk authority. The controller wakes on local source commits and worker completion, without a research polling interval or cooldown. Source coverage is still the passive collectors’ sampled GitHub and board coverage; it is not a webhook or a complete PR feed.
+On authorized EC2, start the one `pnp-ec2-proof-recovery.service` using `bash ops/ec2-workers.sh plan proof-recovery`. It owns **three research slots**, separate from the five leases and two checker slots. Each is a native Sol Omp session with a private transcript, a pinned read-only accepted Lean workspace, and private writable scratch. Its only native tool, `proof_shell`, runs bounded local shell, Python, Lean and cached solver experiments without network, desk, publication, or other profile access. No task tools, MCP or plugins. The controller wakes on local source commits and worker completion, without a research polling interval or cooldown. Passive source coverage is sampled, not a complete PR feed.
 
 GitHub throttling pauses only PR corroboration until its reported reset, or until a fresh advisory observation when no reset is supplied. The controller retains pending screenings and reports the hold once; accepted transfers, checked-stage routing, and desk work continue.
 
-Shortlist an open ordinary proof only against a new accepted donor or an exact public checker fault with an applicable donor. Board points and holder churn are not new proof evidence. Resolve the current versioned public Lean statement before research; confirm accepted donor bytes at the pinned Git ref. Pending or unlinked checker results are unknown. The worker may assess a reusable method or an independent test, never draft the exact unleased proof. An unchanged statement and materially identical evidence cannot launch a second model turn.
+Shortlist public open ordinary proofs against new accepted donor evidence, or an exact public checker fault with an applicable donor. Board weight, holder churn and an unlinked failure are not new proof evidence. Resolve the current public Lean statement and accepted donor bytes before launch. Workers can test reusable methods or independent examples; they do not draft an exact unleased proof. Unchanged statement and material evidence cannot launch a second model turn.
 
-Only the trusted controller queues a named request, in the sole desk ledger. A research recommendation can request an ordinary exact lease; the new lead gets advisory evidence only after the matching grant and statement. For a retained isolated pinned build of a prior ordinary assignment, the controller uses the same eligibility checks and `--proof-of` queue as `desk.py`. An operator may point it at a known build with `python3 opportunity_controller.py offer-checked GAP STAGE`. A proof-of grant carries the verified archive into that generation’s scratch directory only on an exact statement, mode, path and imports match. The lead submits the bytes through the existing checker and publisher. Never equate a queued intent, confirmed grant, checked candidate, or PR.
+A successful bounded test produces advisory evidence, never an ordinary named request or a checked artifact. `python3 proof_recovery.py finding ATTEMPT` reads that result. A matching new lead may get the note only if its statement digest and donor bytes at the dispatch pin match, without waiting for research. Actionable own PRs stay on the existing same-PR repair path; a public timeout is not permission to copy or resubmit another contributor's work.
 
-After an empty named reply, the controller leaves the next ordinary refill to the scheduler before queuing another nomination. The sole scheduler still decides cadence and release/renewal priority.
+### Checked proof pool
 
-On resume run `python3 opportunity_controller.py status` and check the unit PID and journal. Adopt one Main follower (async, no timeout) for actionable transitions:
+The controller automatically retains a trusted pinned build of a previously released ordinary assignment once the exact current public statement and frozen bytes match. `python3 proof_recovery.py offer-checked GAP STAGE` offers an operator-selected archive to the same provenance gate. The pool deduplicates by gap, statement and bytes and needs no model slot. It retains build and source identities, never raw receipts or unchecked drafts.
+
+Only the sole desk scheduler selects a checked artifact, after a confirmed ordinary no-offer and on the next eligible intake turn while the producer is ready. A manual exact target, release, due renewal, capacity, STOP and transport fences keep their priority. On a matching `--proof-of` grant, dispatch copies only the verified bytes for the same statement, mode, imports and path into that generation's scratch. The lead uses the current scoped checker and publisher; there is no alternate publisher or unleased submission.
+
+A definitive exact empty with an explicit wait parks the artifact until that deadline. A bare no-offer parks until a fresh exact availability transition, not time, points, holders or an unrelated commit. Accepted paths and superseded artifacts retire without a desk request. An unresolved exact attempt stays journaled and fenced across restarts; do not retry without exact reconciliation.
+
+On resume run `python3 proof_recovery.py status` and inspect the service PID and journal. Adopt one Main follower (async, no timeout) for actionable transitions:
 
 ```sh
-exec journalctl --user -u pnp-ec2-opportunity.service --lines=0 --follow --no-pager -o cat \
-  --grep='^(opportunity (ready|source-hold|github-backoff|session|attention|handoff|handoff-rejected|desk) |pnp-ec2-opportunity\.service: Main process exited,)'
+exec journalctl --user -u pnp-ec2-proof-recovery.service --lines=0 --follow --no-pager -o cat \
+  --grep='^(proof recovery (ready|source-hold|github-backoff|session|finding|attention|checked-pool|checked-rejected|desk) |pnp-ec2-proof-recovery\.service: Main process exited,)'
 ```
 
-Use the same regex for `notify`. The redacted projection reports source cursor, accepted pin, occupied/capped slots and correlated desk/lifecycle phases. The journal includes `session` and `finished` for utilization; give Project Lead aggregate counts and exact public PR links, never transcripts or private records. Research state, evidence, and transcripts stay in `.workdir/opportunity-events/`. A restart retains the cursor and queued decisions; interrupted model invocations and uncertain desk operations are not replayed. Stop only the controller to suspend research; cancel only a positively unsent named intent via the existing desk command. Do not delete its journal or change live lease authority to roll back.
+Use the same regex for `notify`. Status separates research from pool and lifecycle states. Share redacted results and public PR links, never raw research transcripts. Preserve `.workdir/proof-recovery/` and the retired `.workdir/opportunity-events/` history. Restart does not replay interrupted model invocations or uncertain desk operations. Stopping the producer disables new automatic pool requests without stopping ordinary intake, leads or the checker. Reconcile an exact in-flight request before rollback; cancel only a positively unsent automatic target before restoring the previous scheduler.
 
 ## Upstream policy review
 

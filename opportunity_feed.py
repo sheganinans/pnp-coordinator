@@ -1,5 +1,6 @@
 """Read passive artifacts and nominate exact evidence, without network or model calls."""
 from contextlib import closing
+from datetime import datetime
 import gzip
 from hashlib import sha256
 import json
@@ -12,6 +13,7 @@ import subprocess
 import brief
 from frontier import get, journal
 from frontier_catalog import ACCEPTED_REF
+from frontier_grants import valid_gap
 from named_intent import GAP
 
 PATH = re.compile(r'lean/PEqualNP/Outside/(L_[a-z]+_[0-9]+)\.lean')
@@ -73,15 +75,24 @@ def _board(root, digest):
         raise ValueError('archived board digest does not match')
     data = json.loads(raw)
     rows = data['gaps']
-    if not isinstance(rows, list) or len(rows) != data['open_gaps']:
+    if not isinstance(rows, list) or type(data['open_gaps']) is not int or len(rows) != data['open_gaps']:
         raise ValueError('archived board inventory incomplete')
-    result = {}
+    inventory, offerable, seen = {}, {}, set()
+    complete = True
     for row in rows:
         gap, title = row.get('id'), row.get('title')
-        if (isinstance(gap, str) and GAP.fullmatch(gap) and isinstance(title, str)
+        if not valid_gap(gap) or gap in seen:
+            raise ValueError('invalid archived board gap inventory')
+        seen.add(gap)
+        available = row.get('offerable')
+        if type(available) is not bool:
+            complete = False
+        elif GAP.fullmatch(gap):
+            offerable[gap] = available
+        if (GAP.fullmatch(gap) and isinstance(title, str)
                 and row.get('kind') == 'prove' and row.get('level') in ('warmup', 'solid', 'hard', 'open')):
-            result[gap] = title[:1000]
-    return result
+            inventory[gap] = title[:1000]
+    return inventory, offerable if complete else None, data['updated_at']
 
 
 _GENERIC = {'due', 'proved', 'proof', 'that', 'with', 'there', 'some', 'given', 'each', 'every',
@@ -168,8 +179,8 @@ def _advisory(db, rows, pin, attempt, additions, old_attempt, cursor):
                    {'number': number, 'head': head, 'blob': blob, 'path': path})
 
 
-def sync(db, collection):
-    """Advance the cursor in the same transaction as durable nominations."""
+def sync(db, collection, *, observe=None):
+    """Advance the cursor only after durable board notification and nominations."""
     cursor = setting(db, 'cursor')
     cursor = int(cursor) if cursor is not None else None
     previous_retry = int(setting(db, 'github_retry_at') or 0)
@@ -183,13 +194,16 @@ def sync(db, collection):
         retry = advisory.get('retry_at')
         retry = max(previous_retry, retry) if type(retry) is int else previous_retry
         digest = board.get('sha256')
+        board_pending = observe is not None and digest not in (
+            setting(db, 'checked_board'), setting(db, 'legacy_board'))
         if not SHA.fullmatch(accepted or '') or not digest or board.get('status') != 'current':
             return False
         attempt = str(advisory.get('attempt', 'initial'))
         latest = source.execute('SELECT coalesce(max(seq),0) FROM item').fetchone()[0]
         if cursor is not None and latest < cursor:
             raise ValueError('retained observation journal moved backwards')
-        if retry == previous_retry and (cursor, old_digest, old_attempt, setting(db, 'pin')) == (latest, digest, attempt, accepted):
+        if (not board_pending and retry == previous_retry
+                and (cursor, old_digest, old_attempt, setting(db, 'pin')) == (latest, digest, attempt, accepted)):
             return True
         if cursor is None:
             # Seed recent donors without launching work from the historical backlog on activation.
@@ -203,10 +217,21 @@ def sync(db, collection):
     current_pin = git(store, 'rev-parse', '--verify', ACCEPTED_REF + '^{commit}').decode().strip()
     if current_pin != accepted or on_pin(store, accepted, 'STOP'):
         return False  # Neither a half-committed accepted snapshot nor a STOP starts research.
+    if digest != old_digest or board_pending:
+        inventory, offerable, timestamp = _board(collection, digest)
+    if board_pending and offerable is not None:
+        stamp = datetime.fromisoformat(timestamp)
+        if stamp.tzinfo is None or timestamp != board.get('observed_at'):
+            raise ValueError('unverified archived board observation time')
+        try:
+            observe(offerable, stamp.timestamp())
+        except sqlite3.OperationalError:
+            return False  # The same archived snapshot is still pending on the next wake.
     additions, changes = {}, []
     with db:
+        if board_pending:
+            mark(db, 'checked_board' if offerable is not None else 'legacy_board', digest)
         if digest != old_digest:
-            inventory = _board(collection, digest)
             prior = dict(db.execute('SELECT gap,title FROM board'))
             additions = {gap: title for gap, title in inventory.items() if prior.get(gap) != title}
             db.executemany('DELETE FROM board WHERE gap=?', ((gap,) for gap in prior.keys() - inventory.keys()))

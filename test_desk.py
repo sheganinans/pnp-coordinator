@@ -529,7 +529,7 @@ class DeskCommands(unittest.TestCase):
 
     def test_only_hard_empty_uses_the_numeric_backlog_signal(self):
         for options in ((), ("--hard",)):
-            for signal in (300, 600, 600.0, "600", True, 601, None):
+            for signal in (1, 300, 600, 600.0, "600", True, 601, None):
                 with self.subTest(options=options, signal=signal):
                     self.advance()
                     delay = 60 if options and signal == 600 else 15
@@ -622,7 +622,7 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(state["last_intake"]["requested_gap"], "L-meta-7")
         self.assertIsNone(state["intake_target"])
 
-    def test_proof_of_rejects_changed_bytes_then_sends_one_exact_checked_request(self):
+    def checked_stage_fixture(self):
         previous = receipt(7)
         del previous["shard"], previous["shards"]
         gap = previous["gap"]
@@ -645,6 +645,10 @@ class DeskCommands(unittest.TestCase):
                  "statement_sha256": sha256(gap["statement"].encode()).hexdigest(), "validation": "pinned-build"}
         self.file("verify/checked-proof/publisher-ready.json", {"attempt": attempt.name, "ready": ready})
         self.file("verify/checked-proof/attempt.fixture/checker-receipt.json", {"gap": gap})
+        return gap, stage, source, data
+
+    def test_proof_of_rejects_changed_bytes_then_sends_one_exact_checked_request(self):
+        gap, stage, source, data = self.checked_stage_fixture()
         source.write_bytes(data + b"\n")
         source.chmod(0o400)
         args = ("next", "--proof-of", gap["id"], "--checked-stage", str(stage))
@@ -661,6 +665,35 @@ class DeskCommands(unittest.TestCase):
             self.run_schedule(jumps=[start + 5], requests=[
                 (start, "next", params | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
                 (start + 5, "next", params, reply({"gap": None})),
+            ])
+        self.assertIsNone(self.status()["intake_target"])
+
+    def test_checked_pool_waits_for_an_ordinary_empty_before_taking_one_existing_turn(self):
+        import checked_pool
+        from test_checked_pool import producer_gate
+
+        self.enterContext(producer_gate(self.work))
+
+        gap, stage, source, data = self.checked_stage_fixture()
+        source.write_bytes(data)
+        source.chmod(0o600)
+        checked_pool.offer(self.work, '7' * 64, gap["id"], sha256(gap["statement"].encode()).hexdigest(),
+                           stage, sha256(data).hexdigest(), now=self.now)
+        checked_pool.observe(self.work, {gap["id"]: True}, self.now)
+        self.assertIsNone(self.status()["intake_target"])
+        with patch.object(desk.upstream, "refresh", desk.upstream.accepted):
+            self.cmd("arm")
+        self.advance()
+        start = self.now
+        ordinary = {"handle": desk.HANDLE}
+        another = ordinary | {"another": "1"}
+        with patch.object(desk.upstream, "available", return_value=False):
+            self.run_schedule(jumps=[start + n for n in (15, 30, 35, 50)], requests=[
+                (start, "next", ordinary, reply(receipt(8))),
+                (start + 15, "next", another, reply({"gap": None})),
+                (start + 30, "next", another | {"gap": gap["id"], "have": "proof"}, reply({"gap": None})),
+                (start + 35, "next", another, reply({"gap": None})),
+                (start + 50, "next", another, reply({"gap": None})),
             ])
         self.assertIsNone(self.status()["intake_target"])
 

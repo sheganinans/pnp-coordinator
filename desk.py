@@ -1051,6 +1051,8 @@ def _schedule_plan(state, now):
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard):
+    import checked_pool
+
     authority(work)
     with (_desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"),
           ThreadPoolExecutor(max_workers=1) as fetcher):
@@ -1117,9 +1119,19 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 args = _schedule_plan(state, now).action
                 if args is None or (plan.action.command == "release" and args.command != "release"):
                     continue
-                if args.command == "next":
-                    args.hard = hard_next and not args.ordinary_only and args.unit is None
                 try:
+                    if args.command == "next":
+                        if args.unit is None and checked_pool.select(work, db, now):
+                            # A pool candidate uses this existing intake turn,
+                            # not another scheduler or a side request.
+                            now = clock()
+                            state = status(work, now)
+                            args = _schedule_plan(state, now).action
+                            if args is None or args.command != "next":
+                                continue
+                        elif args.proof_of and not checked_pool.validate_queued(work, db, now, args.unit):
+                            continue  # A stale, positively unsent selection was retired.
+                        args.hard = hard_next and not args.ordinary_only and args.unit is None
                     code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
                     hard_next = False

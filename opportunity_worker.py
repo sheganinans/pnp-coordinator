@@ -8,10 +8,13 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 from threading import Event
 import time
 from typing import Literal, TypedDict
+
+import opportunity_workspace
 
 
 class ResearchResult(TypedDict):
@@ -38,13 +41,15 @@ _TRANSCRIPT = 'research.jsonl'
 _SESSION_ID = re.compile(r'[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}')
 _ROOT = Path(__file__).resolve().parent
 _ROLE = _ROOT / '.omp' / 'agents' / 'opportunity' / 'worker.md'
+_HELPER = _ROOT / 'opportunity_workspace.py'
+_TOOL = 'proof_shell'
 _GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 _SHA = re.compile(r'[a-f0-9]{40}')
 _ADVISORY_REF = re.compile(
     r'(?:[1-9][0-9]*|https://github\.com/open-goat/pequalnp-proofs/actions/runs/[1-9][0-9]*'
     r'(?:/job/[1-9][0-9]*)?(?:#step:[1-9][0-9]*:[1-9][0-9]*)?)'
 )
-_APPROACH_FIELDS = ('First check: ', 'Bound: ', 'Pass: ', 'Fail: ', 'Limit: ')
+_APPROACH_FIELDS = ('First check: ', 'Bound: ', 'Observation: ', 'Pass: ', 'Fail: ', 'Limit: ')
 # Forward only existing model routing and profile-location settings, never generic
 # GitHub, cloud, shell, Bun, or Omp tool/extension configuration from the controller.
 _MODEL_ENV = (
@@ -61,7 +66,8 @@ _MODEL_ENV = (
 # can restrict the whole registry. This fixed host code is never sent to the model.
 _BRIDGE = r'''
 import { renameSync, writeFileSync } from 'node:fs';
-const [sdk, role, receiptPath, transcript, expected, profile, ompVersion, maxSeconds, parent] = process.argv.slice(2);
+const [sdk, role, receiptPath, transcript, expected, profile, ompVersion, maxSeconds, parent,
+       python, helper, work, attempt, toolName] = process.argv.slice(2);
 const [provider, id] = expected.split('/');
 const owner = Number(parent);
 const parentAlive = () => {
@@ -72,7 +78,13 @@ const watch = setInterval(parentAlive, 500);
 const cwd = process.cwd();
 const deadline = Date.now() + Number(maxSeconds) * 1000;
 const resolve = name => import(Bun.resolveSync(name, sdk));
-let status = 21, answer;
+let status = 21, answer, sessionId;
+const receipt = fields => {
+  writeFileSync(`${receiptPath}.tmp`, JSON.stringify({
+    session_id: sessionId, model: expected, active_tools: [toolName], ...fields,
+  }) + '\n', { mode: 0o600, flag: 'wx' });
+  renameSync(`${receiptPath}.tmp`, receiptPath);
+};
 try {
   const { setProfile, getAgentDir, getModelDbPath, VERSION } = await resolve('@oh-my-pi/pi-utils/dirs');
   if (VERSION !== ompVersion || Bun.version !== '1.4.5') throw new Error();
@@ -89,10 +101,43 @@ try {
   const { SessionManager } = await resolve('@oh-my-pi/pi-coding-agent/session/session-manager');
   const { createAgentSession, discoverAuthStorage } = await resolve('@oh-my-pi/pi-coding-agent/sdk');
   const prompt = await Bun.stdin.text();
-  const systemPrompt = await Bun.file(role).text();
+  const systemPrompt = (await Bun.file(role).text()).split('\n## Operator smoke\n', 1)[0];
   // The native session can auto-read @file mentions even when read is not a tool.
   if (!prompt.startsWith('{') || prompt.includes('@') || !systemPrompt.trim()) throw new Error();
   const authDir = getAgentDir();
+  const { z } = await resolve('zod');
+  let calls = 0;
+  const proofShell = {
+    name: toolName,
+    label: 'Independent proof-method check',
+    description: 'Run one bounded shell script in the isolated pinned proof-method workspace.',
+    parameters: z.strictObject({ script: z.string().min(1).max(8192) }),
+    loadMode: 'essential',
+    async execute(_id, args, _onUpdate, _context, signal) {
+      if (++calls > 2) throw new Error('proof_shell call budget exhausted');
+      if (!args || Object.keys(args).length !== 1 || typeof args.script !== 'string' ||
+          !args.script.trim() || Buffer.byteLength(args.script, 'utf8') > 8192 ||
+          args.script.includes('\0')) throw new Error('invalid proof_shell script');
+      signal?.throwIfAborted();
+      // No shell, caller environment, or caller-selected executable/arguments.
+      const child = Bun.spawn([python, '-I', helper, '--work', work, '--attempt', attempt, 'shell'], {
+        cwd, env: {}, stdin: new Blob([args.script]), stdout: 'pipe', stderr: 'ignore',
+      });
+      const kill = () => child.kill('SIGTERM');
+      signal?.addEventListener('abort', kill, { once: true });
+      const timer = setTimeout(kill, Math.min(45000, Math.max(0, deadline - Date.now())));
+      try {
+        const [report, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        signal?.throwIfAborted();
+        const text = report.length > 12000 ? report.slice(0, 12000) + '\n[report truncated]' : report;
+        return { content: [{ type: 'text', text: text || 'No proof_shell report.' }],
+                 details: { proof_shell_exit: exit } };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', kill);
+      }
+    },
+  };
   const profileSettings = await Settings.loadReadOnly({ cwd: authDir, agentDir: authDir });
   const settings = profileSettings.grantAuthority().overlay({
     'advisor.enabled': false, 'async.enabled': false, 'autolearn.enabled': false,
@@ -123,23 +168,23 @@ try {
       cwd, agentDir: cwd, additionalDirectories: [], bindProcessState: false,
       settings, sessionManager, modelRegistry, model, scopedModels: [{ model }],
       thinkingLevel: 'high', systemPrompt, deadline,
-      hasUI: false, autoTitle: false, allowSessionModelFallback: false, suppressAutoPrewalk: true,
-      disableExtensionDiscovery: true, restrictToolNames: true, toolNames: [],
+      hasUI: false, autoApprove: true, autoTitle: false, allowSessionModelFallback: false, suppressAutoPrewalk: true,
+      disableExtensionDiscovery: true, restrictToolNames: true, toolNames: [toolName],
+      allowRestrictedCustomTools: true, customTools: [proofShell],
       enableMCP: false, enableLsp: false, enableIrc: false, skipPythonPreflight: true,
       skills: [], rules: [], noContextFiles: true, contextFiles: [], promptTemplates: [], slashCommands: [],
     });
     try {
       if (modelFallbackMessage || session.model?.provider !== provider || session.model.id !== id) throw new Error();
       status = 21;
-      if (session.getAllToolNames().length || session.getActiveToolNames().length ||
-          session.agent.state.tools.length) throw new Error();
+      const onlyProofShell = names => names.length === 1 && names[0] === toolName;
+      if (!onlyProofShell(session.getAllToolNames()) || !onlyProofShell(session.getActiveToolNames()) ||
+          !onlyProofShell(session.agent.state.tools.map(tool => tool.name))) throw new Error();
       let started = false;
       session.subscribe(event => {
         if (event.type !== 'agent_start' || started) return;
-        writeFileSync(`${receiptPath}.tmp`, JSON.stringify({
-          session_id: sessionManager.getSessionId(), model: expected, active_tools: [],
-        }) + '\n', { mode: 0o600, flag: 'wx' });
-        renameSync(`${receiptPath}.tmp`, receiptPath);
+        sessionId = sessionManager.getSessionId();
+        receipt({});
         started = true;
       });
       status = 22;
@@ -165,6 +210,10 @@ try {
   } finally {
     authStorage.close();
   }
+  const saved = Bun.file(transcript);
+  if (saved.size < 1 || saved.size > 4194304) throw new Error();
+  const digest = new Bun.CryptoHasher('sha256').update(await saved.arrayBuffer()).digest('hex');
+  receipt({ transcript_sha256: digest });
 } catch {
   process.exit(status);
 } finally {
@@ -272,7 +321,7 @@ def _parse_result(raw: bytes, paths: set[str]) -> ResearchResult:
     return {'decision': 'route', 'premise': premise, 'approach': approach, 'donor_path': donor_path}
 
 
-def _session_id(path: Path) -> str:
+def _session_info(path: Path) -> tuple[str, str]:
     try:
         with path.open('rb') as file:
             raw = file.read(1025)
@@ -281,11 +330,65 @@ def _session_id(path: Path) -> str:
         receipt = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
     except (OSError, ValueError, RecursionError):
         raise ResearchError('isolation') from None
-    if (not isinstance(receipt, dict) or set(receipt) != {'session_id', 'model', 'active_tools'}
-            or receipt['model'] != MODEL or receipt['active_tools'] != []
-            or not _matches(_SESSION_ID, receipt['session_id'])):
+    if (not isinstance(receipt, dict)
+            or set(receipt) != {'session_id', 'model', 'active_tools', 'transcript_sha256'}
+            or receipt['model'] != MODEL or receipt['active_tools'] != [_TOOL]
+            or not _matches(_SESSION_ID, receipt['session_id'])
+            or not isinstance(receipt['transcript_sha256'], str)
+            or not re.fullmatch(r'[a-f0-9]{64}', receipt['transcript_sha256'])):
         raise ResearchError('isolation')
-    return receipt['session_id']
+    return receipt['session_id'], receipt['transcript_sha256']
+
+
+def _native_observation(path: Path, transcript_sha: str, observation: str) -> dict | None:
+    """Match an exact observation to a successful native call and its tool reply."""
+    try:
+        with path.open('rb') as file:
+            raw = file.read(4_194_305)
+        if not raw or len(raw) > 4_194_304 or hashlib.sha256(raw).hexdigest() != transcript_sha:
+            raise ValueError()
+        pending = {}
+        seen = set()
+        evidence = None
+        for line in raw.splitlines():
+            entry = json.loads(line, object_pairs_hook=_unique_object)
+            if entry.get('type') != 'message':
+                continue
+            message = entry['message']
+            if message['role'] == 'assistant':
+                for part in message['content']:
+                    if part['type'] != 'toolCall':
+                        continue
+                    call_id = part['id']
+                    if (part['name'] != _TOOL or not _text(call_id, 256)
+                            or call_id in seen):
+                        raise ValueError()
+                    seen.add(call_id)
+                    pending[call_id] = part['arguments']
+            elif message['role'] == 'toolResult':
+                call_id = message['toolCallId']
+                if message['toolName'] != _TOOL or call_id not in pending:
+                    raise ValueError()
+                args = pending.pop(call_id)
+                details = message.get('details')
+                if (message['isError'] is not False or not isinstance(details, dict)
+                        or type(details.get('proof_shell_exit')) is not int
+                        or details['proof_shell_exit'] != 0):
+                    continue
+                if not isinstance(args, dict) or set(args) != {'script'} or not isinstance(args['script'], str):
+                    raise ValueError()
+                for part in message['content']:
+                    if part['type'] == 'text' and f'OBSERVED: {observation}' in part['text'].splitlines():
+                        evidence = {
+                            'tool_call_id': call_id,
+                            'script_sha256': hashlib.sha256(args['script'].encode()).hexdigest(),
+                            'report_sha256': hashlib.sha256(part['text'].encode()).hexdigest(),
+                        }
+        if pending:
+            raise ValueError()
+        return evidence
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        raise ResearchError('isolation') from None
 
 
 def _write_receipt(path: Path, obj: dict) -> None:
@@ -297,10 +400,18 @@ def _write_receipt(path: Path, obj: dict) -> None:
     tmp.replace(path)
 
 
-def _command(workspace: Path, attempt: Path) -> tuple[list[str], dict[str, str]]:
+def _default_work() -> Path:
+    # A staged package lives below the live work directory, whose SDK it reuses.
+    for root in (_ROOT / '.workdir', *_ROOT.parents):
+        if (root / 'native-runtime').is_dir():
+            return root
+    return _ROOT / '.workdir'
+
+
+def _command(workspace: Path, attempt: Path, work: Path) -> tuple[list[str], dict[str, str]]:
     home = Path.home()
     omp = home / '.local' / 'state' / 'pnp' / 'runtime' / 'omp' / 'bin' / 'omp'
-    sdk = _ROOT / '.workdir' / 'native-runtime'
+    sdk = work / 'native-runtime'
     if not os.access(omp, os.X_OK) or not (sdk / 'node_modules' / '@oh-my-pi' / 'pi-coding-agent').is_dir():
         raise ResearchError('launch')
     script = workspace / 'launch.mjs'
@@ -310,7 +421,8 @@ def _command(workspace: Path, attempt: Path) -> tuple[list[str], dict[str, str]]
                TMPDIR=str(workspace), TERM='dumb')
     return [str(omp), 'run', '--no-env-file', str(script), str(sdk), str(_ROLE),
             str(attempt / SESSION_RECEIPT), str(workspace / _TRANSCRIPT),
-            MODEL, PROFILE, OMP_VERSION, str(TIMEOUT - 5), str(os.getpid())], env
+            MODEL, PROFILE, OMP_VERSION, str(TIMEOUT - 5), str(os.getpid()),
+            str(Path(sys.executable).resolve()), str(_HELPER), str(work), str(attempt), _TOOL], env
 
 
 def _signal_group(process: subprocess.Popen, sig: signal.Signals) -> None:
@@ -366,8 +478,10 @@ def _run(command: list[str], env: dict[str, str], cwd: Path, payload: bytes, can
     return stdout
 
 
-def research(capsule: dict, attempt: Path, *, cancel: Event | None = None) -> ResearchResult:
-    """Run exactly one native Omp session, with no model-callable tools.
+def research(
+    capsule: dict, attempt: Path, *, cancel: Event | None = None, work: Path | None = None,
+) -> ResearchResult:
+    """Run one native Omp session with only a bounded independent-check tool.
 
     `attempt` is an existing owner-private directory for this attempt only.
     `opportunity-session.json` appears when the native turn starts, not when a
@@ -386,7 +500,7 @@ def research(capsule: dict, attempt: Path, *, cancel: Event | None = None) -> Re
         workspace.mkdir(mode=0o700)
         _write_receipt(attempt / 'opportunity-launch.json', {
             'model': MODEL, 'omp': OMP_VERSION, 'profile': PROFILE, 'wall_seconds': TIMEOUT,
-            'mechanism': 'native-sdk-restrict-tool-names', 'active_tools': [],
+            'mechanism': 'native-sdk-restrict-tool-names', 'active_tools': [_TOOL],
             'transcript': f'sessions/{_TRANSCRIPT}',
             'statement_sha256': capsule['statement_sha256'], 'accepted_pin': capsule['accepted_pin'],
             'donor_blob': capsule['evidence']['donor_blob'], 'capsule_sha256': hashlib.sha256(payload).hexdigest(),
@@ -397,16 +511,31 @@ def research(capsule: dict, attempt: Path, *, cancel: Event | None = None) -> Re
     try:
         _check_cancel(cancel)
         try:
-            command, env = _command(workspace, attempt)
+            work = (work if work is not None else _default_work()).resolve(strict=True)
+            opportunity_workspace.prepare(work, capsule['accepted_pin'], attempt)
+        except (OSError, RuntimeError, ValueError):
+            raise ResearchError('workspace') from None
+        _check_cancel(cancel)
+        try:
+            command, env = _command(workspace, attempt, work)
             raw = _run(command, env, workspace, payload, cancel)
         except OSError:
             raise ResearchError('launch') from None
-        session_id = _session_id(attempt / SESSION_RECEIPT)
+        session_id, transcript_sha = _session_info(attempt / SESSION_RECEIPT)
         result = _parse_result(raw, paths)
+        observation = (
+            result['approach'].split('\n')[2].removeprefix('Observation: ')
+            if result['decision'] == 'route' else ''
+        )
+        evidence = _native_observation(workspace / _TRANSCRIPT, transcript_sha, observation)
+        if result['decision'] == 'route' and evidence is None:
+            result = {'decision': 'skip', 'premise': 'No successful independent check attested the reported observation.',
+                      'approach': '', 'donor_path': ''}
         _check_cancel(cancel)
         _write_receipt(record, {
             'status': 'complete', 'decision': result['decision'], 'donor_path': result['donor_path'],
             'session_id': session_id,
+            'proof_shell': evidence if result['decision'] == 'route' else None,
             'result_sha256': hashlib.sha256(json.dumps(result, sort_keys=True).encode('ascii')).hexdigest(),
         })
         return result

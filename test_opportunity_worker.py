@@ -1,17 +1,26 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 from threading import Event
 import unittest
+from unittest.mock import patch
 
-from opportunity_worker import MODEL, ResearchError, ResearchResult, _parse_result, _prepare, _session_id, research
+from opportunity_worker import (
+    MODEL, SESSION_RECEIPT, ResearchError, ResearchResult, _native_observation,
+    _parse_result, _prepare, _session_info, research,
+)
 
 
 DONOR = 'PequalNP/Existing.lean'
+SESSION = '018b8b60-abcd-7123-8123-001122334455'
+OBSERVATION = '8 assignments matched'
 CHECK = '\n'.join((
     'First check: Compare the two normal forms on a 3-vertex path, not on the target family.',
     'Bound: Enumerate 8 assignments on that fixed path.',
+    f'Observation: {OBSERVATION}',
     'Pass: Their values agree in all assignments.',
     'Fail: A differing assignment refutes this transfer check.',
     'Limit: This says nothing about the unleased target.',
@@ -88,19 +97,21 @@ class ResearchCapsuleTests(unittest.TestCase):
             self.assertFalse((shared / 'sessions').exists())
             self.assertFalse((root / 'sessions').exists())
 
-    def test_receipt_requires_exact_native_model_and_no_tools(self):
+    def test_receipt_requires_exact_native_model_and_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             receipt = Path(tmp) / 'session.json'
-            native_id = '018b8b60-abcd-7123-8123-001122334455'
-            started = {'session_id': native_id, 'model': MODEL, 'active_tools': []}
+            native_id = SESSION
+            started = {'session_id': native_id, 'model': MODEL, 'active_tools': ['proof_shell'],
+                       'transcript_sha256': 'a' * 64}
             with self.assertRaisesRegex(ResearchError, 'isolation'):
-                _session_id(receipt)
+                _session_info(receipt)
             receipt.write_text(json.dumps(started))
-            self.assertEqual(_session_id(receipt), native_id)
-            for invalid in ({'active_tools': ['read']}, {'model': 'another/model'}, {'session_id': 'fake'}):
+            self.assertEqual(_session_info(receipt), (native_id, 'a' * 64))
+            for invalid in ({'active_tools': []}, {'active_tools': ['proof_shell', 'read']},
+                            {'model': 'another/model'}, {'session_id': 'fake'}):
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ResearchError, 'isolation'):
                     receipt.write_text(json.dumps({**started, **invalid}))
-                    _session_id(receipt)
+                    _session_info(receipt)
 
     def test_cancel_before_launch_records_interrupted_not_skip(self):
         cancel = Event()
@@ -144,3 +155,107 @@ class ResearchResultTests(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ResearchError, 'result'):
                 self.parse(route(**invalid))
+
+
+def write_native_transcript(path, *, observation=OBSERVATION, exit_code=0, name='proof_shell'):
+    call = {'type': 'toolCall', 'id': 'call_1', 'name': name,
+            'arguments': {'script': 'printf "OBSERVED: %d assignments matched\\n" "$((2 ** 3))"'}}
+    report = {'role': 'toolResult', 'toolName': name, 'toolCallId': 'call_1', 'isError': False,
+              'details': {'proof_shell_exit': exit_code},
+              'content': [{'type': 'text', 'text': f'OBSERVED: {observation}\nexit: {exit_code}\n'}]}
+    path.write_text('\n'.join(map(json.dumps, (
+        {'type': 'title', 'title': 'Native research'},
+        {'type': 'message', 'message': {'role': 'assistant', 'content': [call]}},
+        {'type': 'message', 'message': report},
+    ))) + '\n')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class NativeEvidenceTests(unittest.TestCase):
+    def test_only_successful_matching_native_output_attests_observation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / 'transcript.jsonl'
+            signed = write_native_transcript(transcript)
+            self.assertEqual(_native_observation(transcript, signed, OBSERVATION)['tool_call_id'], 'call_1')
+            self.assertIsNone(_native_observation(transcript, signed, OBSERVATION[:10]))
+            failed = write_native_transcript(transcript, exit_code=1)
+            self.assertIsNone(_native_observation(transcript, failed, OBSERVATION))
+            with self.assertRaisesRegex(ResearchError, 'isolation'):
+                _native_observation(transcript, signed, OBSERVATION)
+            disallowed = write_native_transcript(transcript, name='bash')
+            with self.assertRaisesRegex(ResearchError, 'isolation'):
+                _native_observation(transcript, disallowed, OBSERVATION)
+
+    def test_research_prepares_exact_pin_and_routes_only_attested_check(self):
+        for observed in (OBSERVATION, 'unrelated output'):
+            with self.subTest(observed=observed), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                attempt = work / 'attempt'
+                attempt.mkdir(mode=0o700)
+                value = capsule()
+
+                def run(_cmd, _env, cwd, payload, _cancel):
+                    prepare.assert_called_once_with(work, value['accepted_pin'], attempt)
+                    self.assertEqual(json.loads(payload), value)
+                    digest = write_native_transcript(cwd / 'research.jsonl', observation=observed)
+                    (attempt / SESSION_RECEIPT).write_text(json.dumps(
+                        {'session_id': SESSION, 'model': MODEL, 'active_tools': ['proof_shell'],
+                         'transcript_sha256': digest},
+                    ))
+                    return json.dumps(route()).encode()
+
+                with (patch('opportunity_worker.opportunity_workspace.prepare') as prepare,
+                      patch('opportunity_worker._command', return_value=([], {})),
+                      patch('opportunity_worker._run', side_effect=run)):
+                    result = research(value, attempt, work=work)
+                receipt = json.loads((attempt / 'opportunity-result.json').read_text())
+                self.assertEqual(receipt['decision'], result['decision'])
+                if observed == OBSERVATION:
+                    self.assertEqual(result, route())
+                    self.assertEqual(receipt['proof_shell']['tool_call_id'], 'call_1')
+                else:
+                    self.assertEqual(result['decision'], 'skip')
+                    self.assertIsNone(receipt['proof_shell'])
+
+
+class LiveRelaySmoke(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('PNP_OPPORTUNITY_SMOKE_WORK'), 'opt-in live model relay smoke')
+    def test_independent_route(self):
+        work = Path(os.environ['PNP_OPPORTUNITY_SMOKE_WORK']).resolve(strict=True)
+        git = ['git', '--git-dir=' + str(work / 'frontier' / 'collection' / 'main.git')]
+        pin = subprocess.check_output([*git, 'rev-parse', 'refs/frontier/accepted-main'], text=True).strip()
+        donor = 'lean/PEqualNP/MetaComplexity/Helpers/LocalFinite.lean'
+        spec = f'{pin}:{donor}'
+        blob = subprocess.check_output([*git, 'rev-parse', spec], text=True).strip()
+        source = subprocess.check_output([*git, 'show', spec], text=True)
+        excerpt = source[source.index('  have hsB'):source.index('end PEqualNP')]
+        statement = (
+            'Synthetic scope (not a posted item): assess the donor method for a symbolic '
+            'unbounded resource expression. A separate bounded check can enumerate natural pairs '
+            '(s, B) and compare s + 1 ≤ B with s ≤ B - 1 for B > 0, without attempting the scope.'
+        )
+        value = {
+            'gap': 'L-smoke-successor-bound', 'statement': statement,
+            'statement_sha256': hashlib.sha256(statement.encode()).hexdigest(), 'accepted_pin': pin,
+            'evidence': {'kind': 'accepted-transfer', 'donor_blob': blob},
+            'donors': [{'path': donor, 'anchor': 'finite: hsB, hsk, hbase', 'excerpt': excerpt}],
+        }
+        base = work / 'proof-recovery'
+        base.mkdir(mode=0o700, exist_ok=True)
+        attempts = base / 'attempts'
+        attempts.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='relay-smoke-', dir=attempts) as tmp:
+            attempt = Path(tmp)
+            result = research(value, attempt, work=work)
+            self.assertEqual(result['decision'], 'route', result)
+            started = json.loads((attempt / SESSION_RECEIPT).read_text())
+            self.assertEqual(started['active_tools'], ['proof_shell'])
+            receipt_path = attempt / 'opportunity-result.json'
+            receipt = json.loads(receipt_path.read_text())
+            self.assertEqual(receipt['session_id'], started['session_id'])
+            self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
+            observation = result['approach'].split('\n')[2].removeprefix('Observation: ')
+            evidence = _native_observation(attempt / 'sessions' / 'research.jsonl', started['transcript_sha256'],
+                                           observation)
+            self.assertIsNotNone(evidence)
+            self.assertEqual(evidence, receipt['proof_shell'])

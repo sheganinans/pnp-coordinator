@@ -15,10 +15,11 @@ from frontier import journal, put
 from frontier_catalog import ACCEPTED_REF
 from frontier_collector import observe
 import named_intent
-import opportunity_controller as controller
+import proof_recovery as controller
 import opportunity_feed as feed
 import test_desk
 from test_desk import receipt, reply
+from test_checked_pool import producer_gate
 
 
 class DeskHandoff(unittest.TestCase):
@@ -28,15 +29,18 @@ class DeskHandoff(unittest.TestCase):
         self.addCleanup(self.desk.doCleanups)
         self.work = self.desk.work
         self.enterContext(patch.object(desk.upstream, 'refresh', desk.upstream.accepted))
-        _, git = self.desk.proof_repo()
-        git('commit', '--allow-empty', '-qm', 'accepted')
-        self.pin = git('rev-parse', 'HEAD')
-        git('update-ref', 'refs/remotes/upstream/main', self.pin)
+        _, self.git = self.desk.proof_repo()
+        self.git('commit', '--allow-empty', '-qm', 'accepted')
+        self.pin = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/upstream/main', self.pin)
         self.gap = 'L-meta-7'
         self.digest = sha256(b'True').hexdigest()
         self.key = '7' * 64
 
     def test_checked_handoff_is_exact_once_and_copies_only_matching_generation(self):
+        import checked_pool
+
+        self.enterContext(producer_gate(self.work))
         old = receipt(7)
         del old['shard'], old['shards']
         posted = old['gap']
@@ -52,25 +56,34 @@ class DeskHandoff(unittest.TestCase):
         path.write_bytes(source)
         path.chmod(0o600)
         self.desk.file('verify/checked/attempt.checked/checker-receipt.json', {'gap': posted})
-        self.desk.file('verify/checked/publisher-ready.json', {'attempt': attempt.name, 'ready': {
+        manifest = self.desk.file('verify/checked/publisher-ready.json', {'attempt': attempt.name, 'ready': {
             'ready_at': '2025-01-01T00:00:00+00:00', 'base': self.pin, 'gap': self.gap, 'mode': 'check',
             'verifier': self.pin, 'path': posted['file'], 'git_blob': sha1(b'blob %d\0' % len(source) + source).hexdigest(),
             'statement_sha256': self.digest, 'validation': 'pinned-build'}})
         path.write_bytes(source + b'\n')
         with self.assertRaises(named_intent.NotAdmissible):
-            named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}, stage=stage)
+            checked_pool.offer(self.work, self.key, self.gap, self.digest, stage, sha256(source).hexdigest(),
+                               now=self.desk.now)
         self.assertIsNone(self.desk.status()['intake_target'])
         path.write_bytes(source)
-        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}, stage=stage))
-        self.assertEqual((named_intent.project(self.work, self.key) or {}).get('state'), 'queued')
+        checked_pool.offer(self.work, self.key, self.gap, self.digest, stage, sha256(source).hexdigest(),
+                           now=self.desk.now)
+        checked_pool.observe(self.work, {self.gap: True}, self.desk.now)
+        self.assertIsNone(self.desk.status()['intake_target'])
         self.desk.advance()
         new_id = str(UUID(int=77))
         offered = old | {'lease': old['lease'] | {'id': new_id, 'renew': f'/desk/beat?lease={new_id}'}}
+        now, params = self.desk.now, {'handle': desk.HANDLE}
         with patch.object(desk.upstream, 'available', return_value=False):
-            self.desk.run_schedule(jumps=[], requests=[(self.desk.now, 'next',
-                {'handle': desk.HANDLE, 'gap': self.gap, 'have': 'proof'}, reply(offered))])
-        self.assertEqual((named_intent.project(self.work, self.key) or {}).get('state'), 'granted')
-        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}, stage=stage))
+            self.desk.run_schedule(jumps=[now + 15], requests=[
+                (now, 'next', params, reply({'gap': None})),
+                (now + 15, 'next', params | {'gap': self.gap, 'have': 'proof'}, reply(offered)),
+            ])
+        artifact, = checked_pool.status(self.work)['artifacts']
+        self.assertEqual(artifact['key'], self.key)
+        self.assertEqual([attempt['state'] for attempt in artifact['attempts']], ['granted'])
+        checked_pool.offer(self.work, self.key, self.gap, self.digest, stage, sha256(source).hexdigest(),
+                           now=self.desk.now)
         self.assertIsNone(self.desk.status()['intake_target'])
         scratch = self.work / 'scratch'
         scratch.mkdir()
@@ -78,47 +91,52 @@ class DeskHandoff(unittest.TestCase):
         self.assertIsNone(named_intent.for_grant(self.work, posted | {'statement': 'False'}, new_id, scratch))
         self.assertIsNone(named_intent.for_grant(self.work, posted | {'imports': ['Mathlib']}, new_id, scratch))
         self.assertFalse(list(scratch.iterdir()))
+        # Even a separately attested build is not the bytes selected for this request.
+        pinned = json.loads(manifest.read_bytes())
+        changed = source + b'\n'
+        path.write_bytes(changed)
+        replacement = pinned['ready'] | {'git_blob': sha1(b'blob %d\0' % len(changed) + changed).hexdigest()}
+        manifest.write_text(json.dumps(pinned | {'ready': replacement}))
+        self.assertIsNone(named_intent.for_grant(self.work, posted, new_id, scratch))
+        self.assertFalse(list(scratch.iterdir()))
+        path.write_bytes(source)
+        manifest.write_text(json.dumps(pinned))
         self.assertIn('--proof-of', named_intent.for_grant(self.work, posted, new_id, scratch) or '')
         self.assertEqual((scratch / path.name).read_bytes(), source)
 
-    def test_ordinary_no_offer_leaves_a_terminal_intent_and_never_requeues(self):
-        self.desk.cmd('arm')
-        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {'premise': 'test a lemma'}))
-        self.desk.advance()
-        start = self.desk.now
-        with patch.object(desk.upstream, 'available', return_value=False):
-            self.desk.run_schedule(jumps=[start + 5], requests=[
-                (start, 'next', {'handle': desk.HANDLE, 'gap': self.gap}, reply({'gap': None})),
-                (start + 5, 'next', {'handle': desk.HANDLE}, reply({'gap': None}))])
-        self.assertEqual((named_intent.project(self.work, self.key) or {}).get('state'), 'empty')
-        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}))
+    def test_method_finding_never_requests_intake_and_only_matches_pinned_donor(self):
+        from unittest.mock import Mock
+
+        directory = self.work / named_intent.STATE_DIRECTORY
+        directory.mkdir()
+        database = directory / 'research.sqlite3'
+        db = self.enterContext(controller.connect(database))
+        db.executescript(controller.SCHEMA)
+        donor = desk._proof_path('L-meta-8')
+        path = self.work / 'proofs' / donor
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('theorem donor : True := by trivial\n')
+        self.git('add', donor)
+        self.git('commit', '-qm', 'accepted donor')
+        pin = self.git('rev-parse', 'HEAD')
+        blob = self.git('rev-parse', f'HEAD:{donor}')
+        capsule = {'gap': self.gap, 'statement_sha256': self.digest, 'donor_blobs': {donor: blob},
+                   'evidence': {'donor_blob': blob}}
+        key = controller.key_for(capsule)
+        with db:
+            feed._offer(db, self.gap, 'accepted-transfer', blob, pin, {})
+            obs = db.execute('SELECT id FROM observation').fetchone()[0]
+            db.execute('INSERT INTO research VALUES(?,?,?, ?,NULL)', (key, obs, 'model', json.dumps(capsule)))
+        attempt = Future()
+        attempt.set_result({'decision': 'route', 'approach': 'transport the checked identity', 'donor_path': donor})
+        ctl = controller.Controller(db, database, self.work, directory, directory, None, Mock())
+        ctl.active[attempt] = ('model', key, self.gap, 1)
+        ctl._collect(True)
         self.assertIsNone(self.desk.status()['intake_target'])
-
-    def test_later_research_handoff_cannot_displace_the_ordinary_refill(self):
-        self.desk.cmd('arm')
-        self.assertTrue(named_intent.enqueue(self.work, self.key, self.gap, self.digest, {}))
-        start = self.desk.now
-
-        def second():
-            return named_intent.enqueue(self.work, '8' * 64, 'L-meta-8', self.digest, {})
-
-        def named_reply():
-            self.assertFalse(second(), 'named request still in flight')
-            return reply({'gap': None})
-
-        def refill_at():
-            self.assertFalse(second(), 'named empty must yield its ordinary refill')
-            yield start + 5
-
-        def refill_reply():
-            self.assertTrue(second(), 'the scheduler has already sent the ordinary refill')
-            return reply({'gap': None})
-
-        with patch.object(desk.upstream, 'available', return_value=False):
-            self.desk.run_schedule(jumps=refill_at(), requests=[
-                (start, 'next', {'handle': desk.HANDLE, 'gap': self.gap}, named_reply),
-                (start + 5, 'next', {'handle': desk.HANDLE}, refill_reply)])
-        self.assertEqual(self.desk.status()['intake_target'], 'L-meta-8')
+        posted = receipt(7)['gap']
+        self.assertIn('checked identity', named_intent.finding(self.work, posted, pin) or '')
+        self.assertIsNone(named_intent.finding(self.work, posted | {'statement': 'False'}, pin))
+        self.assertIsNone(named_intent.finding(self.work, posted, self.pin))
 
 
 class EventIntake(unittest.TestCase):

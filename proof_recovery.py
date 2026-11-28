@@ -1,9 +1,10 @@
-"""React to retained proof evidence with three isolated research sessions; never call desk transport."""
+"""Run independent proof-method research and offer only checked recovery artifacts."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes
 import fcntl
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 from threading import Event
 import time
 
+import checked_pool
 import desk
 import named_intent
 import opportunity_evidence as evidence
@@ -28,7 +30,7 @@ SLOTS = 3
 SCHEMA = feed.SCHEMA + '''
 CREATE TABLE IF NOT EXISTS research (
     id TEXT PRIMARY KEY, observation INTEGER NOT NULL UNIQUE REFERENCES observation(id),
-    phase TEXT NOT NULL, capsule TEXT NOT NULL, stage TEXT, result TEXT, projected TEXT
+    phase TEXT NOT NULL, capsule TEXT NOT NULL, result TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS research_phase ON research(phase, observation);
 '''
@@ -49,7 +51,7 @@ def encode(data):
 
 
 def emit(event, **fields):
-    print(f'opportunity {event} {encode(fields)}', flush=True)
+    print(f'proof recovery {event} {encode(fields)}', flush=True)
 
 
 class Wake:
@@ -135,8 +137,8 @@ def current(db, collection, row):
     return False
 
 
-def screen(database, work, collection, row):
-    """Resolve public statement and concrete donor/checked provenance before spending model capacity."""
+def screen(database, collection, row):
+    """Resolve public statement and concrete donor provenance before spending model capacity."""
     gap, kind, pin = row['gap'], row['kind'], row['pin']
     statement = evidence.statement(gap)
     if statement is None:
@@ -144,15 +146,6 @@ def screen(database, work, collection, row):
     data = json.loads(row['data'])
     capsule = {'gap': gap, 'statement': statement['statement'], 'statement_sha256': statement['statement_sha256'],
                'statement_source': statement['source'], 'accepted_pin': pin, 'evidence': {'kind': kind}, 'donors': []}
-    if kind == 'checked':
-        try:
-            checked, posted, source = desk._checked_intake_stage(work, gap, Path(data['stage']), include_source=True)
-        except desk.DeskError:
-            raise named_intent.NotAdmissible('could not verify the selected pinned build') from None
-        if posted['statement'] != statement['statement'] or posted.get('kind', 'check') != 'check':
-            raise named_intent.NotAdmissible('checked archive differs from the public current statement')
-        capsule['evidence']['source_sha256'] = sha256(source).hexdigest()
-        return capsule, checked
     changed = data if kind == 'accepted-transfer' else None
     candidates = feed.donors(database, collection / 'main.git', pin, gap, statement['statement'], changed)
     if not candidates:
@@ -164,12 +157,32 @@ def screen(database, work, collection, row):
             return None
         capsule['evidence']['pr'] = fault
     capsule['donors'] = [{k: entry[k] for k in ('path', 'anchor', 'excerpt')} for entry in candidates]
-    return capsule, None
+    capsule['donor_blobs'] = {entry['path']: entry['blob'] for entry in candidates}
+    return capsule
 
 
 def key_for(capsule):
     # A new accepted pin or board weight alone cannot replay an unchanged route.
     return sha256(encode([capsule['gap'], capsule['statement_sha256'], capsule['evidence']]).encode()).hexdigest()
+
+
+def checked_artifact(work, row):
+    path = Path(json.loads(row['data'])['stage'])
+    try:
+        stage, posted, source = desk._checked_intake_stage(work, row['gap'], path, include_source=True)
+    except desk.DeskError:
+        raise named_intent.NotAdmissible('could not verify the selected pinned build') from None
+    digest = sha256(source).hexdigest()
+    if digest != row['cause']:
+        raise named_intent.NotAdmissible('checked archive source changed')
+    statement = evidence.statement(row['gap'])
+    if (statement is None or posted['statement'] != statement['statement']
+            or posted.get('kind', 'check') != 'check'):
+        raise named_intent.NotAdmissible('checked archive differs from the public current statement')
+    capsule = {'gap': row['gap'], 'statement_sha256': statement['statement_sha256'],
+               'evidence': {'kind': 'checked', 'source_sha256': digest}}
+    key = key_for(capsule)
+    return key, statement['statement_sha256'], stage, digest
 
 
 def github_wait(db, now):
@@ -189,6 +202,8 @@ class Controller:
         self.reported = set()
         self.cancel = Event()
         self.github_reported = None
+        self.pool_projection = {}
+        self.retired_pin = None
 
     def recover(self):
         with self.db:
@@ -221,25 +236,23 @@ class Controller:
         directory = self.attempts / key
         directory.mkdir(mode=0o700)
         watch = self.wake.watch(directory)
-        job = self.executor.submit(worker.research, {k: v for k, v in capsule.items() if k != 'statement_source'},
-                                   directory, cancel=self.cancel)
+        payload = {k: v for k, v in capsule.items() if k not in ('statement_source', 'donor_blobs')}
+        job = self.executor.submit(worker.research, payload, directory, work=self.work, cancel=self.cancel)
         job.add_done_callback(self.wake.completed)
         self.active[job] = ('model', key, capsule['gap'], watch)
 
-    def _prepare(self, item, result):
-        if result is None or not self.viewing(item):
+    def _prepare(self, item, capsule):
+        if capsule is None or not self.viewing(item):
             with self.db:
                 self.db.execute("UPDATE observation SET phase='ineligible' WHERE id=?", (item['id'],))
             return
-        capsule, stage = result
         key = key_for(capsule)
         with self.db:
-            inserted = self.db.execute('''INSERT OR IGNORE INTO research(id,observation,phase,capsule,stage)
-                VALUES(?,?,?,?,?)''', (key, item['id'], 'model' if stage is None else 'ready', encode(capsule),
-                                      str(stage) if stage is not None else None)).rowcount
+            inserted = self.db.execute('INSERT OR IGNORE INTO research(id,observation,phase,capsule) VALUES(?,?,?,?)',
+                                       (key, item['id'], 'model', encode(capsule))).rowcount
             self.db.execute('UPDATE observation SET phase=? WHERE id=?',
                             ('routed' if inserted else 'duplicate', item['id']))
-        if inserted and stage is None:
+        if inserted:
             self._launch(key, capsule)
 
     def _collect(self, allow):
@@ -280,17 +293,19 @@ class Controller:
                             self.db.execute("UPDATE observation SET phase='new' WHERE id=?", (value['id'],))
                 else:
                     with self.db:
-                        phase = 'ready' if result['decision'] == 'route' else 'skipped'
+                        phase = 'finding' if result['decision'] == 'route' else 'skipped'
                         self.db.execute('UPDATE research SET phase=?,result=? WHERE id=?', (phase, encode(result), value))
                     emit('finished', gap=gap, attempt=value, decision=result['decision'])
+                    if phase == 'finding':
+                        emit('finding', gap=gap, attempt=value, donor=result['donor_path'])
             if kind == 'model':
                 self.reported.discard(value)
 
     def _fill(self):
         blocked = github_wait(self.db, time.time()) is not None
-        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new' AND (NOT ? OR kind!='checker-fault')
-            ORDER BY CASE kind WHEN 'checked' THEN 0 WHEN 'accepted-transfer' THEN 1 ELSE 2 END,id''',
-            (blocked,)).fetchall():
+        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new' AND kind!='checked'
+            AND (NOT ? OR kind!='checker-fault')
+            ORDER BY CASE kind WHEN 'accepted-transfer' THEN 0 ELSE 1 END,id''', (blocked,)).fetchall():
             if len(self.active) >= SLOTS:
                 return
             if any(active[2] == row['gap'] for active in self.active.values()):
@@ -301,59 +316,54 @@ class Controller:
                 continue
             with self.db:
                 self.db.execute("UPDATE observation SET phase='screening' WHERE id=?", (row['id'],))
-            job = self.executor.submit(screen, self.database, self.work, self.collection, row)
+            job = self.executor.submit(screen, self.database, self.collection, row)
             self.active[job] = ('screening', row, row['gap'], None)
             job.add_done_callback(self.wake.completed)
 
-    def _handoff(self):
-        rows = self.db.execute('''SELECT o.*,r.id AS key,r.stage,r.result,r.capsule FROM research r
-            JOIN observation o ON o.id=r.observation WHERE r.phase='ready' ORDER BY r.stage IS NULL,o.id''').fetchall()
+    def _offer_checked(self):
+        pin = feed.setting(self.db, 'pin')
+        with self.db:
+            for gap, digest, stage in named_intent.checked_stages(self.work):
+                if self.db.execute('SELECT 1 FROM board WHERE gap=?', (gap,)).fetchone():
+                    feed._offer(self.db, gap, 'checked', digest, pin, {'stage': str(stage)})
+
+        rows = self.db.execute("SELECT * FROM observation WHERE kind='checked' AND phase='new' ORDER BY id").fetchall()
         for row in rows:
-            key = row['key']
+            phase = 'pooled'
             try:
-                if named_intent.project(self.work, key) is None:
-                    if not self.viewing(row):
-                        raise named_intent.NotAdmissible('evidence is no longer current')
-                    capsule = json.loads(row['capsule'])
-                    hint = {'accepted_pin': capsule['accepted_pin'], 'evidence': capsule['evidence'],
-                            'route': json.loads(row['result']) if row['result'] else None}
-                    stage = Path(row['stage']) if row['stage'] else None
-                    if not named_intent.enqueue(self.work, key, row['gap'], capsule['statement_sha256'], hint, stage=stage):
-                        return
-            except named_intent.NotAdmissible as exc:
-                with self.db:
-                    self.db.execute("UPDATE research SET phase='rejected',projected=? WHERE id=?",
-                                    (encode({'reason': str(exc)}), key))
-                emit('handoff-rejected', gap=row['gap'], attempt=key, reason=str(exc))
+                if not self.viewing(row):
+                    raise named_intent.NotAdmissible('evidence is no longer current')
+                key, statement, stage, digest = checked_artifact(self.work, row)
+                checked_pool.offer(self.work, key, row['gap'], statement, stage, digest)
+                emit('checked-pool', gap=row['gap'], artifact=key, phase='pooled')
             except (desk.DeskError, sqlite3.OperationalError):
-                return  # Owner/STOP/write contention; another journal commit wakes the controller.
-            else:
-                with self.db:
-                    self.db.execute("UPDATE research SET phase='handed-off' WHERE id=?", (key,))
-                emit('handoff', gap=row['gap'], attempt=key, proof_of=bool(row['stage']))
+                return  # Leave the observation pending until the next journal wake.
+            except (evidence.EvidenceUnavailable, OSError, ValueError, subprocess.SubprocessError) as exc:
+                phase = 'rejected'
+                emit('checked-rejected', gap=row['gap'], problem=type(exc).__name__)
+            with self.db:
+                self.db.execute('UPDATE observation SET phase=? WHERE id=?', (phase, row['id']))
 
     def _project(self):
-        rows = self.db.execute("SELECT id,projected FROM research WHERE phase='handed-off'").fetchall()
-        for row in rows:
-            status = named_intent.project(self.work, row['id'])
-            if status is None:
-                continue
-            data = encode(status)
-            if row['projected'] != data:
-                with self.db:
-                    self.db.execute('UPDATE research SET projected=? WHERE id=?', (data, row['id']))
-                emit('desk', attempt=row['id'], **status)
-            if status['closed'] or status['state'] not in ('queued', 'requested', 'granted'):
-                with self.db:
-                    self.db.execute("UPDATE research SET phase='complete' WHERE id=?", (row['id'],))
+        changed = {}
+        for artifact in checked_pool.status(self.work)['artifacts']:
+            for attempt in artifact['attempts']:
+                key = artifact['key'], attempt['ordinal']
+                state = attempt['state'], attempt['closed'], attempt['lifecycle'], attempt['pr']
+                changed[key] = state
+                if self.pool_projection.get(key) != state:
+                    emit('desk', gap=artifact['gap'], artifact=key[0], ordinal=key[1],
+                         state=state[0], closed=state[1], lifecycle=state[2], pr=state[3])
+        self.pool_projection = changed
 
     def step(self):
-        source_current = feed.sync(self.db, self.collection)
         try:
             desk._guard_stop(self.work)
             stopped = False
         except desk._UpstreamStopped:
             stopped = True
+        source_current = feed.sync(
+            self.db, self.collection, observe=None if stopped else partial(checked_pool.observe, self.work))
         if stopped:
             self.cancel.set()
         elif self.cancel.is_set():
@@ -366,27 +376,26 @@ class Controller:
                 emit('github-backoff', retry_at=backoff or None)
         self._project()
         if source_current and not stopped:
-            pin = feed.setting(self.db, 'pin')
-            with self.db:
-                for gap, digest, stage in named_intent.checked_stages(self.work):
-                    if self.db.execute('SELECT 1 FROM board WHERE gap=?', (gap,)).fetchone():
-                        feed._offer(self.db, gap, 'checked', digest, pin, {'stage': str(stage)})
             self._fill()
-            self._handoff()
+            self._offer_checked()
+            pin = feed.setting(self.db, 'pin')
+            if pin != self.retired_pin and checked_pool.retire_accepted(self.work):
+                self.retired_pin = pin
         return 'current' if source_current and not stopped else 'held'
 
 
-def status(db):
+def status(db, work):
     counts = dict(db.execute('SELECT phase,count(*) FROM observation GROUP BY phase'))
-    rows = db.execute('''SELECT r.id,o.gap,r.stage IS NOT NULL AS proof_of,r.phase,r.projected
+    rows = db.execute('''SELECT r.id,o.gap,r.phase
         FROM research r JOIN observation o ON o.id=r.observation ORDER BY o.id DESC LIMIT 20''')
     return {'slots': SLOTS, 'active': db.execute("SELECT count(*) FROM research WHERE phase='model'").fetchone()[0],
             'pending': counts.get('new', 0), 'observations': counts,
+            'checked_pool': checked_pool.status(work),
+            'pool_enabled': checked_pool._active(work),
             'github_backoff': github_wait(db, time.time()),
             'cursor': feed.setting(db, 'cursor'), 'board_at': feed.setting(db, 'board_at'),
             'accepted_pin': feed.setting(db, 'pin'), 'attempts': [
-               {'id': r['id'], 'gap': r['gap'], 'proof_of': bool(r['proof_of']), 'phase': r['phase'],
-                'desk': json.loads(r['projected']) if r['projected'] else None} for r in rows]}
+               {'id': r['id'], 'gap': r['gap'], 'phase': r['phase']} for r in rows]}
 
 
 def watch(db, database, work, collection, directory):
@@ -399,19 +408,21 @@ def watch(db, database, work, collection, directory):
         try:
             for path in (collection, work / 'desk', directory):
                 wake.watch(path)
-            with ThreadPoolExecutor(max_workers=SLOTS) as executor:
+            gate = os.open(directory / checked_pool.GATE_NAME, os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(gate, 'rb') as gate_stream, ThreadPoolExecutor(max_workers=SLOTS) as executor:
                 controller = Controller(db, database, work, collection, attempts, executor, wake)
                 controller.recover()
-                sources = controller.step()
-                emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, **{
-                    key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
+                previous = None
                 while True:
+                    sources = controller.step()
+                    board = feed.setting(db, 'board')
+                    pool_ready = sources == 'current' and bool(board) and board == feed.setting(db, 'checked_board')
+                    if (sources, pool_ready) != previous:
+                        fcntl.flock(gate_stream, fcntl.LOCK_EX if pool_ready else fcntl.LOCK_UN)
+                        emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
+                             **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
+                        previous = sources, pool_ready
                     wake.wait(github_wait(db, time.time()) or None)
-                    next_state = controller.step()
-                    if next_state != sources:
-                        sources = next_state
-                        emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, **{
-                            key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
         finally:
             wake.close()
 
@@ -422,23 +433,33 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('watch')
     sub.add_parser('status')
-    ready = sub.add_parser('offer-checked', help='evaluate a retained pinned build using the existing proof-of gate')
+    finding = sub.add_parser('finding', help='read an exact independent research finding')
+    finding.add_argument('attempt')
+    ready = sub.add_parser('offer-checked', help='submit a retained pinned build for checked-pool verification')
     ready.add_argument('gap')
     ready.add_argument('stage', type=Path)
     args = parser.parse_args(argv)
     work = args.work.resolve()
     collection = work / COLLECTION.relative_to(desk.WORK)
-    directory = work / 'opportunity-events'
+    directory = work / named_intent.STATE_DIRECTORY
     database = directory / 'research.sqlite3'
     if not database.exists() and args.command != 'watch':
-        parser.error('opportunity watcher has no journal')
+        parser.error('proof recovery watcher has no journal')
     directory.mkdir(mode=0o700, exist_ok=True)
     with connect(database) as db:
         if args.command == 'watch':
             db.executescript(SCHEMA)
             watch(db, database, work, collection, directory)
         elif args.command == 'status':
-            print(encode(status(db)))
+            print(encode(status(db, work)))
+        elif args.command == 'finding':
+            row = db.execute("SELECT capsule,result FROM research WHERE id=? AND phase='finding'",
+                             (args.attempt,)).fetchone()
+            if row is None:
+                parser.error('no finding for this attempt')
+            capsule = json.loads(row['capsule'])
+            print(encode({'gap': capsule['gap'], 'accepted_pin': capsule['accepted_pin'],
+                          'statement_sha256': capsule['statement_sha256'], **json.loads(row['result'])}))
         else:
             if not named_intent.GAP.fullmatch(args.gap):
                 parser.error('invalid gap ID')
