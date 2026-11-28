@@ -442,7 +442,18 @@ Request isolated manual analysis only for a concrete question. Run `omp --config
 
 Run one independent service `pnp-upstream-policy`: `exec python3 -u upstream_policy.py watch`, readiness `^upstream policy ready$`, notification `^upstream policy review `. It samples public `join.txt`, the desk frontend, and the accepted Git pin in the trusted proof checkout every five minutes. It does not touch the desk scheduler or fetch Git itself. Repository coverage is `tools/pnp.sh`, `CONTRIBUTING.md`, `tools/check-lean.mjs`, and supported script/workflow files under `.github/` and `tools/bin`. It retains observed versions, not every intermediate deployment or commit. Website UI changes are advisory; an unavailable source is not treated as removed.
 
+On EC2, adopt the existing `pnp-ec2-policy.service` and one Main journal follower. Use `async: true`, `timeout: 0`, and `notify: '^upstream policy (review |source )'`:
+
+```sh
+exec journalctl --user --unit=pnp-ec2-policy.service --lines=0 --follow --no-pager --output=cat \
+  --grep='^upstream policy (review |source )'
+```
+
+After attaching the follower, run `python3 upstream_policy.py alerts` for the durable actionable backlog; deduplicate by exact ID if a version is in both outputs. The watch process also emits the backlog on startup. Baselines and frontend churn are retained but do not wake Main. Review source outage/recovery separately from policy decisions. Never route raw upstream text or advisory notices directly to proof leads.
+
 Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-action|adopted|escalated 'reason'`; `inbox --all` includes reviewed versions. Review admissions/leases, proof/checker, and publication/credit changes against the owning source. A baseline, heuristic triage label, alert, or review record never changes code, credentials, or authority. Resolve consequential differences before affected work; do not silently relax the coordinator's policy. If the watcher is stopped, `scan` takes a one-shot sample under the same lock.
+
+For an authoritative change that opens a new submission or proof-reuse route, stage and test the tooling, update dispatch or operator guidance when relevant, and tell Project Lead the exact upstream source, supported behavior, remaining restrictions, and any already-checked candidate or reusable example. Ask Lead to assess accepted-PR opportunities; do not create or publish work from an alert alone.
 
 ## Local maintenance
 
