@@ -26,3 +26,16 @@
 | **Frontier** | Retained public Git, board, or PR evidence used to find reusable methods. A snapshot is not desk state or an upstream verdict. |
 
 Use these role names in operator summaries and new guidance. Historic receipts, CLI names, and state fields keep their original spelling.
+
+## Note types
+
+| Term | What it carries | Decision it can inform |
+|---|---|---|
+| **Attempt carryover** | Same-gap draft, replay log, check state, or exact blocker from an earlier run. A reoffer brief links the retained record. | What to resume or avoid repeating after comparing the posted statement, mode, and pin. |
+| **Accepted-proof reference** | An exact accepted source anchor and the premise needed to transfer its method. | Whether to try that method at the current pin. Acceptance of the donor does not prove the new target. |
+| **Research finding** | Scoped evidence from a bounded study, its limits, and the next decision it could change. | Which concrete step to try or skip while the finding still matches the assignment and is actionable. Advice, not a proof or a Recovery conversion. |
+| **Blocker update** | What changed about a named missing premise, with evidence pinned to its source. | Whether an existing blocker still applies. It does not certify readiness. |
+| **PR feedback** | An upstream result or request tied to an exact PR head. | Whether verified, actionable feedback needs same-PR repair. A stale or unverified notice does not authorize edits. |
+| **Operational receipt** | An observed lifecycle or desk event tied to the exact run, revision, or request. | Status and audit by default. A receipt for one milestone does not establish a later one. |
+
+A brief can carry several note types. A reviewed card is a format, not a verification status. A checked artifact is exact bytes plus a successful trusted check, not a note. Measure note latency at the relevant decision: when the evidence became applicable, when it became visible to the worker, and whether it arrived before that decision.
