@@ -16,6 +16,14 @@ class EvidenceUnavailable(RuntimeError):
     """The bounded public observation was incomplete or invalid; retain unknown."""
 
 
+class EvidenceThrottled(EvidenceUnavailable):
+    """GitHub constrained the public corroboration lane; this is not a verdict."""
+
+    def __init__(self, retry_at):
+        self.retry_at = retry_at
+        super().__init__('public GitHub corroboration rate limited')
+
+
 _GAP = re.compile(r'L-([a-z0-9]{1,12})-([0-9]{3,9})')
 _STATUS = {'c': 'checked', 'j': 'conjecture', 'w': 'in_work', 'r': 'refuted',
            'b': 'blocked', 'x': 'retired'}  # Public site's data.js LETTER.
@@ -299,5 +307,9 @@ def pr_fault(number: int, head: str, blob: str, path: str, *, api=None) -> dict 
         if time.monotonic() >= deadline:
             raise inbox.ObservationError('public read budget elapsed')
         return dict(number=number, head=head, kind=_FAULT_CODES[code], ref=f'{job["html_url"]}#step:{step}:1')
-    except (*inbox.FAILED_READ, sources._PRFailure, hub._Invalid, RecursionError):
+    except sources._PRFailure as exc:
+        if exc.throttled:
+            raise EvidenceThrottled(exc.retry_at) from None
+        raise EvidenceUnavailable('public checker fault could not be corroborated') from None
+    except (*inbox.FAILED_READ, hub._Invalid, RecursionError):
         raise EvidenceUnavailable('public checker fault could not be corroborated') from None

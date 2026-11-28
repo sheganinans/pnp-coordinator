@@ -172,6 +172,7 @@ def sync(db, collection):
     """Advance the cursor in the same transaction as durable nominations."""
     cursor = setting(db, 'cursor')
     cursor = int(cursor) if cursor is not None else None
+    previous_retry = int(setting(db, 'github_retry_at') or 0)
     old_digest, old_attempt = setting(db, 'board'), setting(db, 'advisory_attempt')
     store = collection / 'main.git'
     with journal(collection) as source:
@@ -179,6 +180,8 @@ def sync(db, collection):
         accepted = get(source, 'accepted_tip')
         board = get(source, 'desk_board_source', {})
         advisory = get(source, 'advisory_source', {})
+        retry = advisory.get('retry_at')
+        retry = max(previous_retry, retry) if type(retry) is int else previous_retry
         digest = board.get('sha256')
         if not SHA.fullmatch(accepted or '') or not digest or board.get('status') != 'current':
             return False
@@ -186,7 +189,7 @@ def sync(db, collection):
         latest = source.execute('SELECT coalesce(max(seq),0) FROM item').fetchone()[0]
         if cursor is not None and latest < cursor:
             raise ValueError('retained observation journal moved backwards')
-        if (cursor, old_digest, old_attempt, setting(db, 'pin')) == (latest, digest, attempt, accepted):
+        if retry == previous_retry and (cursor, old_digest, old_attempt, setting(db, 'pin')) == (latest, digest, attempt, accepted):
             return True
         if cursor is None:
             # Seed recent donors without launching work from the historical backlog on activation.
@@ -221,6 +224,8 @@ def sync(db, collection):
         mark(db, 'cursor', str(latest))
         mark(db, 'pin', accepted)
         mark(db, 'advisory_attempt', attempt)
+        if retry > previous_retry:
+            mark(db, 'github_retry_at', str(retry))
     return True
 
 

@@ -15,6 +15,7 @@ import sqlite3
 import struct
 import subprocess
 from threading import Event
+import time
 
 import desk
 import named_intent
@@ -82,9 +83,12 @@ class Wake:
         except BlockingIOError:
             pass  # One pending byte already guarantees a wakeup.
 
-    def wait(self):
+    def wait(self, reset_at=None):
         while True:
-            for key, _ in self.select.select():
+            events = self.select.select(None if reset_at is None else max(0, reset_at - time.time()))
+            if not events:
+                return  # An actual provider-declared retry time, not a research polling interval.
+            for key, _ in events:
                 if key.fileobj == self.receive:
                     self.receive.recv(65536)
                     return
@@ -168,6 +172,15 @@ def key_for(capsule):
     return sha256(encode([capsule['gap'], capsule['statement_sha256'], capsule['evidence']]).encode()).hexdigest()
 
 
+def github_wait(db, now):
+    """None when eligible, 0 when waiting for a source observation, otherwise the provider's reset."""
+    reset_at = int(feed.setting(db, 'github_retry_at') or 0)
+    if reset_at > now:
+        return reset_at
+    attempt = feed.setting(db, 'advisory_attempt') or ''
+    return 0 if feed.setting(db, 'github_advisory_hold') == attempt else None
+
+
 class Controller:
     def __init__(self, db, database, work, collection, attempts, executor, wake):
         self.db, self.database, self.work, self.collection = db, database, work, collection
@@ -175,6 +188,7 @@ class Controller:
         self.active = {}
         self.reported = set()
         self.cancel = Event()
+        self.github_reported = None
 
     def recover(self):
         with self.db:
@@ -239,6 +253,14 @@ class Controller:
                 self.wake.unwatch(watch)
             try:
                 result = future.result()
+            except evidence.EvidenceThrottled as exc:
+                with self.db:
+                    if exc.retry_at and exc.retry_at > time.time():
+                        old = int(feed.setting(self.db, 'github_retry_at') or 0)
+                        feed.mark(self.db, 'github_retry_at', str(max(old, exc.retry_at)))
+                    else:
+                        feed.mark(self.db, 'github_advisory_hold', feed.setting(self.db, 'advisory_attempt') or '')
+                    self.db.execute("UPDATE observation SET phase='new' WHERE id=?", (value['id'],))
             except (worker.ResearchError, evidence.EvidenceUnavailable, named_intent.NotAdmissible,
                     OSError, ValueError, subprocess.SubprocessError, sqlite3.Error) as exc:
                 problem = getattr(exc, 'code', type(exc).__name__)
@@ -265,8 +287,10 @@ class Controller:
                 self.reported.discard(value)
 
     def _fill(self):
-        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new'
-            ORDER BY CASE kind WHEN 'checked' THEN 0 WHEN 'accepted-transfer' THEN 1 ELSE 2 END,id''').fetchall():
+        blocked = github_wait(self.db, time.time()) is not None
+        for row in self.db.execute('''SELECT * FROM observation WHERE phase='new' AND (NOT ? OR kind!='checker-fault')
+            ORDER BY CASE kind WHEN 'checked' THEN 0 WHEN 'accepted-transfer' THEN 1 ELSE 2 END,id''',
+            (blocked,)).fetchall():
             if len(self.active) >= SLOTS:
                 return
             if any(active[2] == row['gap'] for active in self.active.values()):
@@ -335,6 +359,11 @@ class Controller:
         elif self.cancel.is_set():
             self.cancel = Event()
         self._collect(source_current and not stopped)
+        backoff = github_wait(self.db, time.time())
+        if backoff != self.github_reported:
+            self.github_reported = backoff
+            if backoff is not None:
+                emit('github-backoff', retry_at=backoff or None)
         self._project()
         if source_current and not stopped:
             pin = feed.setting(self.db, 'pin')
@@ -353,6 +382,7 @@ def status(db):
         FROM research r JOIN observation o ON o.id=r.observation ORDER BY o.id DESC LIMIT 20''')
     return {'slots': SLOTS, 'active': db.execute("SELECT count(*) FROM research WHERE phase='model'").fetchone()[0],
             'pending': counts.get('new', 0), 'observations': counts,
+            'github_backoff': github_wait(db, time.time()),
             'cursor': feed.setting(db, 'cursor'), 'board_at': feed.setting(db, 'board_at'),
             'accepted_pin': feed.setting(db, 'pin'), 'attempts': [
                {'id': r['id'], 'gap': r['gap'], 'proof_of': bool(r['proof_of']), 'phase': r['phase'],
@@ -376,7 +406,7 @@ def watch(db, database, work, collection, directory):
                 emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, **{
                     key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
                 while True:
-                    wake.wait()
+                    wake.wait(github_wait(db, time.time()) or None)
                     next_state = controller.step()
                     if next_state != sources:
                         sources = next_state

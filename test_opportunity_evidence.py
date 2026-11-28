@@ -252,6 +252,14 @@ class PRFaultTest(unittest.TestCase):
                 self.assertIsNotNone(evidence.pr_fault(NUMBER, HEAD, BLOB, PATH))
                 logs.assert_called_once_with(LOG_ROUTE, log=True)
 
+    def test_throttle_preserves_the_provider_deadline_without_becoming_a_fault(self):
+        blocked = evidence.sources._PRFailure(retry_at=1234, throttled=True)
+        with patch.object(evidence.sources, '_pr_get', side_effect=blocked) as reads:
+            with self.assertRaises(evidence.EvidenceThrottled) as raised:
+                evidence.pr_fault(NUMBER, HEAD, BLOB, PATH)
+            self.assertEqual(raised.exception.retry_at, 1234)
+            reads.assert_called_once()
+
     def test_invalid_input_never_reaches_api(self):
         for args in ((True, HEAD, BLOB, PATH), (NUMBER, '0' * 40, BLOB, PATH),
                      (NUMBER, HEAD, BLOB, PATH + '?ref=main'), (NUMBER, HEAD, BLOB, PATH.replace('/L_', '/V_'))):

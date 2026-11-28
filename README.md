@@ -444,6 +444,8 @@ Request isolated manual analysis only for a concrete question. Run `omp --config
 
 On authorized EC2, adopt or start the one `pnp-ec2-opportunity.service` using `bash ops/ec2-workers.sh plan opportunity`. It owns **three concurrent research slots**, separate from the five leases and two checker slots. Each model job is its own native Omp session with a private transcript and no tools, MCP, plugins, or desk authority. The controller wakes on local source commits and worker completion, without a research polling interval or cooldown. Source coverage is still the passive collectors’ sampled GitHub and board coverage; it is not a webhook or a complete PR feed.
 
+GitHub throttling pauses only PR corroboration until its reported reset, or until a fresh advisory observation when no reset is supplied. The controller retains pending screenings and reports the hold once; accepted transfers, checked-stage routing, and desk work continue.
+
 Shortlist an open ordinary proof only against a new accepted donor or an exact public checker fault with an applicable donor. Board points and holder churn are not new proof evidence. Resolve the current versioned public Lean statement before research; confirm accepted donor bytes at the pinned Git ref. Pending or unlinked checker results are unknown. The worker may assess a reusable method or an independent test, never draft the exact unleased proof. An unchanged statement and materially identical evidence cannot launch a second model turn.
 
 Only the trusted controller queues a named request, in the sole desk ledger. A research recommendation can request an ordinary exact lease; the new lead gets advisory evidence only after the matching grant and statement. For a retained isolated pinned build of a prior ordinary assignment, the controller uses the same eligibility checks and `--proof-of` queue as `desk.py`. An operator may point it at a known build with `python3 opportunity_controller.py offer-checked GAP STAGE`. A proof-of grant carries the verified archive into that generation’s scratch directory only on an exact statement, mode, path and imports match. The lead submits the bytes through the existing checker and publisher. Never equate a queued intent, confirmed grant, checked candidate, or PR.
@@ -452,7 +454,7 @@ On resume run `python3 opportunity_controller.py status` and check the unit PID 
 
 ```sh
 exec journalctl --user -u pnp-ec2-opportunity.service --lines=0 --follow --no-pager -o cat \
-  --grep='^(opportunity (ready|source-hold|session|attention|handoff|handoff-rejected|desk) |pnp-ec2-opportunity\.service: Main process exited,)'
+  --grep='^(opportunity (ready|source-hold|github-backoff|session|attention|handoff|handoff-rejected|desk) |pnp-ec2-opportunity\.service: Main process exited,)'
 ```
 
 Use the same regex for `notify`. The redacted projection reports source cursor, accepted pin, occupied/capped slots and correlated desk/lifecycle phases. The journal includes `session` and `finished` for utilization; give Project Lead aggregate counts and exact public PR links, never transcripts or private records. Research state, evidence, and transcripts stay in `.workdir/opportunity-events/`. A restart retains the cursor and queued decisions; interrupted model invocations and uncertain desk operations are not replayed. Stop only the controller to suspend research; cancel only a positively unsent named intent via the existing desk command. Do not delete its journal or change live lease authority to roll back.

@@ -156,6 +156,14 @@ class EventIntake(unittest.TestCase):
         self.assertEqual([tuple(row) for row in self.db.execute('SELECT gap,pin FROM observation ORDER BY id')],
                          [('L-meta-1', pin), ('L-meta-3', pin)])
 
+    def test_retained_provider_reset_is_visible_without_a_new_pr_observation(self):
+        self.assertTrue(feed.sync(self.db, self.collection))
+        with journal(self.collection, write=True) as db:
+            put(db, 'advisory_source', {'retry_at': 1200})
+        self.assertTrue(feed.sync(self.db, self.collection))
+        self.assertEqual(controller.github_wait(self.db, 1199), 1200)
+        self.assertIsNone(controller.github_wait(self.db, 1200))
+
 
 class SlotDispatch(unittest.TestCase):
     def test_one_completion_refills_only_its_slot_without_waiting_for_other_jobs(self):
@@ -185,3 +193,32 @@ class SlotDispatch(unittest.TestCase):
                     ctl._fill()
                     self.assertEqual({active[2] for active in ctl.active.values()}, {'L-meta-2', 'L-meta-3', 'L-meta-4'})
                     self.assertEqual(len(set(ctl.active).intersection(before)), 2)
+
+    def test_throttled_checker_screen_is_retained_but_other_sources_keep_launching(self):
+        class Executor:
+            def submit(self, fn, *args):
+                return Future()
+
+        class NoModelWake:
+            def completed(self, future):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            path = work / 'research.sqlite3'
+            with controller.connect(path) as db, patch.object(controller.time, 'time', return_value=100):
+                db.executescript(controller.SCHEMA)
+                with db:
+                    feed._offer(db, 'L-meta-1', 'checker-fault', 'a', 'a' * 40, {})
+                ctl = controller.Controller(db, path, work, work, work, Executor(), NoModelWake())
+                with patch.object(ctl, 'viewing', return_value=True):
+                    ctl._fill()
+                    next(iter(ctl.active)).set_exception(controller.evidence.EvidenceThrottled(200))
+                    ctl._collect(True)
+                    with db:
+                        feed._offer(db, 'L-meta-2', 'accepted-transfer', 'b', 'a' * 40, {})
+                    ctl._fill()
+                    self.assertEqual({active[2] for active in ctl.active.values()}, {'L-meta-2'})
+                    self.assertEqual(db.execute('SELECT phase FROM observation WHERE id=1').fetchone()[0], 'new')
+                self.assertEqual(controller.github_wait(db, 199), 200)
+                self.assertIsNone(controller.github_wait(db, 200))
