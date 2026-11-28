@@ -118,6 +118,8 @@ Upstream [`check --allow-sorry`](https://github.com/open-goat/pequalnp-proofs/bl
 
 If an observed Lean limit warrants it, upstream permits `set_option <name> <number> in` directly above the declaration for `maxRecDepth`, `maxHeartbeats`, `synthInstance.maxSize`, or `synthInstance.maxHeartbeats`. These are optional and do not raise sandbox wall or memory budgets.
 
+Prefer a cheaper equivalent proof of the exact posted statement when a scoped diagnostic identifies repeated search, simplification, or replay. Consider a pinned lemma, a helper proved once, or a certificate shard with its rejoin. Weigh end-to-end time and memory against rewrite cost; do not default to profiling or duplicate builds. If no viable cheaper route remains, preserve the checked components and use the existing handoff. Cost informs route choice, not validity or eligibility: submit complete candidates promptly. The trusted wall budget is unchanged.
+
 ### Shared search tools
 
 Leads and their specialists may use the optional local tools from assigned scratch without asking Main. New briefs list `SAT_BIN` and `PROOF_TOOLS_BIN`; pass the paths and bounds to specialists. Main provisions the cache once, outside grant preparation, dispatch and the trusted checker. Never install packages per grant or modify a shared environment. If a tool is missing, continue without it.

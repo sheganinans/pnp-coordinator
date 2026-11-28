@@ -498,6 +498,11 @@ def brief(args):
             "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
             "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
             "the chance the next check will close the proof, not with tool use or time spent.",
+            "Prefer an equivalent proof that is cheaper to check. If a scoped diagnostic exposes avoidable "
+            "repeated search, simplification, or replay, try an applicable lemma, a small helper proved once, "
+            "or a certificate shard with its rejoin. Weigh whole-check time and memory against rewrite cost. "
+            "Do not profile by default or duplicate a full build. Cost alone is not evidence against the "
+            "statement or a reason to withhold a complete eligible candidate.",
             "Submit a complete candidate promptly. At closeout, give the first evidenced blocker and a concrete "
             "next check that changes a premise, or why none is viable. Keep the exact checked components and name "
             "the unclosed obligation; if kernel replay or rejoin is the blocker, prefer a small end-to-end check "
