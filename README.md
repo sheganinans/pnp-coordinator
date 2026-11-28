@@ -452,6 +452,8 @@ When the desk STOP guard or checked-pool projection cannot read SQLite because o
 
 Within `proof_shell`, `mktemp` can allocate temporary files under `$TMPDIR`. That directory is fresh for every call. Keep anything needed by a second call in the working directory (`/scratch/hypothesis`), which is the only scratch subtree retained.
 
+If present, `$PNP_MATHLIB_SOURCE` exposes the pinned `Mathlib.lean` and `Mathlib/` read-only, without the package checkout or Git metadata. This is optional for source inspection; compiled imports are unchanged.
+
 GitHub throttling pauses only PR corroboration until its reported reset, or until a fresh advisory observation when no reset is supplied. Holds apply to the authenticated transport that observed them, not an older anonymous source. The controller retains pending screenings and reports the hold once; accepted transfers, checked-stage routing, and desk work continue.
 
 Shortlist public open ordinary proofs against new accepted donor evidence, or an exact public checker fault with an applicable donor. Board weight, holder churn and an unlinked failure are not new proof evidence. Resolve the current public Lean statement and accepted donor bytes before launch. Workers can test reusable methods or independent examples; they do not draft an exact unleased proof. Unchanged statement and material evidence cannot launch a second model turn.

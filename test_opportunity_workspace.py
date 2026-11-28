@@ -180,8 +180,13 @@ class NativeSandbox(Checkout):
         test -z "$(git -C /accepted remote)"
         git -C /accepted show HEAD:lean/PEqualNP/Outside/Evidence.lean | grep -q 'accepted evidence'
         if printf invalid > /accepted/lean/Core.lean; then exit 10; fi
-        if touch /packages/mathlib/not-writable; then exit 11; fi
-        if touch /toolchain/not-writable; then exit 12; fi
+        if printf invalid > /packages/mathlib/not-writable; then exit 11; fi
+        if printf invalid > /toolchain/not-writable; then exit 12; fi
+        test -s "$PNP_MATHLIB_SOURCE/Mathlib.lean"
+        test -s "$PNP_MATHLIB_SOURCE/Mathlib/Data/Nat/Basic.lean"
+        test ! -e "$PNP_MATHLIB_SOURCE/.git"
+        test ! -e "$PNP_MATHLIB_SOURCE/lake-manifest.json"
+        if printf invalid > "$PNP_MATHLIB_SOURCE/Mathlib/not-writable"; then exit 13; fi
         python - <<'PY'
 import errno, socket, os
 assert 'GITHUB_TOKEN' not in os.environ and 'SSH_AUTH_SOCK' not in os.environ
@@ -194,7 +199,7 @@ for family in (socket.AF_UNIX, socket.AF_INET, socket.AF_VSOCK):
         raise AssertionError(family)
 PY
         d=$(mktemp -d "$TMPDIR/lean-check.XXXXXXXX")
-        printf 'import Mathlib\nexample : (2 : Nat) + 2 = 4 := by norm_num\n' > "$d/Hypothesis.lean"
+        printf 'import Mathlib.Data.Nat.Basic\nexample : (2 : Nat) + 2 = 4 := rfl\n' > "$d/Hypothesis.lean"
         (cd "$d" && lean -o Hypothesis.olean Hypothesis.lean)
         test -s "$d/Hypothesis.olean"
         cp "$d/Hypothesis.lean" .

@@ -9,6 +9,8 @@ Name an independent instance whose variables, hypotheses or method differ enough
 
 `proof_shell` already enforces the memory, task and wall-time bounds. For Lean, do not translate the memory cap into `ulimit -v` or `RLIMIT_AS`: this limits virtual address space and can prevent Lean from starting even with one thread. Rely on the existing 3 GiB no-swap cgroup; no extra memory or access is needed.
 
+If set, `$PNP_MATHLIB_SOURCE` contains read-only pinned `Mathlib.lean` and `Mathlib/` for source inspection. Use it only when needed; compiled imports do not depend on this path.
+
 The optional PR fault is advisory metadata only: it does not supply a proof or prove the rubric, cause, current head, eligibility, or readiness. Do not propose work on an original PR or authorize any action; the ordinary lease workflow decides whether to run a check.
 
 Return exactly one JSON object, no prose, fences, wrappers, or extra keys. All four values are strings:

@@ -183,6 +183,17 @@ def _runtime(work, tree):
     return toolchain, packages
 
 
+def _mathlib_source_mounts(package):
+    """Expose the pinned source, never the package checkout or its Git state."""
+    root = package / 'Mathlib.lean'
+    modules = package / 'Mathlib'
+    if not (root.is_file() and modules.is_dir() and root.resolve() == root and modules.resolve() == modules):
+        return []
+    return ['--ro-bind', root, '/mathlib-source/Mathlib.lean',
+            '--ro-bind', modules, '/mathlib-source/Mathlib',
+            '--setenv', 'PNP_MATHLIB_SOURCE', '/mathlib-source']
+
+
 def prepare(work: Path, pin: str, attempt: Path) -> None:
     """Freeze one accepted pin before starting the native research session."""
     work, attempt = _attempt(work, attempt)
@@ -318,6 +329,8 @@ def _sandbox(work, workspace, script, saved, seccomp):
         target = '/packages/' + name
         cmd += ['--ro-bind', path, target]
         lean_path.append(target)
+    # The compiled package path is <package>/.lake/build/lib/lean.
+    cmd += _mathlib_source_mounts(packages['mathlib'].parents[3])
     env['LEAN_PATH'] = ':'.join(lean_path)
     for name in TOOLS:
         path = _store_exe(shutil.which(name, path=SYSTEM_BIN) or '/missing-proof-command')
