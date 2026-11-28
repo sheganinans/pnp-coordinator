@@ -39,6 +39,7 @@ IN_EVENT = struct.Struct('iIII')
 IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE, IN_DELETE, IN_Q_OVERFLOW = (2, 8, 128, 256, 512, 16384)
 WATCH_FILES = {'frontier.sqlite3', 'state.sqlite3', 'research.sqlite3', 'opportunity-session.json'}
 SESSION = re.compile(r'[a-zA-Z0-9_.-]{1,100}')
+STOP_READ_BUSY = 'desk-stop-read-busy'
 
 
 def connect(path):
@@ -90,7 +91,7 @@ class Wake:
         while True:
             events = self.select.select(None if reset_at is None else max(0, reset_at - time.time()))
             if not events:
-                return  # An actual provider-declared retry time, not a research polling interval.
+                return  # A pending deadline, not a periodic research poll.
             for key, _ in events:
                 if key.fileobj == self.receive:
                     self.receive.recv(65536)
@@ -396,6 +397,13 @@ class Controller:
             stopped = False
         except desk._UpstreamStopped:
             stopped = True
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # No checked-pool offer, new study, or completion routing until
+            # the trusted STOP guard can run. Keep existing futures intact.
+            return STOP_READ_BUSY
         source_current = feed.sync(
             self.db, self.collection, observe=None if stopped else partial(checked_pool.observe, self.work))
         if stopped:
@@ -454,10 +462,14 @@ def watch(db, database, work, collection, directory):
                     pool_ready = sources == 'current' and bool(board) and board == feed.setting(db, 'checked_board')
                     if (sources, pool_ready) != previous:
                         fcntl.flock(gate_stream, fcntl.LOCK_EX if pool_ready else fcntl.LOCK_UN)
+                        problem = {'problem': STOP_READ_BUSY} if sources == STOP_READ_BUSY else {}
                         emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
-                             **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')})
+                             **{key: feed.setting(db, key) for key in ('cursor', 'board_at', 'pin')}, **problem)
                         previous = sources, pool_ready
                     due = [t for t in (github_wait(db, time.time()), nomination.next_expiry(db)) if t]
+                    if sources == STOP_READ_BUSY:
+                        # Releasing a SQLite read lock need not emit an inotify event.
+                        due.append(time.time() + 1)
                     wake.wait(min(due) if due else None)
         finally:
             wake.close()

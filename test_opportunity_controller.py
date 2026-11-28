@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from hashlib import sha1, sha256
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -244,6 +245,39 @@ class SlotDispatch(unittest.TestCase):
                     ctl._fill()
                     self.assertEqual({active[2] for active in ctl.active.values()}, {'L-meta-2', 'L-meta-3', 'L-meta-4'})
                     self.assertEqual(len(set(ctl.active).intersection(before)), 2)
+
+    def test_busy_desk_stop_read_keeps_work_pending_and_rechecks_the_latch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'desk').mkdir()
+            state = work / 'desk' / 'state.sqlite3'
+            path = work / 'research.sqlite3'
+            with journal(work, write=True):
+                pass
+            with controller.connect(path) as db, controller.connect(state) as writer:
+                db.executescript(controller.SCHEMA)
+                with db:
+                    feed._offer(db, 'L-meta-042', 'accepted-transfer', 'a', 'b' * 40, {})
+                    row = db.execute('SELECT * FROM observation').fetchone()
+                    db.execute("UPDATE observation SET phase='screening' WHERE id=?", (row['id'],))
+                ctl = controller.Controller(db, path, work, work, work, None, None)
+                future = Future()
+                ctl.active[future] = ('screening', row, row['gap'], None)
+
+                writer.execute(desk._STOP_TABLE)
+                writer.execute('BEGIN EXCLUSIVE')
+                connect = sqlite3.connect
+                with patch.object(sqlite3, 'connect', side_effect=lambda *a, **kw: connect(*a, **kw, timeout=0)):
+                    self.assertEqual(ctl.step(), 'desk-stop-read-busy')
+                self.assertIn(future, ctl.active)
+                self.assertFalse(ctl.cancel.is_set())
+                self.assertEqual(db.execute('SELECT phase FROM observation').fetchone()[0], 'screening')
+
+                writer.execute('INSERT INTO upstream_stop(id,sha) VALUES(1,?)', ('c' * 40,))
+                writer.commit()
+                self.assertEqual(ctl.step(), 'held')
+                self.assertTrue(ctl.cancel.is_set())
+                self.assertEqual(db.execute('SELECT count(*) FROM research').fetchone()[0], 0)
 
     def test_failed_statement_screen_reports_only_redacted_transport_facts(self):
         with tempfile.TemporaryDirectory() as tmp:
