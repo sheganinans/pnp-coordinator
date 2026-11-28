@@ -120,6 +120,8 @@ If an observed Lean limit warrants it, upstream permits `set_option <name> <numb
 
 Prefer a cheaper equivalent proof of the exact posted statement when a scoped diagnostic identifies repeated search, simplification, or replay. Consider a pinned lemma, a helper proved once, or a certificate shard with its rejoin. Weigh end-to-end time and memory against rewrite cost; do not default to profiling or duplicate builds. If no viable cheaper route remains, preserve the checked components and use the existing handoff. Cost informs route choice, not validity or eligibility: submit complete candidates promptly. The trusted wall budget is unchanged.
 
+When an exploratory run is likely to hit its limit, use the smallest representative case that exercises the same bottleneck. Set a short bound and a result that changes the next decision: a helper checks, a shard checks and rejoins, or a useful counterexample appears. If the check misses that checkpoint, change the premise or method rather than repeating the full case. A small pass does not establish full-case correctness or runtime. This diagnostic is optional; submit complete candidates promptly.
+
 ### Shared search tools
 
 Leads and their specialists may use the optional local tools from assigned scratch without asking Main. New briefs list `SAT_BIN` and `PROOF_TOOLS_BIN`; pass the paths and bounds to specialists. Main provisions the cache once, outside grant preparation, dispatch and the trusted checker. Never install packages per grant or modify a shared environment. If a tool is missing, continue without it.
