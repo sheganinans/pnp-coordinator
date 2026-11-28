@@ -17,7 +17,8 @@ _SITE = 'https://pequalnp.com'
 _JOIN = _SITE + '/join.txt'
 _DESK = _SITE + '/desk'
 _ASSET = re.compile(rb'\bsrc=[\'"]/?(assets/[0-9a-f]{8,64}/js/desk\.js)[\'"]')
-_GIT_FILES = ('tools/pnp.sh', 'CONTRIBUTING.md', 'tools/check-lean.mjs')
+_CHECKER_MEMORY = 'tools/check-lean-memory.mjs'
+_GIT_FILES = ('tools/pnp.sh', 'CONTRIBUTING.md', 'tools/check-lean.mjs', _CHECKER_MEMORY)
 _GIT_DIRS = ('.github/workflows', '.github/scripts', 'tools/bin')
 _MAX = 512 * 1024
 _INTERVAL = 300
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS policy_scan (
 _CATEGORIES = {
     'admission/leases': r'lease|desk|\b(next|beat|release|hold|held|capacity|cooldown|throttl\w*|stop)\b',
     'proof/checker': r'check\w*|lean|\b(proof|kernel|axiom|format|import|refut\w*|cut|reduction)\b',
+    'checker/resources': (r'\b(?:memory|swap|cgroup|oom(?:_kill)?|sccache|resource limits?|timeout(?:-minutes)?|'
+                          r'wall[ -]clock)\b|\bmemory(?:[._]\w+|Max|High|SwapMax|Accounting)\b'),
     'publication/credit': r'submit\w*|\b(points?|credit|pr|push|pull request|merg\w*|award\w*)\b',
 }
 _DISPOSITIONS = ('baseline', 'no-action', 'adopted', 'escalated')
@@ -91,6 +94,8 @@ def _git_snapshot(root):
 def _classify(source, old, new):
     if source == 'website:desk-ui':
         return ['website-advisory']
+    if source in ('git:' + _CHECKER_MEMORY, 'git:.github/scripts/memory-watch.sh'):
+        return ['proof/checker', 'checker/resources']
     if old is None or new is None:
         if source in ('website:join', 'git:tools/pnp.sh', 'git:CONTRIBUTING.md'):
             return list(_CATEGORIES)

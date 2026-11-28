@@ -24,13 +24,20 @@ class PolicyVersions(unittest.TestCase):
             body = b'Keep the lease through submission.\n'
             git('init', '-q', '--object-format=sha1', '--template=')
             blob = git('hash-object', '-w', '--stdin', data=body)
-            tree = git('mktree', data=b'100644 blob ' + blob + b'\tCONTRIBUTING.md\n')
+            helper_path = 'tools/check-lean-memory.mjs'
+            helper_body = b'export const oomEvent = "oom_kill";\n'
+            helper_blob = git('hash-object', '-w', '--stdin', data=helper_body)
+            tools = git('mktree', data=b'100644 blob ' + helper_blob + b'\tcheck-lean-memory.mjs\n')
+            tree = git('mktree', data=b'100644 blob ' + blob + b'\tCONTRIBUTING.md\n'
+                       b'040000 tree ' + tools + b'\ttools\n')
             pin = git('-c', 'user.name=Policy Fixture', '-c', 'user.email=fixture@example.invalid',
                       'commit-tree', tree.decode(), '-m', 'Accepted rules').decode()
             git('update-ref', 'refs/remotes/upstream/main', pin)
             (repo / 'CONTRIBUTING.md').write_text('Untrusted working copy.')
-            self.assertEqual(policy._git_snapshot(work / 'frontier'),
-                             (pin, {'git:CONTRIBUTING.md': (f'{pin}:CONTRIBUTING.md', body)}))
+            self.assertEqual(policy._git_snapshot(work / 'frontier'), (pin, {
+                'git:CONTRIBUTING.md': (f'{pin}:CONTRIBUTING.md', body),
+                'git:' + helper_path: (f'{pin}:{helper_path}', helper_body),
+            }))
 
     def test_changes_and_removals_survive_unavailable_sources_and_review(self):
         scratch = frontier.WORK / 'verify'
@@ -42,9 +49,13 @@ class PolicyVersions(unittest.TestCase):
             changed = b'JOIN THE ATTACK\nRenew the lease just before submitting.\n'
             helper = 'git:tools/pnp.sh'
             workflow = 'git:.github/workflows/verify.yml'
+            memory = 'git:tools/check-lean-memory.mjs'
             pa, pb = 'a' * 40, 'b' * 40
-            git_first = (pa, {helper: (pa + ':tools/pnp.sh', b'echo take a lease')})
-            git_next = (pb, {workflow: (pb + ':.github/workflows/verify.yml', b'name: Verify')})
+            git_first = (pa, {helper: (pa + ':tools/pnp.sh', b'echo take a lease'),
+                              workflow: (pa + ':.github/workflows/verify.yml', b'    timeout-minutes: 12\n'),
+                              memory: (pa + ':tools/check-lean-memory.mjs', b'export const mode = 1;\n')})
+            git_next = (pb, {workflow: (pb + ':.github/workflows/verify.yml', b'    timeout-minutes: 15\n'),
+                             memory: (pb + ':tools/check-lean-memory.mjs', b'export const mode = 2;\n')})
 
             def scan(join, git):
                 with (patch.object(policy, '_site_bytes', side_effect=OSError('offline')) if join is None
@@ -71,7 +82,10 @@ class PolicyVersions(unittest.TestCase):
             now += 60
             changes = {row['source']: row for row in scan(changed, git_next)}
             self.assertEqual(changes[helper]['change'], 'removed')
-            self.assertEqual(changes[workflow]['change'], 'added')
+            self.assertEqual(changes[workflow]['change'], 'changed')
+            self.assertIn('checker/resources', changes[workflow]['categories'])
+            self.assertIn('checker/resources', changes[memory]['categories'])
+            self.assertIn('+export const mode = 2;', cli('diff', str(changes[memory]['id'])))
             self.assertIn('admission/leases', changes['website:join']['categories'])
             self.assertIn('publication/credit', changes['website:join']['categories'])
             self.assertIn('-echo take a lease', cli('diff', str(changes[helper]['id'])))
