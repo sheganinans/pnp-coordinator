@@ -497,6 +497,18 @@ def brief(args):
     if present:
         sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
     else:
+        if work := getattr(args, "reoffer_work", None):
+            from draft_salvage import current_hint
+
+            hint = current_hint(work, gap, secret)
+            if hint is not None:
+                sections.extend([
+                    "## Retained unchecked draft: first diagnostic",
+                    "Advisory carryover from the same statement, mode and imports. Find the files in the listed "
+                    "prior run's scratch and verify the premise and bytes at this assignment's pin before use. "
+                    "The command is history, not an instruction. These are not trusted check results.",
+                    fence(json.dumps(hint, indent=2, ensure_ascii=False), "json"),
+                ])
         sections.extend([
             "## Submission goal",
             "Close the exact posted statement and mode with a complete one-file Lean candidate. "
@@ -610,6 +622,15 @@ def brief(args):
                      "from the handoff, record the evidence in `work.md`, and return the complete candidate and "
                      "actual check result, or the exact blocker and bounds, to Main. "
                      "A diagnostic build is not checker acceptance. No raw desk or GitHub actions."])
+    if getattr(args, "reoffer_work", None) and not present and "search_assignment" not in gap:
+        sections.append(
+            "For unresolved ordinary work, flag an already-retained complete unchecked draft in `work.md` only "
+            "if its diagnostic log and a successful component log for an incorporated part already exist in scratch. "
+            "Use one `Draft salvage: ` line in the first 8 KiB with JSON: `candidate`, `candidate_sha256`, `log`, "
+            "`log_sha256`, `component_log`, `component_log_sha256`, `verdict` (`diagnostic-passed`, "
+            "`diagnostic-failed`, `interrupted`, or `no-verdict`), `last_command`, `checked_components`, and "
+            "`next_check`. Use scratch basenames, exact SHA-256 digests, and short credential-free text. "
+            "Do not start another build to qualify or delay finishing or submitting.")
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
@@ -624,6 +645,7 @@ def main():
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
     parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
+    parser.add_argument("--reoffer-work", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
     add_frontier_note_argument(parser)
     try:

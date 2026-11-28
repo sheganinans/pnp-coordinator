@@ -10,12 +10,14 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import tempfile
 from threading import Barrier, Event
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
+import brief
 import desk
 import lifecycle
 from lifecycle_runner import Runner, publisher
@@ -682,6 +684,74 @@ class Lifecycle(unittest.TestCase):
         inventory = lifecycle.inventory(self.work, now=self.now)
         self.assertEqual([(row["run"], row["release"]) for row in inventory],
                          [(str(new_run), "queued"), (str(run), "confirmed")])
+
+    def test_reoffer_brief_surfaces_bound_draft_before_first_diagnostic(self):
+        prior, _, run, cap = self.issue()
+        files = {
+            "proof.lean": SOURCE,
+            "full-build.log": b"diagnostic fixture interrupted before a final verdict\n",
+            "semantic-build.log": b"fixture component build passed\n",
+        }
+        for name, data in files.items():
+            (run / "scratch" / name).write_bytes(data)
+        note = {
+            "candidate": "proof.lean", "candidate_sha256": sha256(files["proof.lean"]).hexdigest(),
+            "log": "full-build.log", "log_sha256": sha256(files["full-build.log"]).hexdigest(),
+            "verdict": "interrupted", "last_command": "lake build +Outside.Fixture",
+            "component_log": "semantic-build.log",
+            "component_log_sha256": sha256(files["semantic-build.log"]).hexdigest(),
+            "checked_components": "The fixture's standalone helper built.",
+            "next_check": "Check the helper's remaining hypothesis before replaying the whole draft.",
+        }
+        (run / "work.md").write_text("# Fixture carryover\n\nDraft salvage: " + json.dumps(note) + "\n")
+        self.finish(cap)
+        reply = desk.Reply(200, None, json.dumps({"released": GAP, "reason": "missing_lemma"}).encode())
+        self.assertEqual(self.dispatch("release", lambda *_: reply, reason="missing_lemma", program=None),
+                         (0, "released"))
+        current, raw = self.grant(2)
+        receipt = json.loads(raw)
+        receipt_path = self.work / "reoffer.json"
+        checkout = self.work / "proofs"
+        subprocess.run(["git", "init", "-q", "--object-format=sha1", checkout], check=True)
+        subprocess.run(["git", "-C", checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "empty pin", "--allow-empty"], check=True)
+        args = Namespace(checkout=checkout, ref="HEAD", receipt=receipt_path, reoffer_work=self.work,
+                         evidence=None, frontier_note=())
+
+        def render(**changes):
+            receipt_path.write_text(json.dumps({**receipt, "gap": {**receipt["gap"], **changes}}))
+            return brief.brief(args)
+
+        title = "## Retained unchecked draft: first diagnostic"
+        first = render()
+        self.assertLess(first.index(title), first.index("## Submission goal"))
+        for value in (BASE, note["candidate_sha256"], note["log_sha256"], note["component_log_sha256"],
+                      note["next_check"], "interrupted"):
+            self.assertIn(value, first)
+        self.assertNotIn(files["full-build.log"].decode().strip(), first)
+
+        for changes in ({"statement": "False"}, {"kind": "refute"}, {"imports": ["PEqualNP.Defs"]}):
+            with self.subTest(changes=changes):
+                self.assertNotIn(title, render(**changes))
+        for name, data in files.items():
+            with self.subTest(stale_or_missing=name):
+                path = run / "scratch" / name
+                path.write_bytes(data + b"changed\n")
+                self.assertNotIn(title, render())
+                path.unlink()
+                self.assertNotIn(title, render())
+                path.write_bytes(data)
+        with desk._local_writer(self.work) as db:
+            db.execute("CREATE TABLE opportunity_intent(granted_lease TEXT, stage TEXT)")
+            db.execute("INSERT INTO opportunity_intent VALUES(?,?)", (current, "retained checked stage"))
+        self.assertNotIn(title, render())
+        with desk._local_writer(self.work) as db:
+            db.execute("DELETE FROM opportunity_intent")
+        for phase, ready, pr in (("ready", "{}", None), ("submitted", None, 123)):
+            with self.subTest(phase=phase):
+                with desk._local_writer(self.work) as db:
+                    db.execute("UPDATE lead_job SET phase=?,ready=?,pr=? WHERE lease=?", (phase, ready, pr, prior))
+                self.assertNotIn(title, render())
 
     def test_beat_loss_clears_queue_but_keeps_terminal_evidence(self):
         lease, _, _, cap = self.issue()

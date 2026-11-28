@@ -123,7 +123,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
               env={**os.environ, 'PNP_TREE': str(tree)}, check=True, timeout=remaining())
         (run / 'scratch').mkdir()
         command = [sys.executable, ROOT / 'brief.py', '--checkout', base, '--ref', ref, '--receipt', receipt_path,
-                   '--declaration-cache', work / 'brief-declarations.sqlite3']
+                   '--declaration-cache', work / 'brief-declarations.sqlite3', '--reoffer-work', work]
         if evidence is not None:
             command.extend(['--evidence', evidence])
         for note_id in frontier_notes:
