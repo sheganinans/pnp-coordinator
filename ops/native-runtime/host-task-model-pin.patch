@@ -413,7 +413,19 @@
  		const mode = cfgTtsrJudge.get(this.settings);
  		if (mode === "off" || (mode === "auto" && !hasNativeJudge(this.settings, this.#modelRegistry, this.model)))
  			return undefined;
-@@ -12502,6 +12504,7 @@
+@@ -9991,7 +9993,10 @@
+ 			}
+ 
+ 			// Validate API key; a provider without one walks the retry fallback chain first.
+-			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
++			const hostPin = this.#evalToolSession?.hostTaskModelPin;
++			const apiKey = await logger.time("prompt:apiKey", () =>
++				hostPin ? this.agent.getApiKey?.(model) : this.#modelRegistry.getApiKey(model, this.sessionId),
++			);
+ 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
+ 				if (setupAbort.signal.aborted) return false;
+ 				throw new PromptPreflightError(
+@@ -12502,6 +12507,7 @@
  		customSystemPrompt?: string,
  		signal?: AbortSignal,
  	): Promise<string | null> {

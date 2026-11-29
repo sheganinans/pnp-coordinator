@@ -265,10 +265,6 @@ async function smoke(python: string) {
   }
 
   try {
-    models.registerProvider(oss.provider, { api: oss.api, baseUrl: oss.baseUrl, apiKey: ossKey,
-      models: [{ ...metadata, id: oss.id, name: oss.id }],
-      stream() { return forbid('pinned worker bypassed its host-scoped transport'); },
-    });
     models.registerProvider(sol.provider, { api: sol.api, baseUrl: sol.baseUrl, apiKey: solKey,
       models: [{ ...metadata, id: sol.id, name: sol.id, preferWebsockets: false }],
       stream(model, context, options) {
@@ -281,6 +277,7 @@ async function smoke(python: string) {
     const ossModel = models.find(oss.provider, oss.id);
     const solModel = models.find(sol.provider, sol.id);
     require(ossModel && solModel, 'synthetic catalog is missing the exact SDK models');
+    require(!models.hasConfiguredAuth(ossModel), 'fixture must not register ambient Cerebras credentials');
     const { session } = await createAgentSession({
       cwd, agentDir: profile, settings, authStorage: auth, modelRegistry: models,
       sessionManager: SessionManager.inMemory(cwd), model: solModel, thinkingLevel: 'high',
