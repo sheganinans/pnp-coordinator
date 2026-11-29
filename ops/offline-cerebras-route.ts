@@ -11,7 +11,10 @@ const supported: Record<string, true> = {
   tools: true, tool_choice: true, parallel_tool_calls: true, presence_penalty: true, frequency_penalty: true,
 };
 
-type Limits = { calls: number; requestBytes: number; outputTokens: number; wallMs: number };
+type Limits = {
+  calls: number; requestBytes: number; requestBytesPerCall: number;
+  outputTokens: number; outputTokensPerCall: number; wallMs: number;
+};
 
 // Call only from the host broker. The socket, never the credential or host
 // network, is mounted in the Worker. No configuration or env var gets the key.
@@ -71,9 +74,12 @@ const fail = (status: number, error: string) => Response.json({ error }, { statu
 // defaults. Byte limit is cumulative accepted UTF-8 request bytes, not a claim
 // about provider-side tokenization or hidden prompt overhead.
 export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fetch = fetch) {
-  if (![limits.calls, limits.requestBytes, limits.outputTokens, limits.wallMs].every(
+  if (![limits.calls, limits.requestBytes, limits.requestBytesPerCall,
+    limits.outputTokens, limits.outputTokensPerCall, limits.wallMs].every(
     n => Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647,
-  )) throw new Error('explicit positive safe-integer benchmark limits required');
+  ) || limits.requestBytesPerCall > limits.requestBytes || limits.outputTokensPerCall > limits.outputTokens) {
+    throw new Error('explicit positive safe-integer benchmark limits required');
+  }
   const stop = AbortSignal.timeout(limits.wallMs);
   let calls = 0, requestBytes = 0, outputTokens = 0;
   return async (request: Request): Promise<Response> => {
@@ -88,7 +94,7 @@ export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fe
       return fail(415, 'expected JSON');
     }
     let decoded;
-    try { decoded = await readBounded(request, limits.requestBytes - requestBytes); }
+    try { decoded = await readBounded(request, Math.min(limits.requestBytesPerCall, limits.requestBytes - requestBytes)); }
     catch { return fail(400, 'invalid or oversize JSON'); }
     const { body, bytes } = decoded;
     if (!body || Object.keys(body).some(field => !Object.hasOwn(supported, field)) ||
@@ -106,7 +112,8 @@ export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fe
     // Reservation is synchronous and happens before the external request. A
     // provider failure, disconnect, or ambiguous response does not refund it.
     if (stop.aborted) return fail(408, 'arm deadline');
-    if (calls >= limits.calls || requestBytes + bytes > limits.requestBytes || outputTokens + output > limits.outputTokens) {
+    if (calls >= limits.calls || requestBytes + bytes > limits.requestBytes ||
+      output > limits.outputTokensPerCall || outputTokens + output > limits.outputTokens) {
       return fail(429, 'arm budget exhausted');
     }
     calls++;

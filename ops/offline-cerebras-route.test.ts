@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { cerebrasEndpoint, cerebrasHighHandler, readDesignatedCredential, workerCerebrasFetch } from './offline-cerebras-route';
 
 const fakeKey = 'local-test-not-a-credential';
-const limits = { calls: 1, requestBytes: 2048, outputTokens: 128, wallMs: 4000 };
+const limits = { calls: 1, requestBytes: 4096, requestBytesPerCall: 2048,
+  outputTokens: 128, outputTokensPerCall: 128, wallMs: 4000 };
 const body = { model: 'gpt-oss-120b', reasoning_effort: 'high', stream: true,
   messages: [{ role: 'user', content: 'Fixture' }], max_completion_tokens: 128 };
 const request = (payload: object, endpoint = cerebrasEndpoint) => new Request(endpoint, {
@@ -73,6 +74,8 @@ test('oversize, model changes, native tools and ambiguous attempts cannot expand
   expect((await handler(request({ ...body, messages: ['x'.repeat(2048)] }))).status).toBe(400);
   expect((await handler(request({ ...body, max_tokens: 128 }))).status).toBe(400);
   expect((await handler(request({ ...body, max_completion_tokens: 129 }))).status).toBe(429);
+  const limitByCall = cerebrasHighHandler(fakeKey, { ...limits, outputTokens: 256 }, failedUpstream);
+  expect((await limitByCall(request({ ...body, max_completion_tokens: 129 }))).status).toBe(429);
   expect(attempts).toBe(0);
   const results = await Promise.all([handler(request(body)), handler(request(body))]);
   expect(results.map(r => r.status).sort()).toEqual([429, 502]);
