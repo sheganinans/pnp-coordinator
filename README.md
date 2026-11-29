@@ -10,6 +10,7 @@
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Adopt the live scheduler or replace it only after confirming the old process is gone and reconciling interrupted requests. Before arming, identify every held lease and actual lead; reconcile unknown ownership, ambiguous launches and expired grants. To prepare or dispatch a known live grant under native Main while pausing intake, set `desk.py drain`, verify and arm under the drain, then confirm its exact receipt before `desk.py undrain`. `disarm` still permits releases and renewals but blocks new automatic preparation and publication. A full owner pause requires stopping the scheduler, lifecycle runner and preparation sweep and reconciling interrupted requests. The ledger saying `authorized` is not new permission to start or arm.
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
    Adopt the [own-PR observer and journal follower](#github-feedback-on-our-pull-requests). On resume, triage pending IDs even if no alert arrived. Reconcile actual feedback jobs and delegate anything requiring action.
+   Adopt the [operational alert followers](#operational-alerts) with the latest reconciled desk journal cursor.
    Adopt the [local dispatch sweep](#local-dispatch-sweep) separately. Run `python3 dispatch_sweep.py status` to recover ready runs and held-lease exceptions, and compare against actual omp jobs. In the [native live terminal](#native-live-terminal), the host owns dispatch and no waiter is needed. In a stock Main session, adopt or arm its one `wait-ready` fallback while intake is armed.
 4. Look up archived evidence only when it can answer a concrete question. `frontier.py status` reports retained checkpoints, not live upstream freshness. `frontier.py structure GAP --pin SHA` and `history GAP` query the archive; use the fresh accepted Git pin for current proof work.
 
@@ -431,6 +432,20 @@ Inspect stored data on demand. Partial or stale observations do not establish an
 Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
+
+## Operational alerts
+
+Run one `pnp-ec2-upstream-status.service` (`bash ops/ec2-workers.sh plan upstream-status`). It reads the public [status feed](https://pequalnp.com/status.json) once per minute and retains the observed desk/checker outage state. Only fresh operational evidence clears an outage; a missing or stale feed is reported separately. The feed is advisory and never changes the desk retry policy, publishes proofs, or pauses intake. Follow its journal in Main with `--grep='^upstream status '` and the same notify expression.
+
+For the live desk journal, adopt one Main bash follower. Resume from the last reconciled cursor, or capture the current cursor after reconciling the current desk state. Use `async: true`, `timeout: 0`, and `notify: '^desk alert '`. Source this helper in Omp's bash tool so it can verify native jobs with `proc://`:
+
+```sh
+set -o pipefail
+source ops/desk-alert-follow.sh
+desk_alert_follow "$CURSOR"
+```
+
+The follower checks the exact lease generation and suppresses historical expiry replay. It forwards risk or expiry for a currently running native Worker or a locally checked, unpublished revision. Renewal risk is not confirmed loss. Ordinary intake HTTP 503s alert on the first and at most once per two minutes while continuing; raw journal and ledger records are unchanged. Release, renewal, named or hard request errors, no-reply incidents, STOP, and scheduler faults are never grouped into ordinary 503s.
 
 ## Upstream policy review
 

@@ -11,6 +11,7 @@ workers=(
     'lifecycle lifecycle_runner.py run'
     'repair repair_inbox.py watch'
     'policy upstream_policy.py watch'
+    'upstream-status ops_alerts.py status-watch'
     'prune prune_runs.py watch'
     'frontier frontier_collector.py watch'
     'desk-observe desk_observer.py watch-desk'
