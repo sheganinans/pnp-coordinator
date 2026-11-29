@@ -28,6 +28,10 @@ Use `python3 /usr/local/lib/pnp-coordination/coord_mail.py ops` for the durable 
 
 Send Project Lead material findings proactively: pinned evidence, what was checked, limits, and the smallest next action. Send one message per changed premise, reusable result, discriminating check, or repeatable routing failure. Route applicable findings to the exact active leads without delaying dispatch.
 
+Proof Ops proactively reports actionable upstream desk, checker, and tooling defects in the project's [GitHub Discussions](https://github.com/open-goat/pequalnp-proofs/discussions), the feedback channel named in [the participant rules](https://pequalnp.com/join.txt). Internal escalation is not a substitute. Search for an existing thread; add new evidence there or open one report per distinct issue. Post text only: include the public version or pin, UTC window, expected versus observed behavior, impact, and the smallest safe reproduction or redacted evidence. Distinguish observations from hypotheses. Never post lease receipts or IDs, credentials, private logs or transcripts, or proof drafts. Check for the exact post before retrying an uncertain write.
+
+Keep the public thread link in the incident record. Follow up with material new evidence and route actionable maintainer or bot replies to the affected owner; escalate blockers to Project Lead and close the loop upstream when resolved. A bot reply is not desk authority or permission to replay a request. Report shared defects constructively and avoid duplicate nudges. Keep this responsibility with Proof Ops, not proof briefs or proof workers.
+
 ## Resume and desk decisions
 
 EC2 `pnp-live` is the current sole owner. Use the [resume checklist](../README.md#resume-after-compaction) and [EC2 worker recovery](../README.md#ec2-worker-recovery). An [isolated standby](../README.md#ec2-standby-terminal) has no live authority; never infer a handoff from local activation or copy live state to rehearse.
