@@ -490,17 +490,17 @@ def brief(args):
     else:
         sections.extend([
             "## Submission goal",
-            "Close the exact posted statement and mode with a complete one-file Lean candidate. "
-            "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
-            "input or bound before formalizing. Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "Use the first read to choose a credible Lean route, not to grade the assignment. Work that route "
+            "directly on the exact posted statement and mode. If a specific uncertainty could change the choice, "
+            "use the cheapest check that can resolve it; SAT and other diagnostics are optional. Keep reusable "
+            "helpers in the assigned file, not in unleased PRs.",
             "On a reoffer, reuse evidence already in hand only where the exact statement, mode and assumptions "
             "match. A fresh lease alone does not justify resuming a stalled route. Continue only with a materially "
             "changed premise or a distinct, feasible next step. Do not rerun old exploratory code by default or "
             "wait for missing history. If no viable route remains, close out promptly. Submit a complete matching "
             "candidate through the normal pinned check.",
-            "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
-            "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
-            "the chance the next check will close the proof, not with tool use or time spent.",
+            "Use a partial result only to advance a named remaining proof obligation. Leased points can justify "
+            "deeper work on a credible route, not waiting, repeating failed searches, or lowering the proof standard.",
             "Submit a complete candidate promptly. If no concrete route remains, finish with the honest desk "
             "reason and exact blocker before nonessential work. Record what was checked and its limits; a "
             "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
@@ -578,7 +578,7 @@ def brief(args):
             ])
         sections.extend([
             "## Optional local search tools",
-            "Use search only when it can resolve a specific blocker on a viable proof route; it is not a required step.",
+            "Use a solver only when its result could change a concrete proof decision.",
             "Leads and specialists may use these shared tools from scratch without asking Main. "
             "Pass the relevant path and scratch limits to any specialist who needs them. "
             "Do not modify these installations or wait for a missing tool.",
