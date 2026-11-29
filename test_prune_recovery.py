@@ -186,30 +186,21 @@ class PruneRecovery(unittest.TestCase):
                     later = now + prune_runs.RETENTION + 1
                     boundary = prune_runs._initialize(work, later)
                     self.assertEqual(boundary, now - prune_runs.RETENTION)
-                    psi = work / 'psi'
-                    psi.mkdir()
-                    (psi / 'io').write_text('full avg10=77.68 avg60=0.00 avg300=0.00 total=1\n')
-                    (psi / 'memory').write_text('full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
-                    with patch.object(prune_runs.prune_backlog, '_pressure_clear', side_effect=AssertionError):
-                        prune_runs._routine(work, later, boundary, 1, True)
+                    prune_runs._routine(work, later, boundary, 1, True)
                     self.assertFalse(tree('active').exists())
-                    self.assertFalse(prune_runs._backlog_chunk(work, later, True, psi))
                     self.assertTrue(tree('hidden').exists() and tree('changed').exists())
 
-                    # Missing PSI also defers old copies. Low pressure admits exactly one.
-                    (psi / 'io').unlink()
-                    self.assertFalse(prune_runs._backlog_chunk(work, later, True, psi))
-                    (psi / 'io').write_text('full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
-                    self.assertTrue(prune_runs._backlog_chunk(work, later, True, psi))
+                    # The historical pass advances one old tree at a time without pressure inputs.
+                    self.assertTrue(prune_runs._backlog_chunk(work, later, True))
                     self.assertFalse(tree('hidden').exists())
                     self.assertTrue(tree('changed').exists())
                     self.assertTrue(tree('fresh').exists())
                     self.assertEqual(prune_runs._initialize(work, later + 1), boundary)
                     # Dirty/unknown historical trees also consume one inspection, not the entire chunk.
-                    self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True, psi))
+                    self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True))
                     self.assertTrue(tree('fresh').exists())
                     for _ in cases:
-                        self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True, psi))
+                        self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True))
                         if not tree('fresh').exists():
                             break
                     self.assertFalse(tree('fresh').exists())

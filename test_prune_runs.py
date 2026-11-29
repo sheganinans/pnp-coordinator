@@ -97,22 +97,19 @@ class PruneRuns(unittest.TestCase):
                 prune_runs._routine(work, later, cutoff, 24, False)
                 self.assertFalse((runs['fresh'] / 'tree').exists())
                 self.assertTrue(all((runs[name] / 'tree').exists() for name in eligible))
-                psi = work / 'psi'
-                psi.mkdir()
                 with desk._desk_lock(work, 'run-prune.lock', 'fixture holds the prune lock'):
-                    self.assertFalse(prune_runs._backlog_chunk(work, later, False, psi))
-                (psi / 'memory').write_text('full avg10=0.00\n')
-                (psi / 'io').write_text('full avg10=0.00\n')
-                self.assertTrue(prune_runs._backlog_chunk(work, later, False, psi))
+                    with self.assertRaisesRegex(desk.DeskError, 'another run cleanup is active'):
+                        prune_runs._backlog_chunk(work, later, False)
+                self.assertTrue(prune_runs._backlog_chunk(work, later, False))
                 for _ in cases:
-                    prune_runs._backlog_chunk(work, later, False, psi)
+                    prune_runs._backlog_chunk(work, later, False)
                     if not (runs['eligible'] / 'tree').exists():
                         break
                 self.assertFalse((runs['eligible'] / 'tree').exists())
                 self.assertTrue((runs['operator-released'] / 'tree').exists())
                 self.assertEqual(prune_runs._initialize(work, later + 1), cutoff)
                 for _ in cases:
-                    prune_runs._backlog_chunk(work, later + 1, False, psi)
+                    prune_runs._backlog_chunk(work, later + 1, False)
                     if not (runs['operator-released'] / 'tree').exists():
                         break
                 self.assertFalse((runs['operator-released'] / 'tree').exists())

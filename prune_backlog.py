@@ -1,27 +1,11 @@
-"""Private state and pressure admission for historical pruning only."""
+"""Private cohort and cursor state for historical pruning."""
 from contextlib import closing
-import math
 import sqlite3
 import stat
 
 
 STATE = 'run-prune.sqlite3'
-CHUNK_SECONDS = 5
 RETRY_SECONDS = 3600
-PSI = {'io': 5.0, 'memory': 1.0}  # full avg10, percent of wall time stalled
-
-
-def _pressure_clear(root):
-    for resource, limit in PSI.items():
-        try:
-            with (root / resource).open() as stream:
-                full = next(line.split() for line in stream if line.startswith('full '))
-            avg10 = float(next(field[6:] for field in full[1:] if field.startswith('avg10=')))
-            if not math.isfinite(avg10) or not 0 <= avg10 < limit:
-                return False
-        except (OSError, ValueError, StopIteration):
-            return False
-    return True
 
 
 def _connect(work):

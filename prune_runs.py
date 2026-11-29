@@ -15,7 +15,6 @@ import prune_recovery
 RETENTION = 3600
 INTERVAL = 300
 BATCH = 24
-PRESSURE = Path('/proc/pressure')
 FAULTS = (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, ImportError)
 
 
@@ -163,9 +162,7 @@ def _routine(work, now, boundary, limit, recovery_only):
             _leased(work, apply=True, limit=limit, now=now, since=boundary)
 
 
-def _backlog_chunk(work, now, recovery_only, pressure=PRESSURE):
-    if not prune_backlog._pressure_clear(pressure):
-        return False
+def _backlog_chunk(work, now, recovery_only):
     with (desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'),
           closing(prune_backlog._connect(work)) as db, db):
         boundary, recovery_after, lease_after, run_after, retry_at = db.execute(
@@ -189,16 +186,6 @@ def _backlog_chunk(work, now, recovery_only, pressure=PRESSURE):
         return False
 
 
-def _apply_target(work, attempt, now, pressure=PRESSURE):
-    _initialize(work, now)
-    with closing(prune_backlog._connect(work)) as db:
-        historical = db.execute('SELECT 1 FROM recovery WHERE id=?', (attempt,)).fetchone() is not None
-    if historical and not prune_backlog._pressure_clear(pressure):
-        print('prune recovery deferred: historical pressure', flush=True)
-        return
-    _recovery(work, apply=True, after='', target=attempt, limit=1, now=now)
-
-
 def _watch(work, limit, recovery_only, *, routine_only=False):
     print('prune ready (historical backlog held)' if routine_only else 'prune ready', flush=True)
     while True:
@@ -207,9 +194,9 @@ def _watch(work, limit, recovery_only, *, routine_only=False):
             now = time.time()
             boundary = _initialize(work, now)
             _routine(work, now, boundary, limit, recovery_only)
-            while not routine_only and time.monotonic() < deadline and _backlog_chunk(
-                    work, time.time(), recovery_only):
-                time.sleep(min(prune_backlog.CHUNK_SECONDS, max(0, deadline - time.monotonic())))
+            while not routine_only and time.monotonic() < deadline:
+                if not _backlog_chunk(work, time.time(), recovery_only):
+                    break
         except FAULTS as exc:
             print(f'prune fault: {type(exc).__name__}', flush=True)
         time.sleep(max(0, deadline - time.monotonic()))
@@ -245,7 +232,8 @@ def main():
             if not args.recovery_only and not args.recovery_attempt:
                 sweep(work, limit=args.limit, now=now)
         elif args.recovery_attempt:
-            _apply_target(work, args.recovery_attempt, now)
+            _initialize(work, now)
+            _recovery(work, apply=True, after='', target=args.recovery_attempt, limit=1, now=now)
         else:
             boundary = _initialize(work, now)
             _routine(work, now, boundary, args.limit, args.recovery_only)
