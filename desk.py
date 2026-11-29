@@ -677,15 +677,21 @@ def response_object(raw):
 def apply_reply(db, req, reply, received, a, now):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
+    body = response_object(reply.body)
+    if action == "beat" and body is not None and body.get("withdrawn") is True:
+        lease = body.get("lease")
+        require(lease is None or isinstance(lease, dict) and lease.get("id") == req["lease"],
+                "withdrawal names a different lease")
+        require(body.get("gap") in (None, req["gap"]), "withdrawal names a different gap")
+        close_lease(db, req, "withdrawn")
+        return "withdrawn", 1
     if reply.status == 429:
-        body = response_object(reply.body)
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
         close_lease(db, req, "gone")
         return "gone", 1
     require(200 <= reply.status < 300, "inconclusive HTTP status")
-    body = response_object(reply.body)
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
@@ -1207,7 +1213,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                     hard_next = with_hard and not args.hard and not filled and not args.ordinary_only and args.unit is None
             if args.command == "release":
                 message = f"release {message} {args.gap}"
-            elif message in ("gone", "renewal_expired"):
+            elif message in ("gone", "withdrawn", "renewal_expired"):
                 message = f"{message} {args.gap}"
             elif args.command == "next" and args.unit is not None and not message.startswith("grant "):
                 message = f"named next {args.unit}: {message}"

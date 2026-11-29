@@ -1698,6 +1698,27 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(len(self.status()["pending"]), 1)
         self.assertEqual([r["gap"] for r in self.status()["active"]], [third])
 
+    def test_structured_withdrawal_takes_precedence_over_renewal_and_server_error(self):
+        first, second, third = [self.acquire(n) for n in range(1, 4)]
+        self.advance()
+        self.cmd("beat", first, response=reply({"lease": receipt(1)["lease"], "withdrawn": True}), code=1)
+        self.advance()
+        self.cmd("beat", second, response=reply({"withdrawn": True}, status=503), code=1)
+        state = self.status()
+        self.assertEqual([r["gap"] for r in state["active"]], [third])
+        self.assertFalse(state["pending"])
+        with desk.writer(self.work) as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT outcome FROM request WHERE action='beat'")],
+                             ["withdrawn", "withdrawn"])
+
+    def test_withdrawal_names_the_exact_target_or_stays_uncertain(self):
+        first, second = [self.acquire(n) for n in range(1, 3)]
+        self.advance()
+        self.cmd("beat", first, response=reply({"lease": receipt(2)["lease"], "withdrawn": True}), code=2)
+        state = self.status()
+        self.assertEqual([r["gap"] for r in state["active"]], [first, second])
+        self.assertEqual([(r["gap"], r["action"]) for r in state["pending"]], [(first, "beat")])
+
     def test_concurrent_status_and_restart_after_original_reply(self):
         start = self.now
         self.cmd("arm")
