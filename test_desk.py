@@ -1515,6 +1515,30 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([row["gap"] for row in state["active"]], ["L-meta-1", "L-meta-2"])
         self.cmd("beat", "L-meta-1", code=2)
 
+    def test_received_503_beat_preserves_capacity_until_expiry_then_allows_exact_reoffer(self):
+        for n in range(1, 6):
+            self.acquire(n)
+        self.advance()
+        expiry = self.now + 20
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE lease SET expiry=? WHERE gap='L-meta-1'", (expiry,))
+        self.cmd("beat", "L-meta-1", response=desk.Reply(503, None, b"unavailable"), code=2)
+        incident, = self.status()["pending"]
+        self.now += desk.SPACING
+        reoffer = receipt(6) | {"gap": receipt(1)["gap"]}
+        self.run_schedule(ordinary_only=False, jumps=[expiry - 1, expiry, expiry + 1], requests=[
+            (expiry, "next", {"handle": desk.HANDLE, "another": "1"}, reply(reoffer)),
+        ])
+        state = self.status()
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual(state["pending"], [incident])
+        self.assertEqual(state["fenced_beats"], [incident["id"]])
+        self.assertNotIn("beat_fenced", state["active"][0])
+        with desk.writer(self.work) as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT id,closed FROM lease WHERE gap='L-meta-1' ORDER BY id"
+            )], [(str(UUID(int=1)), "superseded"), (str(UUID(int=6)), None)])
+
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
         expiry = self.now + 1000
         data = receipt(1)

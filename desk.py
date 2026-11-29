@@ -316,7 +316,8 @@ def _lease_fences(db):
         WHERE r.action IN ('beat','release') AND r.outcome IS NULL
           AND (l.closed IS NULL OR l.closed='superseded')
           AND ((r.action='release' AND r.status IS NULL AND r.received IS NULL AND r.body IS NULL)
-            OR (r.status=500 AND r.received IS NOT NULL AND r.body=?))
+            OR (r.status=500 AND r.received IS NOT NULL AND r.body=?)
+            OR (r.action='beat' AND r.status=503 AND r.received IS NOT NULL AND r.body IS NOT NULL))
         ORDER BY r.sent,r.id
     """, (_WORKER_1101,))}
 
