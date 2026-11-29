@@ -203,6 +203,16 @@ class RepairInbox(unittest.TestCase):
         notice, = self.scan()['pending']
         self.assertEqual((notice['pr'], notice['head'], notice['log']), (PR, HEAD, JOB_URL + '#step:12:1'))
 
+    def test_reader_only_failure_is_not_a_rejection_or_scan_fault(self):
+        reader = dict(self.job, id=JOB + 1, name='read', conclusion='failure',
+                      html_url=f'{RUN_URL}/job/{JOB + 1}', steps=[])
+        checker = dict(self.job, conclusion='success',
+                       steps=[dict(step, conclusion='success') for step in self.job['steps']])
+        self.responses[JOB_ROUTE] = {'total_count': 2, 'jobs': [reader, checker]}
+        result = self.scan()
+        self.assertEqual((result['issues'], result['pending']), ([], []))
+        self.assertNotIn(LOG_ROUTE, self.reads)
+
     def test_only_submitted_exact_frozen_journal_job_is_eligible(self):
         directory = desk._desk_directory(self.work)
         with desk._journal(directory) as db, db:

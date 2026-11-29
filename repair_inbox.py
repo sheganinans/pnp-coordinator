@@ -133,9 +133,9 @@ def checker_job(run, api):
                 and job.get('status') == 'completed'
                 and job.get('html_url') == f'{run["html_url"]}/job/{job["id"]}'):
             raise ObservationError('unexpected authoritative job identity')
-        if job.get('name') == 'check' and job.get('conclusion') == 'failure' and check is None:
+        if job.get('name') == 'check' and job.get('conclusion') in ('failure', 'success') and check is None:
             check = job
-        elif job.get('name') == 'read' and job.get('conclusion') == 'skipped' and reader is None:
+        elif job.get('name') == 'read' and job.get('conclusion') in ('skipped', 'failure') and reader is None:
             reader = job
         else:
             raise ObservationError('unexpected authoritative job disposition')
@@ -147,6 +147,14 @@ def checker_job(run, api):
     verdict = [s for s in steps if s.get('name') == VERDICT_STEP]
     if len(check) != 1 or len(verdict) != 1:
         raise ObservationError('unexpected authoritative checker steps')
+    if job['conclusion'] == 'success':
+        if (reader is not None and reader['conclusion'] == 'failure'
+                and all((s.get('status'), s.get('conclusion')) == ('completed', 'success')
+                        for s in (check[0], verdict[0]))):
+            return None  # The optional post-acceptance reader failed, not the checker.
+        raise ObservationError('unexpected authoritative job disposition')
+    if reader is not None and reader['conclusion'] != 'skipped':
+        raise ObservationError('unexpected authoritative job disposition')
     if (check[0].get('status'), check[0].get('conclusion')) != ('completed', 'success'):
         return None  # Refusal before the checker or an interrupted checker; not a rejection.
     if ((verdict[0].get('status'), verdict[0].get('conclusion')) != ('completed', 'failure')
