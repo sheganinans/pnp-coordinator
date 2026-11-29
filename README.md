@@ -176,7 +176,7 @@ On EC2 use the [worker recovery plan](#ec2-worker-recovery). With Omp supervisio
   "name": "desk-schedule",
   "command": "exec python3 -u desk.py schedule",
   "ready": {"log": "^scheduler ready", "timeout": 15},
-  "notify": "^(upstream STOP |gone |release |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
+  "notify": "^(upstream STOP |gone |withdrawn |release |renewal_expired |renewal at risk |lease expired |request .*uncertain|rate_limited|standby:|handoff conflicts|invalid private|another intake)"
 }
 ```
 
@@ -320,7 +320,7 @@ For a previously released ordinary assignment with a retained isolated publisher
 
 1. **Intake and renewal.** Only Main and its authorized services operate the desk. When authorized, [reconcile grants, alerts and jobs](#resume-after-compaction), then run the one [supervised scheduler](#launching-the-scheduler). A fresh ledger is disarmed; restarting preserves the saved gate. `python3 desk.py arm` enables scheduled `next` up to five held leases, including undispatched ones. For desk calls, `disarm` pauses only scheduled `next`; it cannot undo a sent request, and releases and beats still run. At capacity, neither kind of `next` is sent.
 
-   Confirmed grants, including ones recovered from uncertain requests, leave the arm state unchanged, as do known empty, throttled and already-held replies. The local dispatch sweep reads the ledger even when `grant GAP` is missed. Treat notices as wakeups, not a complete queue. Confirm each lease and dispatch its ready lead without disarming for ordinary preparation or waiting for a candidate, PR or public verdict. `renewed GAP until ...` reports a confirmed renewal; on `gone GAP`, confirm the ledger state, record the loss and cancel only the affected proof subtree. Use the exact registered gap ID for desk actions, not a guess.
+   Confirmed grants, including ones recovered from uncertain requests, leave the arm state unchanged, as do known empty, throttled and already-held replies. The local dispatch sweep reads the ledger even when `grant GAP` is missed. Treat notices as wakeups, not a complete queue. Confirm each lease and dispatch its ready lead without disarming for ordinary preparation or waiting for a candidate, PR or public verdict. On `gone GAP` or `withdrawn GAP`, confirm the exact generation in the ledger, record the loss and cancel only its proof subtree. Use the exact registered gap ID for desk actions, not a guess.
 
    The scheduler sends eligible releases first, then due renewals before requesting more work. Renewals become due five minutes after the confirmed grant or last beat, or 30 seconds before expiry if sooner. Pre-upgrade grants with no recorded contact time keep their previous first-renewal deadline. `next` has a 15-second transfer deadline; beats and releases keep their existing 30-second socket timeout. This gives renewals priority over new intake, not a guarantee of renewal.
 
