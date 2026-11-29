@@ -419,6 +419,10 @@ For time-sensitive operational threads, run one `pnp-ec2-github-discussions.serv
 
 Adopt one Main journal follower as above with the unit name changed and `^priority discussion (alert |fault |ready;)` as grep and notify. Recover retained links with `python3 github_alerts.py recent --state .workdir/github-alerts/discussions.sqlite3 --after SEQUENCE`. This faster path does not replace the general inbox or authorize any desk operation.
 
+Use `python3 github_discussion_alerts.py add-comment PERMALINK` to follow only replies under an upstream Discussion comment. A nested reply permalink resolves to its parent comment. Use `remove-comment PERMALINK` with the same link to stop; `list` includes both kinds. Overlapping whole-thread and comment subscriptions produce one priority reply alert.
+
+Use `bash ops/ec2-workers.sh plan github-gap-alerts` for the separate read-only `pnp-ec2-github-gap-alerts.service` and adopt one Main follower for `^github gap (alert |fault |ready;)`. It scans recently updated public upstream Discussion titles, posts, comments, and replies every 30 seconds under normal conditions. It matches exact public gap IDs and Lean spellings against the live lease history and retained predecessor receipts and releases. The first pass looks back 30 minutes; subsequent passes resume with overlap. It stores only public links, timestamps, and matching gap IDs, not text or lease credentials. Recover with `python3 github_alerts.py recent --state .workdir/github-alerts/gap-mentions.sqlite3 --after SEQUENCE`. This is discovery, not automatic enrollment, reply, or proof dispatch. After reading the context, choose whether to follow the whole thread, a comment, or neither. Discovery depends on GitHub surfacing a thread as updated; retain direct listeners for time-sensitive replies.
+
 ## Replaying a proof family
 
 Use the posted statement, not its title or leaderboard credit, to define the family. Pick an accepted proof by its hypotheses and method; record the exact SHA and path. An open PR can flag a race or an obstruction, not supply trusted source.

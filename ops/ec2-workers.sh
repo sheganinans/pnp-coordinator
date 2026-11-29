@@ -12,6 +12,7 @@ workers=(
     'repair repair_inbox.py watch'
     'github-alerts github_alerts.py watch'
     'github-discussions github_discussion_alerts.py watch'
+    'github-gap-alerts github_gap_alerts.py'
     'policy upstream_policy.py watch'
     'prune prune_runs.py watch'
     'frontier frontier_collector.py watch'

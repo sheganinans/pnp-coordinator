@@ -64,15 +64,19 @@ def replies(numbers):
 
 def observe(db, subscriptions):
     cutoffs = {f'https://github.com/{REPO}/discussions/{n}': at for n, at in subscriptions.items()}
-    rows = sorted(replies(subscriptions), key=lambda row: (row[1]['createdAt'], row[1]['id']))
+    return record_replies(db, ((base, cutoffs[base], row) for base, row in replies(subscriptions)))
+
+
+def record_replies(db, updates):
+    rows = sorted(updates, key=lambda item: (item[2]['createdAt'], item[2]['id']))
     out = []
     with db:
-        for base, row in rows:
+        for base, since, row in rows:
             author = ((row['author'] or {}).get('login') or '').lower()
             if author == 'sheganinans':
                 continue
             at, url = row['createdAt'], row['url']
-            if at < cutoffs[base]:
+            if at < since:
                 continue
             if not re.fullmatch(re.escape(base)+r'#discussioncomment-[1-9][0-9]*', url):
                 raise ValueError('invalid comment URL')
@@ -91,6 +95,46 @@ def registry(db):
     return dict(db.execute('SELECT number,since FROM subscription ORDER BY number'))
 
 
+def comment_registry(db):
+    return db.execute('SELECT url,node,since FROM comment_subscription ORDER BY url').fetchall()
+
+
+def comment_base(url):
+    match = re.fullmatch(r'(https://github\.com/'+re.escape(REPO)+r'/discussions/([1-9][0-9]*))'
+                         r'#discussioncomment-[1-9][0-9]*', url)
+    if not match or len(match[2]) > 10 or int(match[2]) > 2147483647:
+        raise ValueError('expected an exact upstream Discussion comment permalink')
+    return match[1], int(match[2])
+
+
+def comment_anchor(url):
+    base, number = comment_base(url)
+    node = query('query { repository(owner:"open-goat",name:"pequalnp-proofs") { '
+                 f'discussion(number:{number}) {{ {DISCUSSION} }} }} }}')['repository']['discussion']
+    if node is not None and node['url'] == base and node['number'] == number:
+        for comment in pages(node['comments'], 'comments', 'Discussion', node['id'], COMMENTS):
+            if comment['url'] == url or any(
+                reply['url'] == url for reply in pages(comment['replies'], 'replies', 'DiscussionComment',
+                                                       comment['id'], f'{{ {PAGE} nodes {{ {ITEM} }} }}')
+            ):
+                return comment['id'], comment['url']
+    raise ValueError('upstream Discussion comment not found')
+
+
+def comment_replies(subscriptions):
+    ids = json.dumps([node for _, node, _ in subscriptions])
+    text = (f'query {{ nodes(ids:{ids}) {{ ... on DiscussionComment {{ id discussion {{ url }} '
+            f'{REPLIES} }} }} }}')
+    for (url, identity, since), node in zip(subscriptions, query(text)['nodes'], strict=True):
+        if node is None:  # The anchor may have been deleted; retain enrollment history.
+            continue
+        base, _ = comment_base(url)
+        if node['id'] != identity or node['discussion']['url'] != base:
+            raise ValueError('wrong subscribed comment identity')
+        for row in pages(node['replies'], 'replies', 'DiscussionComment', identity, f'{{ {PAGE} nodes {{ {ITEM} }} }}'):
+            yield base, since, row
+
+
 def watch(db):
     previous = None
     while True:
@@ -104,14 +148,22 @@ def watch(db):
                     print(f'priority discussion alert #{seq} {at}: {url}', flush=True)
             except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
                 faults.append((batch, type(exc).__name__))
-        state = (numbers, faults)
+        comments = comment_registry(db)
+        for start in range(0, len(comments), 8):
+            batch = comments[start:start+8]
+            try:
+                for seq, at, url in record_replies(db, comment_replies(batch)):
+                    print(f'priority discussion alert #{seq} {at}: {url}', flush=True)
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+                faults.append(('comment subscriptions', type(exc).__name__))
+        state = (numbers, comments, faults)
         if state != previous:
             if faults:
                 for batch, error in faults:
                     print(f'priority discussion fault: {error} reading {batch}', flush=True)
             else:
                 selected = ', '.join(map(str, numbers)) or 'no enrolled threads'
-                print(f'priority discussion ready; watching {selected} every 30s', flush=True)
+                print(f'priority discussion ready; watching {selected}, {len(comments)} comment anchors every 30s', flush=True)
             previous = state
         time.sleep(60 if faults else 30)
 
@@ -138,6 +190,9 @@ def main():
     for action in ('add', 'remove'):
         cmd = actions.add_parser(action)
         cmd.add_argument('discussion', type=int, nargs='+')
+    for action in ('add-comment', 'remove-comment'):
+        cmd = actions.add_parser(action)
+        cmd.add_argument('url')
     args = parser.parse_args()
     numbers = tuple(dict.fromkeys(getattr(args, 'discussion', ())))
     if any(n <= 0 or n > 2147483647 for n in numbers):
@@ -146,6 +201,7 @@ def main():
     args.state.parent.mkdir(parents=True, exist_ok=True)
     with closing(open_state(args.state)) as db:
         db.execute('CREATE TABLE IF NOT EXISTS subscription (number INTEGER PRIMARY KEY, since TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS comment_subscription (url TEXT PRIMARY KEY,node TEXT NOT NULL,since TEXT NOT NULL)')
         if args.command == 'watch':
             with args.state.with_suffix('.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -158,9 +214,23 @@ def main():
         elif args.command == 'remove':
             with db:
                 db.executemany('DELETE FROM subscription WHERE number=?', ((n,) for n in numbers))
+        elif args.command == 'add-comment':
+            try:
+                since = utc_now()
+                node, anchor = comment_anchor(args.url)
+                with db:
+                    db.execute('INSERT OR IGNORE INTO comment_subscription VALUES (?,?,?)', (args.url,node,since))
+                print(f'Following replies to {anchor}')
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+                parser.exit(1, f'Could not enroll comment: {type(exc).__name__}\n')
+        elif args.command == 'remove-comment':
+            with db:
+                db.execute('DELETE FROM comment_subscription WHERE url=?', (args.url,))
         else:
             for n, at in registry(db).items():
                 print(f'{at} https://github.com/{REPO}/discussions/{n}')
+            for url, _, at in comment_registry(db):
+                print(f'{at} {url}')
 
 
 if __name__ == '__main__':
