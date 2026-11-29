@@ -65,6 +65,39 @@ class PublicationBoundaries(unittest.TestCase):
         with self.assertRaises(publish.PublishError):
             publish._ready(candidate(), {**readiness(), 'unexpected': 'not part of the checker result'})
 
+    def test_readiness_accepts_kernel_validation_only_when_bound_to_the_job(self):
+        ready = {**readiness(), 'validation': 'pinned-kernel'}
+        publish._ready(candidate(), ready, PIN)
+        for field, value in (('validation', 'fixture'), ('base', COMMIT), ('verifier', COMMIT),
+                             ('mode', 'refute'), ('statement_sha256', '0' * 64), ('git_blob', COMMIT)):
+            with self.subTest(field=field), self.assertRaises(publish.PublishError):
+                publish._ready(candidate(), {**ready, field: value}, PIN)
+
+    def test_kernel_replay_projects_only_module_data_and_keeps_trusted_defs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upper, backing = root / 'upper', root / 'backing'
+            module = Path(MODULE.replace('.', '/') + '.olean')
+            out = upper / 'lib/lean' / module
+            out.parent.mkdir(parents=True)
+            out.write_bytes(b'compiled')
+            out.with_suffix('.olean.private').write_bytes(b'companion')
+            out.with_suffix('.trace').write_bytes(b'build metadata')
+            (out.parent.parent / 'Defs.olean').write_bytes(b'candidate replacement')
+            (out.parent.parent.parent / 'Mathlib.olean').write_bytes(b'candidate replacement')
+            trusted = backing / 'lib/lean/PEqualNP/Defs.olean'
+            trusted.parent.mkdir(parents=True)
+            trusted.write_bytes(b'trusted')
+
+            publish._replay_artifacts(upper, backing, MODULE)
+
+            selected = backing / 'lib/lean' / module
+            self.assertTrue(selected.samefile(out))
+            self.assertEqual(selected.with_suffix('.olean.private').read_bytes(), b'companion')
+            self.assertFalse(selected.with_suffix('.trace').exists())
+            self.assertFalse((backing / 'lib/lean/Mathlib.olean').exists())
+            self.assertEqual(trusted.read_bytes(), b'trusted')
+
     def test_isolated_checker_rejects_verifier_as_candidate_tree(self):
         root = self.work()
         for name in ('check.py', 'brief.py', 'proof.sh'):

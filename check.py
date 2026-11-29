@@ -41,12 +41,44 @@ def _build_only(gap, source, out, env, lock):
             sys.exit(f'check: pinned build failed before readiness (exit {result.returncode})')
 
 
+def _kernel_replay(tree, gap, out):
+    """Replay with the operator's read-only executable and immutable statement."""
+    statement = WORK / '.lifecycle-statement'
+    checker = WORK / '.lifecycle-checklemma'
+    if statement.read_bytes() != gap['statement'].encode():
+        raise ValueError('mounted kernel statement does not match the receipt')
+    with checker.open('rb') as exe:
+        if exe.read(7) != b'\x7fELF\x02\x01\x01':
+            raise ValueError('mounted kernel checker is not a native executable')
+    elan = WORK / 'runtime/elan'
+    env = {**os.environ, 'ELAN_HOME': str(elan), 'LAKE_ARTIFACT_CACHE': 'false'}
+    with tempfile.TemporaryFile(dir=out) as log:
+        result = subprocess.run([elan / 'bin/lake', 'env', checker, gap['module'],
+                                 statement, gap['kind']], cwd=tree / 'lean', env=env, stdout=log)
+        size = log.seek(0, os.SEEK_END)
+        log.seek(max(0, size - 128 * 1024))
+        diagnostic = log.read()
+    sys.stderr.buffer.write(diagnostic)
+    sys.stderr.flush()
+    lines = diagnostic.splitlines()
+    if result.returncode == 1 and lines and lines[-1].startswith(b'REJECTED ('):
+        sys.exit(1)
+    module = gap['module'].encode()
+    acceptance = f"ACCEPTED ({gap['kind']}): {gap['module']}; axioms ".encode()
+    if (result.returncode != 0 or not lines or not lines[-1].startswith(acceptance)
+            or not any(module in line.split()[1:] for line in lines if line.startswith(b'MODULES '))
+            or not any(b'PEqualNP.Defs' in line.split()[1:] for line in lines if line.startswith(b'DEFS '))):
+        raise ValueError(f'pinned kernel checker ended without an exact verdict (exit {result.returncode})')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', required=True, type=Path)
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--cut', type=int, choices=range(1, 1000), metavar='1..999')
-    parser.add_argument('--build-only', action='store_true', help='ordinary PR preflight; no full kernel verdict')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--build-only', action='store_true', help='ordinary PR preflight; no full kernel verdict')
+    mode.add_argument('--kernel-replay', action='store_true', help='replay a fresh guarded build in the publisher sandbox')
     args = parser.parse_args()
     with (WORK / 'verifier.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
@@ -59,6 +91,9 @@ def verify(args, lock):
         raise ValueError('use a separate proof worktree under .workdir, never the checker checkout')
     g, _ = receipt_fields(args.receipt)
     path, kind = g['file'], g.get('kind', 'check')
+    kernel = getattr(args, 'kernel_replay', False)
+    if kernel and (args.cut is not None or kind not in ('check', 'refute')):
+        raise ValueError('kernel race replay is only for check or refute')
     if args.cut is not None:
         if args.build_only:
             raise ValueError('reductions require the full checker')
@@ -93,6 +128,8 @@ def verify(args, lock):
             subprocess.run(command, env=env, stdout=sys.stderr, pass_fds=(lock.fileno(),), check=True)
         if args.build_only:
             _build_only(g, source, out, env, lock)
+        elif kernel:
+            _kernel_replay(tree, g, out)
         else:
             subprocess.run(['bash', ROOT / 'proof.sh', 'check', source, out / 'statement.txt', kind],
                            env=env, stdout=sys.stderr, pass_fds=(lock.fileno(),), check=True)
@@ -105,6 +142,8 @@ def verify(args, lock):
              'statement_sha256': hashlib.sha256(g['statement'].encode()).hexdigest()}
     if args.build_only:
         ready['validation'] = 'pinned-build'
+    elif kernel:
+        ready['validation'] = 'pinned-kernel'
     print(json.dumps(ready))
 
 

@@ -141,7 +141,7 @@ def _ready(job, ready, verifier=None):
     _require(verifier is None or ready['verifier'] == verifier, 'readiness has the wrong verifier pin')
     raw = ready.get('ready_at')
     fields = READY_FIELDS if 'validation' not in ready else READY_FIELDS | {'validation'}
-    _require(ready.keys() == fields and ready.get('validation', 'pinned-build') == 'pinned-build'
+    _require(ready.keys() == fields and ready.get('validation', 'pinned-build') in ('pinned-build', 'pinned-kernel')
              and isinstance(raw, str) and len(raw) <= 40, 'unexpected readiness fields, validation or time')
     try:
         stamp = dt.datetime.fromisoformat(raw)
@@ -401,8 +401,47 @@ def _prepare(work, attempt, job, gap, runtime):
     receipt.chmod(0o400)
     return verifier, tree, meta, receipt
 
+def _warmed_checker(work, verifier):
+    marker = work / 'verifier-warmed'
+    binary = _base(work) / 'lean/.lake/build/bin/checklemma'
+    for file in (marker, binary):
+        info = file.lstat()
+        _require(file.resolve(strict=True) == file and stat.S_ISREG(info.st_mode)
+                 and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+                 'warmed kernel inputs are not owned, direct operator artifacts')
+    _require(marker.read_bytes() == (verifier + '\n').encode(), 'kernel checker is not warmed at the verifier pin')
+    _require(os.access(binary, os.X_OK), 'warmed kernel checker is not executable')
+    with binary.open('rb') as exe:
+        _require(exe.read(7) == b'\x7fELF\x02\x01\x01', 'warmed kernel checker is not a native executable')
+    return binary
 
-def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
+
+def _replay_artifacts(upper, backing, module):
+    """Project only Lean module data, never build executables or Lake configuration."""
+    source = upper / 'lib/lean/PEqualNP'
+    target = backing / 'lib/lean/PEqualNP'
+    _require(source.is_dir() and source.resolve(strict=True) == source, 'no built project modules for kernel replay')
+    for directory, dirs, files in os.walk(source):
+        parent = Path(directory)
+        # The statement elaborates against the trusted warm Defs, not copies
+        # or overrides written during the candidate build.
+        if parent == source and 'Defs' in dirs:
+            dirs.remove('Defs')
+        _require(not any((parent / name).is_symlink() for name in dirs), 'redirected kernel artifact directory')
+        dest = target / parent.relative_to(source)
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            if ((parent == source and name.startswith('Defs.'))
+                    or not name.endswith(('.olean', '.olean.private', '.olean.server'))):
+                continue
+            artifact = parent / name
+            _require(stat.S_ISREG(artifact.lstat().st_mode), 'invalid kernel module artifact')
+            os.link(artifact, dest / name, follow_symlinks=False)
+    _require((backing / 'lib/lean' / (module.replace('.', '/') + '.olean')).is_file(),
+             'the exact candidate module was not built for kernel replay')
+
+
+def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, *, build_overlay=None, kernel=None):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
@@ -417,10 +456,20 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
             '--tmpfs', work, '--ro-bind', base, base, '--ro-bind', meta, base / '.git',
             '--tmpfs', base / 'lean/.lake', '--remount-ro', base / 'lean/.lake',
             '--ro-bind', work / 'verifier-objects.git/objects', work / 'verifier-objects.git/objects',
-            '--ro-bind', runtime, runtime,
-            '--ro-bind', tree, judge, '--bind', tree / 'lean/.lake', judge / 'lean/.lake',
-            '--ro-bind', receipt, synthetic]
-    argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
+            '--ro-bind', runtime, runtime, '--ro-bind', tree, judge, '--ro-bind', receipt, synthetic]
+    if kernel is None:
+        argv += ['--bind', tree / 'lean/.lake', judge / 'lean/.lake', '--overlay-src', backing]
+        if build_overlay is None:
+            argv += ['--tmp-overlay', judge / 'lean/.lake/build']
+        else:
+            argv += ['--overlay', *build_overlay, judge / 'lean/.lake/build']
+    else:
+        binary, statement = kernel
+        argv += ['--tmpfs', judge / 'lean/.lake',
+                 '--symlink', runtime / 'packages', judge / 'lean/.lake/packages',
+                 '--ro-bind', backing, judge / 'lean/.lake/build',
+                 '--ro-bind', binary, work / '.lifecycle-checklemma',
+                 '--ro-bind', statement, work / '.lifecycle-statement']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
     for name in ('check.py', 'brief.py', 'proof.sh'):
@@ -435,7 +484,8 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
         argv += ['--setenv', key, value]
     # This is the sandbox PID namespace's /proc, not the host's. No host home, sockets or env.
     return [*argv, '--remount-ro', '/', '--chdir', work.parent, '--', python,
-            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only']
+            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic,
+            '--build-only' if kernel is None else '--kernel-replay']
 
 
 def _safe_log(raw, work):
@@ -480,8 +530,57 @@ def _check_timeout(work, gap, tree, attempt):
     return min(CHECK_TIMEOUT + OUTSIDE_IMPORT_TIMEOUT * outside, MAX_CHECK_TIMEOUT)
 
 
+def _run_kernel(work, bwrap, runtime, tree, meta, receipt, backing, attempt, gap, job, verifier, deadline):
+    binary = _warmed_checker(work, verifier)
+    identity = binary.stat()
+    statement = attempt / 'kernel-statement.txt'
+    _save(statement, gap['statement'].encode())
+    statement.chmod(0o400)
+    end = time.monotonic() + deadline
+    with tempfile.TemporaryDirectory(prefix='build-overlay.', dir=attempt) as tmp:
+        upper, overlay_work = Path(tmp) / 'upper', Path(tmp) / 'work'
+        upper.mkdir()
+        overlay_work.mkdir()
+        build = _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, build_overlay=(upper, overlay_work))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None, b'', b'\nisolated guarded build: wall-clock budget exhausted\n'
+        code, output, build_log = _exec(build, 'isolated guarded build', {}, deadline=remaining, output_limit=8192,
+                                       cwd=attempt, timeout_code=None, budget=(work, attempt / 'memory.json'))
+        if code != 0:
+            return code, output, build_log
+        _save(attempt / 'build.log', _safe_log(build_log, work).encode())
+        ready = _json(output, 'isolated guarded build')
+        _ready(job, ready, verifier)
+        _require(ready.get('validation') == 'pinned-build', 'isolated guarded build did not identify its validation')
+        # The build namespace is gone before the executable or the frozen
+        # statement is exposed. No compiler process can observe the replay.
+        desk._guard_stop(work)
+        _replay_artifacts(upper, backing, gap['module'])
+        replay = _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, kernel=(binary, statement))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None, b'', build_log + b'\nisolated kernel replay: wall-clock budget exhausted\n'
+        code, output, replay_log = _exec(replay, 'isolated kernel replay', {}, deadline=remaining, output_limit=8192,
+                                        cwd=attempt, timeout_code=None, budget=(work, attempt / 'kernel-memory.json'))
+        after = binary.stat()
+        _require((after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size)
+                 == (identity.st_dev, identity.st_ino, identity.st_mtime_ns, identity.st_ctime_ns, identity.st_size),
+                 'warmed kernel checker changed during verification')
+        return code, output, replay_log
+
+
 def verify(work, job, stage):
     """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
+    return _verify(work, job, stage, validation='pinned-build')
+
+
+def verify_kernel(work, job, stage):
+    """Build frozen bytes, then run the pinned kernel replay before readiness."""
+    return _verify(work, job, stage, validation='pinned-kernel')
+
+
+def _verify(work, job, stage, *, validation):
     work = Path(work)
     stage = _stage(work, stage, create=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
@@ -503,9 +602,13 @@ def verify(work, job, stage):
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
                 try:
-                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=deadline, output_limit=8192, cwd=attempt, timeout_code=None,
-                                   budget=(work, attempt / 'memory.json'))
+                    if validation == 'pinned-kernel':
+                        result = _run_kernel(work, bwrap, runtime, tree, meta, receipt, backing,
+                                             attempt, gap, job, verifier, deadline)
+                    else:
+                        result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing),
+                                       'isolated checker', {}, deadline=deadline, output_limit=8192, cwd=attempt,
+                                       timeout_code=None, budget=(work, attempt / 'memory.json'))
                 except CheckResourceFault as exc:
                     log = _safe_log(exc.stderr, work) + f'\n{exc}\n'
                     _save(log_path, log.encode())
@@ -529,7 +632,7 @@ def verify(work, job, stage):
             raise PublishError(f'isolated checker did not produce readiness (exit {code}); see check.log')
         ready = _json(output, 'isolated checker')
         _ready(job, ready, verifier)
-        _require(ready.get('validation') == 'pinned-build', 'isolated preflight did not identify its validation')
+        _require(ready.get('validation') == validation, 'isolated checker did not identify its validation')
         _require((tree / gap['file']).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
         _save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': ready})
         return ready

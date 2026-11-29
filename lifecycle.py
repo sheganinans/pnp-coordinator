@@ -312,11 +312,20 @@ def _status(row, now):
                                                       or row["expiry"] <= now)}
 
 
+def _submission_status(db, row, now):
+    import proof_race
+
+    state = _status(row, now)
+    if (race := proof_race.sol_status(db, row)) is not None:
+        state["race"] = race
+    return state
+
+
 def inspect(work, capability, now=None):
     """Read a safe projection of this exact generation, including closed rows."""
     cap_hash = _cap_hash(capability)
     with _reader(work) as db:
-        return _status(_known(db, cap_hash), _now(now))
+        return _submission_status(db, _known(db, cap_hash), _now(now))
 
 
 def inventory(work, now=None):
@@ -401,6 +410,8 @@ def _snapshot(work, run, filename):
 
 def submit(work, capability, filename, sha256, now=None):
     """Snapshot a scratch candidate, then commit exactly those bytes as a new revision."""
+    import proof_race
+
     cap_hash = _cap_hash(capability)
     desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
                  and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
@@ -410,7 +421,7 @@ def submit(work, capability, filename, sha256, now=None):
         current = _now(now)
         row, accepted = _candidate_row(work, db, cap_hash, digest, current)
         if accepted:
-            return _status(row, current)
+            return _submission_status(db, row, current)
     # No write transaction across filesystem reads. Recheck capability,
     # generation, phase and release state when installing the snapshot.
     source = _snapshot(work, row["run"], filename)
@@ -419,16 +430,21 @@ def submit(work, capability, filename, sha256, now=None):
         current = _now(now)
         row, accepted = _candidate_row(work, db, cap_hash, digest, current)
         if not accepted:
+            if proof_race.enabled(db, row["lease"]):
+                proof_race.store_sol(db, row, source, digest, current)
+                return _submission_status(db, row, current)
             db.execute("""
                 UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
                     ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?
                 """, (current, source, digest, row["lease"]))
             row = _known(db, cap_hash)
-        return _status(row, current)
+        return _submission_status(db, row, current)
 
 
 def retry_check(work, run, revision, now=None, *, pin=None):
     """Main may requeue the frozen bytes before any publication reservation."""
+    import proof_race
+
     work, run = _run_paths(work, run)
     desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
     previous = None
@@ -454,6 +470,8 @@ def retry_check(work, run, revision, now=None, *, pin=None):
                      "expected a live dispatched run without a release decision")
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
+        desk.require(not proof_race.enabled(db, row["lease"]),
+                     "race winner requires its exact verified stage; ordinary retry is not allowed")
         # A pre-push compatibility block can discard old readiness only by
         # starting a new isolated check. Never discard a remote reservation.
         desk.require(row["commit_sha"] is None and row["pr"] is None,
@@ -475,6 +493,8 @@ def retry_check(work, run, revision, now=None, *, pin=None):
 
 def reopen_resource_fault(work, run, revision, filename, digest, now=None):
     """Let the live lead submit changed bytes after the exact pre-publication OOM."""
+    import proof_race
+
     work, run = _run_paths(work, run)
     desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
     desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
@@ -493,6 +513,8 @@ def reopen_resource_fault(work, run, revision, filename, digest, now=None):
         desk.require(not desk._latched_stop(db), desk._STOPPED)
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
+        desk.require(not proof_race.enabled(db, row["lease"]),
+                     "race winner cannot reopen as an ordinary revision")
         desk.require(_resource_blocked(row), "expected a pre-publication trusted checker memory fault")
         desk.require(row["source_sha"] is not None and row["source_sha"] != digest,
                      "expected changed candidate bytes; do not replay the blocked revision")

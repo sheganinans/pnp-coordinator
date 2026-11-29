@@ -310,6 +310,14 @@ For the 32 GiB EC2 owner, install `ops/pnp-lean.slice` under the owner's `~/.con
 
 Verify effective slice limits and exact reports for both build kinds. Change limits only at a build boundary after measuring single and overlapping builds; tightening a slice with live jobs can kill them. Retain the previous policy, logs, and frozen bytes for rollback. Keep the upstream-aligned wall budget and two checker slots independent of memory limits. Neither intake nor renewal needs to pause.
 
+### Staged proof race
+
+The provider-free race library is opt-in per exact ordinary check/refute generation. `proof_race.open_race` enrolls an already dispatched run but launches nothing. Sol uses its normal completion capability and scratch; the broker snapshots OSS bytes only from that run's separate `race-oss/scratch/`. Neither freeze enters the ordinary publication queue or changes lease release authority.
+
+`proof_race.verify_candidate` consumes one exact frozen arm with the trusted sandbox and pinned kernel. Rejections and verifier faults remain arm-local. Only after a full kernel pass can the same journal transaction select the winner, recheck the live generation and release/STOP fences, and install the verified bytes for the existing publisher. Before that transaction Sol can finish normally; after it, the publisher uses exactly the winner's checked stage and keeps the existing remote write fences.
+
+This branch has no hosted race launch or automatic verification admission. Native Sol dispatch and ordinary pinned-build checking are unchanged for unenrolled leases. A production challenger must be a native child on the same Main, with the exact Cerebras model pinned across its descendants and no fallback; account exhaustion stops only that tree. Do not enroll live grants until the native binding and check capacity that cannot delay Sol are verified. Test journal arbitration with `python3 -B -m unittest test_proof_race`; this test does not launch hosted workers.
+
 ### Measuring throughput
 
 The goal is to reach a complete proof of P vs NP as quickly as possible. Prioritize exact proofs that close gaps, unlock dependent steps, or make a checked method reusable. Use accepted proof PRs per hour to measure progress; points are secondary. Count verified accepted merges in the observation window by exact PR head, path and blob. Treat confirmed submissions, grant volume, and agent occupancy as diagnostics. Compare multiple windows before attributing changes to a tool, policy, or proof method.

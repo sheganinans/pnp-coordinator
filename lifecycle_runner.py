@@ -11,6 +11,7 @@ import _upstream_controls as upstream
 import desk
 import lifecycle
 import lifecycle_publish as publisher
+import proof_race
 
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
@@ -30,6 +31,10 @@ class Runner:
         self.publish = publish
 
     def stage(self, job):
+        if job.get("ready") and job["ready"].get("validation") == "pinned-kernel":
+            winner = proof_race.winner_stage(self.work, job)
+            desk.require(winner is not None, "kernel readiness has no exact race winner")
+            return winner
         return self.work / 'verify' / 'lifecycle' / Path(job['run']).name / str(job['revision'])
 
     def change(self, job, phase, **fields):
