@@ -16,6 +16,7 @@ import named_intent
 
 NotAdmissible = named_intent.NotAdmissible
 GATE_NAME = 'eligible.lock'
+_BARE_EMPTY_RETRY_SECONDS = 30 * 60
 
 
 def _active(work):
@@ -300,6 +301,9 @@ def _attempt_state(db, artifact, attempt, now):
     wait = body.get('retry_after_s')
     if type(wait) is int and 1 <= wait <= 3600:
         return 'wait', when, when + wait
+    if 'retry_after_s' not in body:
+        return 'parked', when, when + _BARE_EMPTY_RETRY_SECONDS
+    # A malformed wait is not a bare empty; keep it transition-only.
     return 'parked', when, None
 
 
@@ -341,12 +345,13 @@ def _eligible(db, now):
         LEFT JOIN checked_pool_attempt t ON t.artifact=a.key AND t.ordinal=(
             SELECT max(ordinal) FROM checked_pool_attempt WHERE artifact=a.key)
         WHERE a.retired IS NULL AND s.observed_at<=? AND (t.ordinal IS NULL
-            OR (t.state='wait' AND t.retry_at<=?) OR (t.state='parked' AND b.available_after>t.observed_at))
+            OR (t.state='wait' AND t.retry_at<=?)
+            OR (t.state='parked' AND (t.retry_at<=? OR b.available_after>t.observed_at)))
         AND NOT EXISTS(SELECT 1 FROM lease l WHERE l.gap=a.gap AND l.closed IS NULL)
         AND NOT EXISTS(SELECT 1 FROM request r WHERE r.gap=a.gap AND r.action='next' AND r.outcome IS NULL)
         AND NOT EXISTS(SELECT 1 FROM checked_pool_attempt x JOIN checked_pool_artifact y ON y.key=x.artifact
                        WHERE y.gap=a.gap AND x.state IN ('queued','pending','ambiguous'))
-        ORDER BY a.offered_at,a.key LIMIT 1''', (now, now)).fetchone()
+        ORDER BY coalesce(t.observed_at,a.offered_at),a.offered_at,a.key LIMIT 1''', (now, now, now)).fetchone()
 
 
 def _verified_artifact(work, artifact):

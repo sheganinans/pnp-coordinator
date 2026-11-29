@@ -90,3 +90,65 @@ class CheckedPoolProducer(unittest.TestCase):
         self.assertEqual(len(ctl.active), controller.SLOTS)
         offer.assert_called_once_with(self.root, controller.key_for(capsule), gap, statement, stage, digest)
         self.assertEqual(dict(self.db.execute('SELECT gap,phase FROM observation')), {gap: 'pooled'})
+
+    def test_checked_only_watch_offers_without_recovering_or_routing_studies(self):
+        gap = 'L-meta-001'
+        stage = self.root / 'verified'
+        source = b'checked source'
+        digest = sha256(source).hexdigest()
+        statement = sha256(b'True').hexdigest()
+        work = self.root / 'work'
+        collection = work / controller.COLLECTION.relative_to(controller.desk.WORK)
+        directory = work / controller.named_intent.STATE_DIRECTORY
+        directory.mkdir(parents=True)
+        with journal(collection, write=True) as archived:
+            put(archived, 'accepted_tip', self.pin)
+        capture_board(collection, lambda: json.dumps({
+            'updated_at': '2026-01-01T12:01:00+00:00', 'open_gaps': 1,
+            'gaps': [{'id': gap, 'title': 'A bound', 'kind': 'prove', 'level': 'hard',
+                      'points': 1, 'held': False, 'offerable': True}],
+        }).encode())
+        with self.db:
+            feed._offer(self.db, gap, 'checker-fault', 'fault', self.pin, {})
+            self.db.execute("UPDATE observation SET phase='screening' WHERE kind='checker-fault'")
+            self.db.execute("INSERT INTO research(id,observation,phase,capsule) "
+                            "SELECT 'old',id,'model','{}' FROM observation WHERE kind='checker-fault'")
+            feed._offer(self.db, gap, controller.nomination.KIND, 'lead', self.pin, {})
+
+        def stop_after_first_step(deadline):
+            self.assertIsNone(deadline)
+            self.assertTrue(controller.checked_pool._active(work))
+            raise InterruptedError
+
+        wake = Mock()
+        wake.wait.side_effect = stop_after_first_step
+        with (patch.object(controller, 'Wake', return_value=wake),
+              patch.object(controller, 'ThreadPoolExecutor') as executor,
+              patch.object(controller, 'github_wait') as github_wait,
+              patch.object(controller.nomination, 'next_expiry') as expiry,
+              patch.object(controller.Controller, '_fill') as route,
+              patch.object(feed, 'git', return_value=self.pin.encode()),
+              patch.object(feed, 'on_pin', return_value=b''),
+              patch.object(controller.desk, '_guard_stop'),
+              patch.object(controller.named_intent, 'checked_stages', return_value=[(gap, digest, stage)]),
+              patch.object(controller.desk, '_checked_intake_stage', return_value=(stage, {'statement': 'True'}, source)),
+              patch.object(controller.evidence, 'statement', return_value={'statement': 'True', 'statement_sha256': statement}),
+              patch.object(controller.checked_pool, 'status', return_value={'artifacts': []}),
+              patch.object(controller.checked_pool, 'observe') as observe,
+              patch.object(controller.checked_pool, 'offer') as offer,
+              patch.object(controller.checked_pool, 'retire_accepted', return_value=True) as retire,
+              self.assertRaises(InterruptedError)):
+            controller.watch(self.db, self.database, work, collection, directory, checked_only=True)
+
+        capsule = {'gap': gap, 'statement_sha256': statement,
+                   'evidence': {'kind': 'checked', 'source_sha256': digest}}
+        observe.assert_called_once_with(work, {gap: True}, datetime.fromisoformat('2026-01-01T12:01:00+00:00').timestamp())
+        offer.assert_called_once_with(work, controller.key_for(capsule), gap, statement, stage, digest)
+        retire.assert_called_once_with(work)
+        for unused in (executor, github_wait, expiry, route):
+            unused.assert_not_called()
+        self.assertEqual(dict(self.db.execute('SELECT kind,phase FROM observation')),
+                         {'checker-fault': 'screening', controller.nomination.KIND: 'new', 'checked': 'pooled'})
+        self.assertEqual(dict(self.db.execute('SELECT id,phase FROM research')), {'old': 'model'})
+        self.assertFalse((directory / 'attempts').exists())
+        self.assertFalse(controller.checked_pool._active(work))

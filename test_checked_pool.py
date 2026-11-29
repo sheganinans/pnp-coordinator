@@ -160,7 +160,42 @@ class CheckedPoolTests(unittest.TestCase):
         [prior, _] = self.artifact()['attempts']
         self.assertEqual(prior['observed_at'], self.START + 33)
 
-    def test_bare_empty_needs_positive_exact_board_transition_after_reply(self):
+    def test_timed_bare_empty_still_needs_board_entry_and_uses_a_distinct_request(self):
+        self.begin_attempt()
+        self.dispatch(30, {'gap': None}, gap=self.GAP)
+        self.dispatch(60, {'gap': None})
+        self.assertFalse(self.select(1829))
+        with named_intent.reader(self.work) as db:
+            prior = db.execute('SELECT state,observed_at,retry_at FROM checked_pool_attempt').fetchone()
+            self.assertEqual(tuple(prior), ('parked', self.START + 30, self.START + 1830))
+        self.board(1830, {})
+        self.assertFalse(self.select(1830))  # Still needs an exact offerable board entry.
+        self.board(1831, {self.GAP: True})  # Missing to true is not a positive transition.
+        self.assertTrue(self.select(1831))
+        first, second = self.artifact()['attempts']
+        self.assertEqual((first['state'], first['retry_at'], second['state']),
+                         ('parked', self.START + 1830, 'queued'))
+        self.assertEqual((first['ordinal'], second['ordinal']), (1, 2))
+        self.assertNotEqual(first['key'], second['key'])
+        self.dispatch(1831, {'gap': None}, gap=self.GAP)
+        with named_intent.reader(self.work) as db:
+            attempts = db.execute('''SELECT i.request,r.gap,r.outcome,m.mode,p.stage
+                FROM checked_pool_attempt t JOIN opportunity_intent i ON i.id=t.intent
+                JOIN request r ON r.id=i.request JOIN request_intake m ON m.request=r.id
+                JOIN intake_proof_request p ON p.request=r.id ORDER BY t.ordinal''').fetchall()
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0]['request'], attempts[1]['request'])
+        for attempt in attempts:
+            self.assertEqual(tuple(attempt)[1:], (self.GAP, 'empty', 'named', str(self.stage)))
+
+    def test_bare_empty_is_eligible_at_exact_retry_boundary(self):
+        self.begin_attempt()
+        self.dispatch(30, {'gap': None}, gap=self.GAP)
+        self.assertFalse(self.select(1830))  # Latest next was named, not ordinary.
+        self.dispatch(1830, {'gap': None})
+        self.assertTrue(self.select(1830))
+
+    def test_bare_empty_can_retry_early_only_on_positive_exact_board_transition(self):
         self.begin_attempt()
         self.dispatch(30, {'gap': None}, gap=self.GAP)
         self.dispatch(60, {'gap': None})
@@ -181,13 +216,20 @@ class CheckedPoolTests(unittest.TestCase):
         self.assertTrue(self.select(1000))
         self.assertEqual([t['state'] for t in self.artifact()['attempts']], ['parked', 'queued'])
 
-    def test_boolean_wait_does_not_replay_as_an_integer(self):
+    def test_malformed_wait_is_transition_only(self):
         self.begin_attempt()
-        self.dispatch(30, {'gap': None, 'retry_after_s': True}, gap=self.GAP)
-        self.dispatch(60, {'gap': None})
-        self.assertFalse(self.select(1000))
-        [prior] = self.artifact()['attempts']
-        self.assertEqual((prior['state'], prior['retry_at']), ('parked', None))
+        at = 30
+        for ordinal, wait in enumerate((True, None, '60', 60.0, 0, 3601), 1):
+            with self.subTest(wait=wait):
+                self.dispatch(at, {'gap': None, 'retry_after_s': wait}, gap=self.GAP)
+                self.dispatch(at + 30, {'gap': None})
+                self.assertFalse(self.select(at + 4000))
+                prior = self.artifact()['attempts'][-1]
+                self.assertEqual((prior['ordinal'], prior['state'], prior['retry_at']), (ordinal, 'parked', None))
+                self.board(at + 4001, {self.GAP: False})
+                self.board(at + 4002, {self.GAP: True})
+                at += 4002
+                self.assertTrue(self.select(at))
 
     def test_pending_and_uncorroborated_captured_reply_remain_fenced(self):
         self.begin_attempt()

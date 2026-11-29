@@ -15,7 +15,7 @@ workers=(
     'frontier frontier_collector.py watch'
     'desk-observe desk_observer.py watch-desk'
     'board-observe desk_observer.py watch-board'
-    'proof-recovery proof_recovery.py watch'
+    'proof-recovery proof_recovery.py watch --checked-only'
 )
 
 usage() {

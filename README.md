@@ -484,7 +484,9 @@ The controller automatically retains a trusted pinned build of a previously rele
 
 Only the sole desk scheduler selects a checked artifact, after a confirmed ordinary no-offer and on the next eligible intake turn while the producer is ready. A manual exact target, release, due renewal, capacity, STOP and transport fences keep their priority. On a matching `--proof-of` grant, dispatch copies only the verified bytes for the same statement, mode, imports and path into that generation's scratch. The lead uses the current scoped checker and publisher; there is no alternate publisher or unleased submission.
 
-A definitive exact empty with an explicit wait parks the artifact until that deadline. A bare no-offer parks until a fresh exact availability transition, not time, points, holders or an unrelated commit. Accepted paths and superseded artifacts retire without a desk request. An unresolved exact attempt stays journaled and fenced across restarts; do not retry without exact reconciliation.
+A correlated exact empty with a valid numeric wait parks the artifact until that deadline. A bare empty permits a fresh attempt after 30 minutes, or sooner on a confirmed transition to offerable for the exact gap. The scheduler considers the least recently attempted artifact first. Malformed waits require a confirmed offerability transition. Accepted paths and superseded artifacts retire without a desk request. Uncertain attempts stay fenced across restarts; never replay them.
+
+The EC2 recovery recipe runs `watch --checked-only`: it produces and retires checked artifacts without launching studies or processing nominations. The sole desk scheduler still owns all intake.
 
 On resume run `python3 proof_recovery.py status` and inspect the service PID and journal. Adopt one Main follower (async, no timeout) for actionable transitions:
 

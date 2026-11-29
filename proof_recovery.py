@@ -1,7 +1,7 @@
 """Run independent proof-method research and offer only checked recovery artifacts."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import ctypes
 import fcntl
 from functools import partial
@@ -211,9 +211,10 @@ def github_wait(db, now):
 
 
 class Controller:
-    def __init__(self, db, database, work, collection, attempts, executor, wake):
+    def __init__(self, db, database, work, collection, attempts, executor, wake, *, checked_only=False):
         self.db, self.database, self.work, self.collection = db, database, work, collection
         self.attempts, self.executor, self.wake = attempts, executor, wake
+        self.checked_only = checked_only
         self.active = {}
         self.reported = set()
         self.cancel = Event()
@@ -425,18 +426,19 @@ class Controller:
         self.pool_projection = changed
 
     def step(self):
-        now = time.time()
-        try:
-            expires = nomination.next_expiry(self.db)
-            if expires is not None and expires <= now:
-                with self.db:
-                    nomination.expire(self.db, now)
-        except sqlite3.OperationalError as exc:
-            if not _sqlite_busy(getattr(exc, 'sqlite_errorcode', 0)):
-                raise
-            # A failed expiry transaction rolls back before this hold. Do not
-            # start any work or replay a larger step across external effects.
-            return EXPIRY_BUSY
+        if not self.checked_only:
+            now = time.time()
+            try:
+                expires = nomination.next_expiry(self.db)
+                if expires is not None and expires <= now:
+                    with self.db:
+                        nomination.expire(self.db, now)
+            except sqlite3.OperationalError as exc:
+                if not _sqlite_busy(getattr(exc, 'sqlite_errorcode', 0)):
+                    raise
+                # A failed expiry transaction rolls back before this hold. Do not
+                # start any work or replay a larger step across external effects.
+                return EXPIRY_BUSY
         try:
             desk._guard_stop(self.work)
             stopped = False
@@ -448,18 +450,20 @@ class Controller:
             # No checked-pool offer, new study, or completion routing until
             # the trusted STOP guard can run. Keep existing futures intact.
             return STOP_READ_BUSY
+        # Replay the same passive archive in either mode; only full watch routes its study observations.
         source_current = feed.sync(
             self.db, self.collection, observe=None if stopped else partial(checked_pool.observe, self.work))
-        if stopped:
-            self.cancel.set()
-        elif self.cancel.is_set():
-            self.cancel = Event()
-        self._collect(source_current and not stopped)
-        backoff = github_wait(self.db, time.time())
-        if backoff != self.github_reported:
-            self.github_reported = backoff
-            if backoff is not None:
-                emit('github-backoff', retry_at=backoff or None)
+        if not self.checked_only:
+            if stopped:
+                self.cancel.set()
+            elif self.cancel.is_set():
+                self.cancel = Event()
+            self._collect(source_current and not stopped)
+            backoff = github_wait(self.db, time.time())
+            if backoff != self.github_reported:
+                self.github_reported = backoff
+                if backoff is not None:
+                    emit('github-backoff', retry_at=backoff or None)
         try:
             self._project()
             stages = named_intent.checked_stages(self.work) if source_current and not stopped else ()
@@ -468,7 +472,8 @@ class Controller:
                 raise
             return POOL_READ_BUSY
         if source_current and not stopped:
-            self._fill()
+            if not self.checked_only:
+                self._fill()
             self._offer_checked(stages)
             pin = feed.setting(self.db, 'pin')
             if pin != self.retired_pin and checked_pool.retire_accepted(self.work):
@@ -491,20 +496,24 @@ def status(db, work):
                {'id': r['id'], 'gap': r['gap'], 'phase': r['phase']} for r in rows]}
 
 
-def watch(db, database, work, collection, directory):
+def watch(db, database, work, collection, directory, *, checked_only=False):
     lock = os.open(directory / 'owner.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(lock, 'rb') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         attempts = directory / 'attempts'
-        attempts.mkdir(mode=0o700, exist_ok=True)
+        if not checked_only:
+            attempts.mkdir(mode=0o700, exist_ok=True)
         wake = Wake()
         try:
             for path in (collection, work / 'desk', directory):
                 wake.watch(path)
             gate = os.open(directory / checked_pool.GATE_NAME, os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            with os.fdopen(gate, 'rb') as gate_stream, ThreadPoolExecutor(max_workers=SLOTS) as executor:
-                controller = Controller(db, database, work, collection, attempts, executor, wake)
-                controller.recover()
+            with (os.fdopen(gate, 'rb') as gate_stream,
+                  (nullcontext() if checked_only else ThreadPoolExecutor(max_workers=SLOTS)) as executor):
+                controller = Controller(db, database, work, collection, attempts, executor, wake,
+                                        checked_only=checked_only)
+                if not checked_only:
+                    controller.recover()
                 previous = None
                 while True:
                     sources = controller.step()
@@ -519,8 +528,9 @@ def watch(db, database, work, collection, directory):
                         emit('ready' if sources == 'current' else 'source-hold', slots=SLOTS, pool_enabled=pool_ready,
                              **cursor, **problem)
                         previous = sources, pool_ready
-                    due = [] if journal_busy else [t for t in (github_wait(db, time.time()),
-                                                               nomination.next_expiry(db)) if t]
+                    due = []
+                    if not checked_only and not journal_busy:
+                        due.extend(t for t in (github_wait(db, time.time()), nomination.next_expiry(db)) if t)
                     if sources in SQLITE_HOLDS:
                         # Lock release or hot rollback may not produce a matching journal event.
                         due.append(time.time() + 1)
@@ -540,7 +550,9 @@ def main(argv=None):
     )
     parser.add_argument('--work', type=Path, default=desk.WORK)
     sub = parser.add_subparsers(dest='command', required=True)
-    sub.add_parser('watch')
+    watch_parser = sub.add_parser('watch')
+    watch_parser.add_argument('--checked-only', action='store_true',
+                              help='offer released checked artifacts without running independent studies')
     sub.add_parser('status')
     finding = sub.add_parser('finding', help='read an exact independent research finding')
     finding.add_argument('attempt')
@@ -560,7 +572,7 @@ def main(argv=None):
     with connect(database) as db:
         if args.command == 'watch':
             db.executescript(SCHEMA)
-            watch(db, database, work, collection, directory)
+            watch(db, database, work, collection, directory, checked_only=args.checked_only)
         elif args.command == 'status':
             print(encode(status(db, work)))
         elif args.command == 'nominate':
