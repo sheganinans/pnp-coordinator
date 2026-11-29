@@ -1539,6 +1539,23 @@ class DeskCommands(unittest.TestCase):
                 "SELECT id,closed FROM lease WHERE gap='L-meta-1' ORDER BY id"
             )], [(str(UUID(int=1)), "superseded"), (str(UUID(int=6)), None)])
 
+    def test_received_503_release_frees_local_slot_without_acknowledging_release(self):
+        for n in range(1, 6):
+            self.acquire(n)
+        self.cmd("release", "L-meta-1", "other", response=desk.Reply(503, None, b"unavailable"), code=2)
+        incident, = self.status()["pending"]
+        self.advance()
+        start = self.now
+        self.run_schedule(ordinary_only=False, jumps=[start + 1], requests=[
+            (start, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], [incident])
+        self.assertEqual(state["fenced_releases"], [incident["id"]])
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertIn("L-meta-6", state["undispatched"])
+        self.assertIn("L-meta-1", [row["gap"] for row in state["active"]])
+
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
         expiry = self.now + 1000
         data = receipt(1)
