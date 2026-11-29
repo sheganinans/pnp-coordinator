@@ -11,6 +11,7 @@ workers=(
     'lifecycle lifecycle_runner.py run'
     'repair repair_inbox.py watch'
     'github-alerts github_alerts.py watch'
+    'github-discussions github_discussion_alerts.py 74051 56604 66526'
     'policy upstream_policy.py watch'
     'prune prune_runs.py watch'
     'frontier frontier_collector.py watch'

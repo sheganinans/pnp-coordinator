@@ -415,6 +415,8 @@ The authenticated participation inbox covers replies and updates to upstream Dis
 
 GitHub's inbox exposes the latest activity per thread, not a comment stream; it can combine several replies or keep `mention` as the reason after later activity. Treat the link as an attention signal, not proof of a new direct mention or authority to act. Muted or otherwise undelivered notifications cannot be recovered from this inbox. Retain exact-thread watchers where comment-by-comment delivery matters and the own-PR observer for exact head/verdict handling; don't spawn duplicate follow-up jobs.
 
+For time-sensitive operational threads, use one `pnp-ec2-github-discussions.service` (`bash ops/ec2-workers.sh plan github-discussions`). It batches the selected public Discussions in one GraphQL poll every 30 seconds on the normal path, tracks individual comments and nested replies, and skips our own comments. The list follows the desk 503 recovery (#74051), silent lease withdrawal (#56604), and checker resource proposals (#66526). Keep it small and remove settled threads. Adopt one Main journal follower as above with the unit name changed and `^priority discussion (alert |fault |ready;)` as grep and notify. Recover retained links with `python3 github_alerts.py recent --state .workdir/github-alerts/discussions.sqlite3 --after SEQUENCE`. This faster path does not replace the general inbox or authorize any desk operation.
+
 ## Replaying a proof family
 
 Use the posted statement, not its title or leaderboard credit, to define the family. Pick an accepted proof by its hypotheses and method; record the exact SHA and path. An open PR can flag a race or an obstruction, not supply trusted source.
