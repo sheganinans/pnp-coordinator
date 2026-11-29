@@ -60,6 +60,8 @@ Keep the EC2 Omp profiles separate from the laptop's global configuration. Do no
 
 Install `ops/ec2-live.yml` as `pnp-live/agent/config.yml`; `.omp/` contains project guidance, roles and LSP configuration. Sign in to the approved Codex accounts in the isolated profile (`OMP_PROFILE=pnp-live omp login openai-codex-device`). Resume the chosen Main transcript to preserve thinking and service-tier overrides. Before arming, verify the effective Main and native proof lead model route; a fallback model in an unauthenticated rehearsal is not a valid production route.
 
+Optional Cerebras chat uses the same isolated `pnp-live` profile and the shipped provider. `bash ops/cerebras.sh catalog` verifies that the exact `cerebras/gpt-oss-120b` model is selectable without running inference; `bash ops/cerebras.sh chat` opens a separate ephemeral, tool-free chat and sends no prompt on startup. Both load the owner-delivered private credential only for that invocation. Neither attaches to Native Main, changes the Sol default or Worker routes, or enables a benchmark cell.
+
 Install `ops/pnp-standby.service` into `~/.config/systemd/user/`, reload the user manager, then `systemctl --user enable --now pnp-standby.service`. Inspect from SSH without opening a second Omp process:
 
 ```sh
