@@ -64,7 +64,8 @@ SPACING = 5
 REQUEST_TIMEOUT = 30
 INTAKE_TIMEOUT = 15
 CAPACITY = 5
-BEAT_INTERVAL = 600
+BEAT_INTERVAL = 300
+LEGACY_FIRST_BEAT_LEAD = 600
 POLL_INTERVAL = 15
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
@@ -152,6 +153,8 @@ CREATE TABLE IF NOT EXISTS lease (
     id TEXT PRIMARY KEY, gap TEXT NOT NULL, receipt BLOB NOT NULL,
     expiry REAL NOT NULL, beat REAL, closed TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS held ON lease(gap) WHERE closed IS NULL;
+CREATE TABLE IF NOT EXISTS lease_grant (
+    lease TEXT PRIMARY KEY REFERENCES lease(id), received REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS dispatched (
     lease TEXT PRIMARY KEY REFERENCES lease(id), at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS release_queue (
@@ -511,8 +514,16 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
                 incidents, fences = _pending_admission(db)
                 out.update(incidents)
                 out["active"] = []
-                for row in db.execute("SELECT id,gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap"):
+                has_grant_times = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='lease_grant'").fetchone()
+                leases = ("SELECT l.id,l.gap,l.expiry,l.beat,g.received AS granted_at FROM lease l "
+                          "LEFT JOIN lease_grant g ON g.lease=l.id WHERE l.closed IS NULL ORDER BY l.gap"
+                          if has_grant_times else
+                          "SELECT id,gap,expiry,beat,NULL AS granted_at FROM lease WHERE closed IS NULL ORDER BY gap")
+                for row in db.execute(leases):
                     lease = {key: row[key] for key in ("gap", "expiry", "beat")}
+                    if row["granted_at"] is not None:
+                        lease["granted_at"] = row["granted_at"]
                     if fence := fences.get(row["id"]):
                         lease[f"{fence['action']}_fenced"] = fence["id"]
                     out["active"].append(lease)
@@ -724,6 +735,7 @@ def apply_reply(db, req, reply, received, a, now):
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
+        db.execute("INSERT INTO lease_grant(lease,received) VALUES(?,?)", (token, received))
         db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone():
             db.execute("DELETE FROM intake_proof_target WHERE gap=?", (gap,))
@@ -1088,7 +1100,9 @@ def _schedule_plan(state, now):
             if not lease.get("release_fenced") and not lease.get("beat_fenced"):
                 expired = expired or gap
         elif gap not in pending:
-            due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
+            if beat is None:
+                beat = lease.get("granted_at")
+            due = expiry - LEGACY_FIRST_BEAT_LEAD if beat is None else beat + BEAT_INTERVAL
             if now >= min(due, expiry - REQUEST_TIMEOUT):
                 candidate = (expiry, gap)
                 renew = candidate if renew is None else min(renew, candidate)

@@ -1233,6 +1233,19 @@ class DeskCommands(unittest.TestCase):
                 } | ({"retry_after_s": hint} if hint is not None else {}))
         self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
 
+    def test_first_and_subsequent_renewals_use_the_confirmed_contact_time(self):
+        grant_at = self.now
+        expiry = grant_at + 1200
+        data = receipt(1)
+        data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
+        self.cmd("next", response=reply(data))
+        beat = ("beat", {"lease": str(UUID(int=1))}, reply({"lease": data["lease"]}))
+        self.run_schedule(
+            arm=False, jumps=[grant_at + 299, grant_at + 300, grant_at + 599, grant_at + 600],
+            requests=[(grant_at + 300, *beat), (grant_at + 600, *beat)],
+        )
+        self.assertEqual(self.status()["active"][0]["beat"], grant_at + 600)
+
     def test_schedule_renews_30_seconds_before_expiry_if_normal_beat_would_expire(self):
         expiry = self.now + 15 + desk.BEAT_INTERVAL
         data = receipt(1)
@@ -1275,7 +1288,8 @@ class DeskCommands(unittest.TestCase):
         def checkpoints():
             self.cmd("queue-release", third, "other")
             yield start + 1
-            yield from (first + 260, first + 265, first + 270, first + 600, second + 600, first + 800)
+            yield from (first + 260, first + 265, first + 270, first + desk.BEAT_INTERVAL,
+                        second + desk.BEAT_INTERVAL, second + desk.BEAT_INTERVAL + 1)
 
         log = self.run_schedule(
             jumps=checkpoints(),
@@ -1286,8 +1300,10 @@ class DeskCommands(unittest.TestCase):
                 (first + 260, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(4))),
                 (first + 265, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(5))),
                 (first + 270, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
-                (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
-                (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
+                (first + desk.BEAT_INTERVAL, "beat", {"lease": str(UUID(int=1))},
+                 reply({"lease": receipt(1)["lease"]})),
+                (second + desk.BEAT_INTERVAL, "beat", {"lease": str(UUID(int=2))},
+                 reply({"lease": receipt(2)["lease"]})),
             ],
         )
         self.assertIn("uncertain", log)
@@ -1298,7 +1314,8 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual((item["action"], item["gap"], item["sent"]), ("next", None, start))
         self.assertEqual(state["quarantined_intake"], [item["id"]])
         self.assertEqual(state["intake"]["blocker"], "at_capacity")
-        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600, None, None, None])
+        self.assertEqual([r["beat"] for r in state["active"]],
+                         [first + desk.BEAT_INTERVAL, second + desk.BEAT_INTERVAL, None, None, None])
         self.assertIn("L-meta-4", state["undispatched"])
         self.assertIn("L-meta-5", state["undispatched"])
 
@@ -1620,6 +1637,7 @@ class DeskCommands(unittest.TestCase):
         self.assertIn("L-meta-1", [row["gap"] for row in state["active"]])
 
     def test_schedule_does_not_request_at_capacity_but_fills_a_confirmed_loss(self):
+        grant_at = self.now
         expiry = self.now + 1000
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
@@ -1627,9 +1645,9 @@ class DeskCommands(unittest.TestCase):
         for n in range(2, 6):
             self.acquire(n)
         self.advance()
-        due = expiry - 600
+        due = grant_at + desk.BEAT_INTERVAL
         log = self.run_schedule(
-            jumps=[self.now + 1, due - 1, due, due + 4, due + 5, due + 20],
+            jumps=[self.now + 1, due - 1, due, due + 4, due + 5, due + 6],
             requests=[
                 (due, "beat", {"lease": str(UUID(int=1))}, reply(status=410, retry="73")),
                 (due + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
