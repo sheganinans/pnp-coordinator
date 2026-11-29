@@ -337,6 +337,90 @@ class RepairInbox(unittest.TestCase):
         self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
         self.assertEqual(inbox.feedback_pending(self.work), items[2:])
 
+    def test_open_feedback_gets_a_bounded_share_without_skipping_closed(self):
+        now = 1795800000
+        open_prs = set(range(PR, PR + 23))
+        closed_prs = set(range(1000, 1169))
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr,polled,closed) VALUES (?,?,?)',
+                           [(number, now - 1, None) for number in sorted(open_prs)] +
+                           [(number, now - 100, now - 120) for number in sorted(closed_prs)] +
+                           [(2000, None, now - inbox.FEEDBACK_CLOSED_GRACE - 1)])
+        first_open, first_closed = set(), set()
+        calls = []
+
+        def read(route):
+            calls.append(route)
+            parts = route.split('/')
+            number = int(parts[1])
+            self.assertIn(number, open_prs | closed_prs)
+            if len(parts) == 2:
+                return dict(self.pr, number=number, html_url=f'{inbox.WEB}/pull/{number}',
+                            state='open' if number in open_prs else 'closed', closed_at=STARTED,
+                            updated_at=STARTED)
+            if number == PR and route == f'issues/{PR}/comments?per_page=30&page=1':
+                return [dict(id=95, updated_at=STARTED, user={'login': 'someone'}, body='Review found an issue.')]
+            self.assertIn(route, [path.format(pr=number) + '?per_page=30&page=1'
+                                  for _, path, _ in inbox.FEEDBACK_ROUTES])
+            return []
+
+        discovered = None
+        for tick in range(12):
+            calls.clear()
+            self.assertEqual(inbox.feedback_scan(self.work, api=read, clock=lambda: now + tick * 90), [])
+            pulls = {int(route.split('/')[1]) for route in calls if route.count('/') == 1}
+            self.assertEqual((len(calls), len(pulls), len(pulls & closed_prs)), (12, 3, 1))
+            first_open.update(pulls & open_prs)
+            first_closed.update(pulls & closed_prs)
+            if discovered is None and inbox.feedback_pending(self.work, PR):
+                discovered = tick
+        self.assertEqual(first_open, open_prs)
+        self.assertEqual(len(first_closed), 12)
+        self.assertIsNotNone(discovered)
+        item, = inbox.feedback_pending(self.work, PR)
+        self.assertEqual(item['url'], f'{inbox.WEB}/pull/{PR}#issuecomment-95')
+
+    def test_closed_turn_runs_when_deadline_allows_only_one_pr(self):
+        now = 1795800000
+        closed = 102
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr,polled,closed) VALUES (?,?,?)',
+                           [(PR, now - 1, None), (closed, now - 1, now - 2)])
+        calls = []
+
+        def read(route):
+            calls.append(route)
+            if route == PR_ROUTE:
+                return self.pr
+            self.assertEqual(route, f'pulls/{closed}')
+            return dict(self.pr, number=closed, html_url=f'{inbox.WEB}/pull/{closed}',
+                        state='closed', closed_at=STARTED, updated_at=STARTED)
+
+        for tick, number in enumerate((PR, closed, PR, closed)):
+            calls.clear()
+            with patch.object(inbox.time, 'monotonic', side_effect=lambda: 21 if calls else 0):
+                self.assertEqual(inbox.feedback_scan(self.work, api=read, clock=lambda: now + 90 * tick), [])
+            self.assertEqual(calls, [f'pulls/{number}'])
+
+    def test_only_exact_current_rejection_loses_the_preference_slot(self):
+        self.assertEqual(len(self.scan()['pending']), 1)
+        now = 1795800000
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr,polled,closed) VALUES (?,?,?)',
+                           [(102, now - 10, None), (PR, now - 9, None), (103, now - 8, None),
+                            (104, now - 20, now - 120)])
+
+        def selected():
+            return {row['pr'] for row in inbox._feedback_targets(self.work, now, ())}
+
+        self.assertEqual(selected(), {102, 103, 104})
+        with desk._journal(desk._desk_directory(self.work)) as db, db:
+            db.execute('UPDATE lead_job SET revision=2,commit_sha=? WHERE pr=?', ('f' * 40, PR))
+        self.assertEqual(selected(), {102, PR, 104})
+
     def test_feedback_pagination_persists_and_edits_supersede_unread_versions(self):
         first = dict(id=31, user={'login': 'another-user'}, updated_at=STARTED, body='old')
         edited = dict(first, body='new')

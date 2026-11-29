@@ -482,6 +482,37 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
     return dict(pending=notices, withheld=withheld, runs_considered=considered, bounded=limited, issues=issues)
 
 
+def _feedback_batch(db, cutoff, has_jobs):
+    order = 'ORDER BY coalesce(polled,0),pr DESC LIMIT ?'
+    opened = db.execute(f'SELECT * FROM feedback_pr WHERE closed IS NULL {order}', (FEEDBACK_BATCH,)).fetchall()
+    closed = db.execute(f'SELECT * FROM feedback_pr WHERE closed>=? {order}', (cutoff, FEEDBACK_BATCH)).fetchall()
+    if not opened:
+        return closed
+
+    # Retain oldest-open coverage even when an exact rejection is already known.
+    # An ordinary comment, review, or observed PR head is not an exact verdict.
+    if len(opened) > 1 and has_jobs and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notice'").fetchone():
+        waiting = db.execute(f'''SELECT f.* FROM feedback_pr f
+            WHERE f.closed IS NULL AND f.pr<>? AND NOT EXISTS (
+                SELECT 1 FROM submission.lead_job j JOIN notice n
+                  ON (n.pr,n.revision,n.head)=(j.pr,j.revision,j.commit_sha)
+                WHERE j.pr=f.pr AND j.phase='submitted' AND j.reason='submitted')
+            {order}''', (opened[0]['pr'], 1)).fetchone()
+        if waiting is not None:
+            opened[1:] = [waiting, *(row for row in opened[1:] if row['pr'] != waiting['pr'])]
+    if not closed:
+        return opened[:FEEDBACK_BATCH]
+
+    # Reserve one slot for recent closed PRs. If the common deadline repeatedly
+    # allows only one PR, the lane not served by the previous scan starts next.
+    last_open, last_closed = db.execute('''SELECT
+        coalesce(max(CASE WHEN closed IS NULL THEN polled END),0),
+        coalesce(max(CASE WHEN closed>=? THEN polled END),0) FROM feedback_pr''', (cutoff,)).fetchone()
+    first = [closed[0], opened[0]] if last_closed < last_open else [opened[0], closed[0]]
+    return (first + opened[1:] + closed[1:])[:FEEDBACK_BATCH]
+
+
 def _feedback_targets(work, now, numbers):
     with open_inbox(work) as db:
         db.row_factory = sqlite3.Row
@@ -490,15 +521,17 @@ def _feedback_targets(work, now, numbers):
             return [dict(db.execute('SELECT * FROM feedback_pr WHERE pr=?', (number,)).fetchone()
                          or {'pr': number}) for number in numbers]
         ledger = work / 'desk' / 'state.sqlite3'
+        has_jobs = False
         if ledger.exists():
             db.execute('ATTACH DATABASE ? AS submission', (f'{ledger.as_uri()}?mode=ro',))
             with db:
-                if db.execute("SELECT 1 FROM submission.sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
+                has_jobs = db.execute(
+                    "SELECT 1 FROM submission.sqlite_master WHERE type='table' AND name='lead_job'").fetchone()
+                if has_jobs:
                     db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
                                   SELECT pr FROM submission.lead_job
                                   WHERE phase='submitted' AND reason='submitted' AND pr>0""")
-        return list(map(dict, db.execute("""SELECT * FROM feedback_pr WHERE closed IS NULL OR closed>=?
-            ORDER BY coalesce(polled,0),pr DESC LIMIT ?""", (now - FEEDBACK_CLOSED_GRACE, FEEDBACK_BATCH))))
+        return [dict(row) for row in _feedback_batch(db, now - FEEDBACK_CLOSED_GRACE, has_jobs)]
 
 
 def _feedback_pr(api, number):
