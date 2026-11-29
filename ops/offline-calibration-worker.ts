@@ -16,9 +16,7 @@ const baseUrl = 'https://api.cerebras.ai/v1';
 const marker = 'offline-calibration-local-marker';
 const socket = '/inference.sock';
 const maxTokens = 4096;
-const maxCalls = 6;
-const maxRequestBytes = 65536;
-const maxTotalBytes = 262144;
+const maxRequestBytes = 2 * 1024 * 1024;
 const hex = /^[0-9a-f]{64}$/;
 
 function require(condition: unknown, message: string): asserts condition {
@@ -103,9 +101,9 @@ async function run() {
         (wire.max_tokens ?? wire.max_completion_tokens) === maxTokens, 'incorrect completions wire model, effort, or cap');
       require(wire.tools?.some((tool: { function?: { name?: string } }) => tool.function?.name === scope),
         'missing exact scoped completion tool in Worker request');
-      if (body.byteLength > maxRequestBytes || requestBytes + body.byteLength > maxTotalBytes || attempted >= maxCalls) {
-        if (!boundaryFailure) stopAtTerminal('inference_cap_exhausted');
-        throw new Error('inference cap exhausted before a valid terminal outcome');
+      if (body.byteLength > maxRequestBytes) {
+        if (!boundaryFailure) stopAtTerminal('request_context_limit');
+        throw new Error('request exceeds the per-call byte limit');
       }
       // Read again after yielding while inspecting the body, before any byte
       // is handed to the socket. This also gates adapter-internal retries.

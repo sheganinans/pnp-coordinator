@@ -11,10 +11,7 @@ const supported: Record<string, true> = {
   tools: true, tool_choice: true, parallel_tool_calls: true, presence_penalty: true, frequency_penalty: true,
 };
 
-type Limits = {
-  calls: number; requestBytes: number; requestBytesPerCall: number;
-  outputTokens: number; outputTokensPerCall: number; wallMs: number;
-};
+type Limits = { requestBytesPerCall: number; outputTokensPerCall: number; wallMs: number };
 
 // Call only from the host broker. The socket, never the credential or host
 // network, is mounted in the Worker. No configuration or env var gets the key.
@@ -62,7 +59,7 @@ async function readBounded(request: Request, max: number) {
       if (bytes > max) throw new Error('oversize body');
       text += decoder.decode(value, { stream: true });
     }
-    return { bytes, body: JSON.parse(text + decoder.decode()) };
+    return JSON.parse(text + decoder.decode());
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -70,33 +67,26 @@ async function readBounded(request: Request, max: number) {
 
 const fail = (status: number, error: string) => Response.json({ error }, { status });
 
-// One broker per timed arm. Limits are explicit; there are no production
-// defaults. Byte limit is cumulative accepted UTF-8 request bytes, not a claim
-// about provider-side tokenization or hidden prompt overhead.
+// The per-request byte clamp bounds the broker read, not the provider's tokenization.
+// Neither this broker nor the Worker limits the number of turns before the deadline.
 export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fetch = fetch) {
-  if (![limits.calls, limits.requestBytes, limits.requestBytesPerCall,
-    limits.outputTokens, limits.outputTokensPerCall, limits.wallMs].every(
+  if (![limits.requestBytesPerCall, limits.outputTokensPerCall, limits.wallMs].every(
     n => Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647,
-  ) || limits.requestBytesPerCall > limits.requestBytes || limits.outputTokensPerCall > limits.outputTokens) {
+  )) {
     throw new Error('explicit positive safe-integer benchmark limits required');
   }
   const stop = AbortSignal.timeout(limits.wallMs);
-  let calls = 0, requestBytes = 0, outputTokens = 0;
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (url.pathname !== route || url.search) return fail(404, 'route denied');
     if (request.method !== 'POST') return fail(405, 'method denied');
     if (stop.aborted) return fail(408, 'arm deadline');
-    if (calls >= limits.calls || requestBytes >= limits.requestBytes || outputTokens >= limits.outputTokens) {
-      return fail(429, 'arm budget exhausted');
-    }
     if (request.headers.get('content-type')?.split(';', 1)[0] !== 'application/json') {
       return fail(415, 'expected JSON');
     }
-    let decoded;
-    try { decoded = await readBounded(request, Math.min(limits.requestBytesPerCall, limits.requestBytes - requestBytes)); }
+    let body;
+    try { body = await readBounded(request, limits.requestBytesPerCall); }
     catch { return fail(400, 'invalid or oversize JSON'); }
-    const { body, bytes } = decoded;
     if (!body || Object.keys(body).some(field => !Object.hasOwn(supported, field)) ||
         (body.tools !== undefined && (!Array.isArray(body.tools) ||
           body.tools.some((tool: { type?: unknown } | null) => tool?.type !== 'function')))) {
@@ -109,16 +99,8 @@ export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fe
     const caps = ['max_tokens', 'max_completion_tokens'].filter(field => Object.hasOwn(body, field));
     const output = body[caps[0]];
     if (caps.length !== 1 || !Number.isSafeInteger(output) || output < 1) return fail(400, 'missing exact output cap');
-    // Reservation is synchronous and happens before the external request. A
-    // provider failure, disconnect, or ambiguous response does not refund it.
     if (stop.aborted) return fail(408, 'arm deadline');
-    if (calls >= limits.calls || requestBytes + bytes > limits.requestBytes ||
-      output > limits.outputTokensPerCall || outputTokens + output > limits.outputTokens) {
-      return fail(429, 'arm budget exhausted');
-    }
-    calls++;
-    requestBytes += bytes;
-    outputTokens += output;
+    if (output > limits.outputTokensPerCall) return fail(429, 'per-request output limit');
     try {
       const response = await send(cerebrasEndpoint, {
         method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },

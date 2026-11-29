@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { cerebrasHighHandler, readDesignatedCredential } from './offline-cerebras-route';
 
-const routeLimits = { calls: 6, requestBytes: 256 * 1024, requestBytesPerCall: 64 * 1024,
-  outputTokens: 24_576, outputTokensPerCall: 4096, wallMs: 300_000 };
+const routeLimits = { requestBytesPerCall: 2 * 1024 * 1024, outputTokensPerCall: 4096, wallMs: 300_000 };
 const model = 'cerebras/gpt-oss-120b';
 const requiredControls = ['wire', 'multinode_socket', 'scope_stop', 'prelude_valid', 'prelude_wrong_statement',
   'prelude_placeholder', 'prelude_mutation'];
@@ -47,7 +46,8 @@ async function prepare(config: any) {
   const auth = JSON.parse(await pinned(config.authority));
   const queue = JSON.parse(await pinned(config.queue));
   const pool = JSON.parse(await pinned(config.pool));
-  need(auth.queue_sha256 === config.queue.sha256 && auth.pool_sha256 === config.pool.sha256 &&
+  need(auth.version === 2 && auth.batch === 'high-2' && auth.turn_and_aggregate_limits === 'none' &&
+    auth.queue_sha256 === config.queue.sha256 && auth.pool_sha256 === config.pool.sha256 &&
     listEqual(auth.authorized_positions, [1, 8]) && auth.numeric_arm_limit === 8 && auth.max_parallel === 1 &&
     listEqual(auth.remaining_positions_held, [9, 64]) && auth.separate_billable_smoke === false &&
     auth.automatic_resume === false, 'authority is not the eight-arm serial approval');
@@ -55,6 +55,13 @@ async function prepare(config: any) {
     queue.execution_policy.remaining.state === 'held_by_operator' && queue.execution_policy.remaining.automatic_resume === false,
     'precommitted queue/hold mismatch');
   need(pool.origin === 'independent' && pool.cases.length === 8 && config.arms?.length === 8, 'expected exact independent pool');
+  need(config.previousTerminals?.length === caseOrder.length, 'expected the complete predecessor block');
+  for (let i = 0; i < caseOrder.length; i++) {
+    const prior = JSON.parse(await pinned(config.previousTerminals[i]));
+    need(prior.position === i + 1 && prior.case === caseOrder[i] &&
+      ['submitted_unchecked', 'finished_without_candidate', 'no_candidate'].includes(prior.outcome),
+      'predecessor block is not settled');
+  }
   for (const control of requiredControls) {
     need(config.controls?.[control]?.outcome === 'passed', `missing preflight evidence: ${control}`);
     await pinned(config.controls[control].evidence);
@@ -114,7 +121,7 @@ async function main() {
   // Never reopen an existing queue directory: interrupted provider effects
   // are uncertain and cannot silently become a fresh arm.
   await mkdir(results, { mode: 0o700 });
-  await exclusive(join(dirname(config.authority.path), `queue.${config.queue.sha256}.started.json`),
+  await exclusive(join(dirname(config.authority.path), `queue.${config.queue.sha256}.high-2.started.json`),
     { config_sha256: digest, at: Date.now(), arms: 8 });
   await exclusive(join(results, 'queue.started.json'), { config_sha256: digest, at: Date.now(), arms: 8 });
   const key = await readDesignatedCredential(credential);
@@ -132,7 +139,10 @@ async function main() {
     const tiers = new Set<string>();
     const send = (async (url: RequestInfo | URL, init?: RequestInit) => {
       calls++;
-      sentAt ??= Date.now();
+      if (sentAt === null) {
+        sentAt = Date.now();
+        console.log(`Calibration first request ${arm.position}/8 ${arm.case}`);
+      }
       const response = await fetch(url, init);
       if (response.ok) successful++;
       const header = response.headers.get('x-service-tier') ?? response.headers.get('service-tier');
@@ -170,8 +180,20 @@ async function main() {
         worker_outcome: code === 124 ? 'hard_wall' : 'exited_or_setup_failed', worker_exit_code: code, limits: routeLimits,
       });
     }
-    need(code === 0 && successful > 0 && calls <= routeLimits.calls, 'arm did not reach an exact safe terminal result; queue stopped');
     const resultDir = join(childRoot, 'result');
+    if (code === 124 && sentAt !== null && successful > 0 &&
+        !(await lstat(resultDir).catch(error => { if (error.code !== 'ENOENT') throw error; }))) {
+      const first = JSON.parse((await childResult(join(childRoot, '.workdir'), 'first-input.json', 256)).toString());
+      need(Number.isSafeInteger(first.first_input_ms) && first.first_input_ms > 0 &&
+        first.first_input_ms <= sentAt, 'missing exact first-input time after the hard wall');
+      await exclusive(join(work, 'terminal.json'), {
+        position: arm.position, case: arm.case, outcome: 'wall_censored', calls,
+        first_input_ms: first.first_input_ms, first_hosted_at_ms: sentAt, observed_end_ms: Date.now(),
+      });
+      console.log(`Calibration terminal ${arm.position}/8 ${arm.case} wall_censored`);
+      continue;
+    }
+    need((code === 0 || code === 124) && successful > 0, 'arm did not reach an exact safe terminal result; queue stopped');
     let outcome;
     try { outcome = JSON.parse((await childResult(resultDir, 'result.json', 64 * 1024)).toString()); }
     catch { throw new Error('invalid child receipt; queue stopped'); }

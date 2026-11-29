@@ -29,7 +29,7 @@ test('a networkless child reaches only the host Unix socket, not a host key or n
     return new Response('data: [DONE]\n\n');
   }) as typeof fetch;
   const server = Bun.serve({ unix: socket, fetch: cerebrasHighHandler('host-fixture', {
-    calls: 1, requestBytes: 1024, requestBytesPerCall: 1024, outputTokens: 32, outputTokensPerCall: 32, wallMs: 4000,
+    requestBytesPerCall: 1024, outputTokensPerCall: 32, wallMs: 4000,
   }, fakeUpstream) });
   try {
     const proc = Bun.spawn([bwrap, '--unshare-all', '--new-session', '--die-with-parent', '--clearenv',

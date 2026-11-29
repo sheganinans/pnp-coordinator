@@ -198,13 +198,12 @@ def freeze(attempted, request_bytes, no_candidate_reason):
     terminal_at = row['submitted_at'] if phase == 'queued' else release['queued'] if phase == 'release' else time.time()
     end = round(terminal_at * 1000)
     require(isinstance(start, int) and start > 0 and end >= start, 'invalid task timing')
-    require(1 <= attempted <= 6 and 0 < request_bytes <= 262144, 'invalid observed inference counts')
+    require(attempted >= 1 and request_bytes > 0, 'invalid observed inference counts')
     data.update(outcome={'queued': 'submitted_unchecked', 'release': 'finished_without_candidate', 'working': 'no_candidate'}[phase],
                 route='cerebras/gpt-oss-120b', model='cerebras/gpt-oss-120b', effective_effort='high', requested_effort='high',
                 first_input_ms=start, frozen_at_ms=end, elapsed_ms=end - start, checker_runs=0, pr_writes=0,
                 attempted_calls=attempted, serialized_request_bytes=request_bytes,
-                cap={'attempted_calls': 6, 'request_bytes_per_call': 65536, 'request_bytes_total': 262144,
-                     'requested_output_tokens_per_call': 4096, 'requested_output_tokens_total': 24576, 'wall_ms': 300000})
+                cap={'request_bytes_per_call': 2 * 1024 * 1024, 'requested_output_tokens_per_call': 4096, 'wall_ms': 300000})
     out = ROOT / '.terminal'
     out.mkdir(mode=0o700)
     if phase == 'queued':
@@ -221,7 +220,7 @@ def freeze(attempted, request_bytes, no_candidate_reason):
             require(row['reason'] in lifecycle.UNRESOLVED, 'invalid finish reason')
             data['finish_reason'] = row['reason']
         else:
-            require(no_candidate_reason in ('native_task_returned', 'inference_cap_exhausted'), 'invalid no-candidate outcome')
+            require(no_candidate_reason in ('native_task_returned', 'request_context_limit'), 'invalid no-candidate outcome')
             data['no_candidate_reason'] = no_candidate_reason
     exclusive_durable(out / 'result.json', json_bytes(data))
     fsync_dir(out)

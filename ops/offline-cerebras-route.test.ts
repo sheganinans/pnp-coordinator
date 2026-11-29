@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os';
 import { cerebrasEndpoint, cerebrasHighHandler, readDesignatedCredential, workerCerebrasFetch } from './offline-cerebras-route';
 
 const fakeKey = 'local-test-not-a-credential';
-const limits = { calls: 1, requestBytes: 4096, requestBytesPerCall: 2048,
-  outputTokens: 128, outputTokensPerCall: 128, wallMs: 4000 };
+const limits = { requestBytesPerCall: 2048, outputTokensPerCall: 128, wallMs: 4000 };
 const body = { model: 'gpt-oss-120b', reasoning_effort: 'high', stream: true,
   messages: [{ role: 'user', content: 'Fixture' }], max_completion_tokens: 128 };
 const request = (payload: object, endpoint = cerebrasEndpoint) => new Request(endpoint, {
@@ -55,7 +54,6 @@ test('stock SDK High flows through private socket, with no Worker credential for
     }).result();
     expect(result.errorMessage).toBeUndefined();
     expect(result.content.some((part: { type: string; text?: string }) => part.type === 'text' && part.text === 'OK')).toBe(true);
-    expect((await scopedFetch(request(body))).status).toBe(429);
     expect(forwarded).toBe(1);
   } finally {
     await server.stop(true);
@@ -63,10 +61,10 @@ test('stock SDK High flows through private socket, with no Worker credential for
   }
 }, 6000);
 
-test('oversize, model changes, native tools and ambiguous attempts cannot expand a quota', async () => {
+test('invalid route, shape and per-request caps prevent forwarding without retrying failures', async () => {
   let attempts = 0;
   const failedUpstream = (async () => { attempts++; throw new Error('ambiguous'); }) as typeof fetch;
-  const handler = cerebrasHighHandler(fakeKey, { ...limits, calls: 3 }, failedUpstream);
+  const handler = cerebrasHighHandler(fakeKey, limits, failedUpstream);
   expect((await handler(request(body, `${cerebrasEndpoint}?redirect=bypass`))).status).toBe(404);
   expect((await handler(request({ ...body, model: 'other-model' }))).status).toBe(400);
   expect((await handler(request({ ...body, reasoning_effort: 'low' }))).status).toBe(400);
@@ -74,12 +72,22 @@ test('oversize, model changes, native tools and ambiguous attempts cannot expand
   expect((await handler(request({ ...body, messages: ['x'.repeat(2048)] }))).status).toBe(400);
   expect((await handler(request({ ...body, max_tokens: 128 }))).status).toBe(400);
   expect((await handler(request({ ...body, max_completion_tokens: 129 }))).status).toBe(429);
-  const limitByCall = cerebrasHighHandler(fakeKey, { ...limits, outputTokens: 256 }, failedUpstream);
-  expect((await limitByCall(request({ ...body, max_completion_tokens: 129 }))).status).toBe(429);
   expect(attempts).toBe(0);
-  const results = await Promise.all([handler(request(body)), handler(request(body))]);
-  expect(results.map(r => r.status).sort()).toEqual([429, 502]);
+  expect((await handler(request(body))).status).toBe(502);
   expect(attempts).toBe(1);
+});
+
+test('independent requests continue beyond the former turn and cumulative budgets', async () => {
+  let forwarded = 0;
+  const upstream = (async () => { forwarded++; return new Response('data: [DONE]\n\n'); }) as typeof fetch;
+  const handler = cerebrasHighHandler(fakeKey, limits, upstream);
+  const content = 'x'.repeat(900);
+  for (let i = 0; i < 9; i++) {
+    const response = await handler(request({ ...body, messages: [{ role: 'user', content }] }));
+    expect(response.status).toBe(200);
+    await response.text();
+  }
+  expect(forwarded).toBe(9);
 });
 
 test('arm deadline aborts a request already handed off and rejects a new call', async () => {
