@@ -62,8 +62,9 @@ def replies(numbers):
                                                          comment['id'], f'{{ {PAGE} nodes {{ {ITEM} }} }}'))
 
 
-def observe(db, numbers, since):
-    rows = sorted(replies(numbers), key=lambda row: (row[1]['createdAt'], row[1]['id']))
+def observe(db, subscriptions):
+    cutoffs = {f'https://github.com/{REPO}/discussions/{n}': at for n, at in subscriptions.items()}
+    rows = sorted(replies(subscriptions), key=lambda row: (row[1]['createdAt'], row[1]['id']))
     out = []
     with db:
         for base, row in rows:
@@ -71,7 +72,7 @@ def observe(db, numbers, since):
             if author == 'sheganinans':
                 continue
             at, url = row['createdAt'], row['url']
-            if at < since:
+            if at < cutoffs[base]:
                 continue
             if not re.fullmatch(re.escape(base)+r'#discussioncomment-[1-9][0-9]*', url):
                 raise ValueError('invalid comment URL')
@@ -81,38 +82,85 @@ def observe(db, numbers, since):
                 out.append((insert.lastrowid, at, url))
     return out
 
-def watch(db, numbers, since):
-    ready, failed = False, False
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def registry(db):
+    return dict(db.execute('SELECT number,since FROM subscription ORDER BY number'))
+
+
+def watch(db):
+    previous = None
     while True:
-        try:
-            for seq, at, url in observe(db, numbers, since):
-                print(f'priority discussion alert #{seq} {at}: {url}', flush=True)
-            if not ready or failed:
-                print(f'priority discussion ready; watching {", ".join(map(str, numbers))} every 30s', flush=True)
-            ready, failed = True, False
-        except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
-            if not failed:
-                print(f'priority discussion fault: {type(exc).__name__}', flush=True)
-            failed = True
-        time.sleep(60 if failed else 30)
+        subscribed = registry(db)
+        numbers = tuple(subscribed)
+        faults = []
+        for start in range(0, len(numbers), 8):
+            batch = numbers[start:start+8]
+            try:
+                for seq, at, url in observe(db, {n: subscribed[n] for n in batch}):
+                    print(f'priority discussion alert #{seq} {at}: {url}', flush=True)
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+                faults.append((batch, type(exc).__name__))
+        state = (numbers, faults)
+        if state != previous:
+            if faults:
+                for batch, error in faults:
+                    print(f'priority discussion fault: {error} reading {batch}', flush=True)
+            else:
+                selected = ', '.join(map(str, numbers)) or 'no enrolled threads'
+                print(f'priority discussion ready; watching {selected} every 30s', flush=True)
+            previous = state
+        time.sleep(60 if faults else 30)
+
+
+def register(db, numbers, since):
+    # Validate each bounded batch before changing registry state.
+    for start in range(0, len(numbers), 8):
+        batch = numbers[start:start+8]
+        fields = ' '.join(f'd{n}:discussion(number:{n}) {{ number url }}' for n in batch)
+        repo = query('query { repository(owner:"open-goat",name:"pequalnp-proofs") { '+fields+' } }')['repository']
+        for n in batch:
+            if repo[f'd{n}'] != {'number': n, 'url': f'https://github.com/{REPO}/discussions/{n}'}:
+                raise ValueError(f'upstream Discussion #{n} not found')
+    with db:
+        db.executemany('INSERT OR IGNORE INTO subscription VALUES (?,?)', ((n, since) for n in numbers))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('discussion', type=int, nargs='+')
+    parser.add_argument('--state', type=Path, default=STATE)
+    actions = parser.add_subparsers(dest='command', required=True)
+    actions.add_parser('watch', help='run the single alert watcher')
+    actions.add_parser('list', help='show enrolled Discussion links')
+    for action in ('add', 'remove'):
+        cmd = actions.add_parser(action)
+        cmd.add_argument('discussion', type=int, nargs='+')
     args = parser.parse_args()
-    numbers = tuple(dict.fromkeys(args.discussion))
-    if len(numbers) > 8 or min(numbers) <= 0:
-        parser.error('select one to eight positive Discussion numbers')
+    numbers = tuple(dict.fromkeys(getattr(args, 'discussion', ())))
+    if any(n <= 0 or n > 2147483647 for n in numbers):
+        parser.error('expected a positive GitHub Discussion number')
     os.umask(0o077)
-    ROOT.mkdir(parents=True, exist_ok=True)
-    with STATE.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with closing(open_state(STATE)) as db:
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    with closing(open_state(args.state)) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS subscription (number INTEGER PRIMARY KEY, since TEXT NOT NULL)')
+        if args.command == 'watch':
+            with args.state.with_suffix('.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                watch(db)
+        elif args.command == 'add':
+            try:
+                register(db, numbers, utc_now())
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+                parser.exit(1, f'Could not enroll {numbers}: {type(exc).__name__}\n')
+        elif args.command == 'remove':
             with db:
-                db.execute('INSERT INTO coverage SELECT ? WHERE NOT EXISTS (SELECT 1 FROM coverage)', (int(time.time()),))
-                (start,) = db.execute('SELECT MAX(last_scan) FROM coverage').fetchone()
-            watch(db, numbers, datetime.fromtimestamp(start, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                db.executemany('DELETE FROM subscription WHERE number=?', ((n,) for n in numbers))
+        else:
+            for n, at in registry(db).items():
+                print(f'{at} https://github.com/{REPO}/discussions/{n}')
 
 
 if __name__ == '__main__':
