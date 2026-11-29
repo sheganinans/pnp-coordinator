@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { cerebrasHighHandler, readDesignatedCredential } from './offline-cerebras-route';
-
-const routeLimits = { requestBytesPerCall: 2 * 1024 * 1024, outputTokensPerCall: 4096, wallMs: 300_000 };
+import { cerebrasHighHandler } from './offline-cerebras-route';
+import { calibrationFixture } from './offline-native-fixture';
 const model = 'cerebras/gpt-oss-120b';
 const requiredControls = ['wire', 'multinode_socket', 'scope_stop', 'prelude_valid', 'prelude_wrong_statement',
   'prelude_placeholder', 'prelude_mutation'];
 const supportNames = ['offline-calibration-worker.ts', 'offline-calibration-worker.py', 'offline-cerebras-route.ts',
-  'native-parity-dispatch.ts', 'lead_tools.py', 'lifecycle.py', 'desk.py', '_upstream_controls.py',
+  'native-worker-task.ts', 'offline-native-diagnostics.ts', 'offline-proof-diagnostic.sh',
+  'lead_tools.py', 'lifecycle.py', 'desk.py', '_upstream_controls.py',
   'frozen-native-dispatch.ts', 'native-proof-policy.json', 'lean-toolchain', 'lake-manifest.json'];
 const caseOrder = ['core-02', 'core-08', 'core-01', 'core-06', 'core-04', 'core-07', 'core-05', 'core-03'];
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -73,10 +73,12 @@ async function prepare(config: any) {
     need(arm.position === i + 1 && arm.case === id && arm.model === model && arm.requested_effort === 'high' &&
       entry.case === id && entry.capsule.sha256 === arm.case_sha256 && pool.cases.find((c: any) => c.id === id)?.case_sha256 === arm.case_sha256,
       'arm selection/order/hash mismatch');
-    await pinned(entry.capsule);
+    const capsule = JSON.parse(await pinned(entry.capsule));
     const manifest = JSON.parse(await pinned(entry.preludeManifest));
     need(manifest.case_sha256 === arm.case_sha256 && isAbsolute(entry.prelude) && await realpath(entry.prelude) === entry.prelude,
       'case prelude binding mismatch');
+    need(manifest.version === 2 && manifest.proof_module === `PEqualNP.Outside.L_calibration_${id.replaceAll('-', '_')}`,
+      'sealed proof module mismatch');
     const root = dirname(entry.preludeManifest.path);
     need(entry.prelude === join(root, 'prelude') && manifest.files && typeof manifest.files === 'object', 'unexpected prelude layout');
     for (const [file, sha256] of Object.entries(manifest.files)) {
@@ -85,7 +87,7 @@ async function prepare(config: any) {
       await pinned({ path: join(root, file), sha256 });
     }
     need(manifest.files['prelude/PEqualNP/Defs.olean'] && manifest.files['statement.txt'], 'unsealed prelude or statement');
-    arms.push({ arm, entry, manifest });
+    arms.push({ arm, entry, manifest, statement: capsule.case.statement });
   }
   const paths = config.paths;
   for (const name of ['bwrap', 'engine', 'sdk', 'system', 'runtime', 'python', 'git', 'node']) {
@@ -104,114 +106,71 @@ async function prepare(config: any) {
 }
 
 async function main() {
-  const [mode, file, digest, results, credential, ...rest] = process.argv.slice(2);
-  need((mode === 'verify' || mode === 'run') && file && digest && rest.length === 0 &&
-    (mode === 'verify' ? !results && !credential : results && credential),
-    'usage: offline-calibration-host.ts verify CONFIG SHA256 | run CONFIG SHA256 NEW_RESULTS PRIVATE_CREDENTIAL');
-  const config = JSON.parse(await pinned({ path: file!, sha256: digest! }));
+  const [mode, file, digest, results, variant, ...rest] = process.argv.slice(2);
+  need((mode === 'verify' || mode === 'fixture') && file && digest && rest.length === 0 &&
+    (mode === 'verify' ? !results && !variant : results && ['qualified', 'short'].includes(variant)),
+    'usage: offline-calibration-host.ts verify CONFIG SHA256 | fixture CONFIG SHA256 NEW_RESULTS qualified|short');
+  const config = JSON.parse(await pinned({ path: file, sha256: digest }));
   const { arms, paths, mounts } = await prepare(config);
   if (mode === 'verify') {
-    console.log('Verified exact isolated launch configuration; 8 serial High arms; 56 remain held');
+    console.log('Verified exact isolated inputs; no hosted launch is enabled by this stage');
     return;
   }
-  need(results && credential && isAbsolute(results) && isAbsolute(credential), 'expected absolute private paths');
-  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-    need(!process.env[name], 'host broker must run without ambient proxy variables');
-  }
-  // Never reopen an existing queue directory: interrupted provider effects
-  // are uncertain and cannot silently become a fresh arm.
+  need(results && isAbsolute(results), 'expected an absolute private result path');
   await mkdir(results, { mode: 0o700 });
-  await exclusive(join(dirname(config.authority.path), `queue.${config.queue.sha256}.high-2.started.json`),
-    { config_sha256: digest, at: Date.now(), arms: 8 });
-  await exclusive(join(results, 'queue.started.json'), { config_sha256: digest, at: Date.now(), arms: 8 });
-  const key = await readDesignatedCredential(credential);
-  for (const { arm, entry, manifest } of arms) {
-    const work = join(results, entry.case);
-    await mkdir(work, { mode: 0o700 });
-    const log = await open(join(work, 'worker.log'), 'wx', 0o600);
-    const childRoot = join(work, 'run');
-    await mkdir(childRoot, { mode: 0o700 });
-    await mkdir(join(childRoot, 'home'), { mode: 0o700 });
-    await exclusive(join(work, 'started.json'), { arm_id: arm.id, position: arm.position, at: Date.now() });
-    const ephemeral = await mkdtemp('/tmp/pnp-oss-arm.');
-    const socket = join(ephemeral, 'socket');
-    let calls = 0, successful = 0, sentAt: number | null = null;
-    const tiers = new Set<string>();
-    const send = (async (url: RequestInfo | URL, init?: RequestInit) => {
-      calls++;
-      if (sentAt === null) {
-        sentAt = Date.now();
-        console.log(`Calibration first request ${arm.position}/8 ${arm.case}`);
-      }
-      const response = await fetch(url, init);
-      if (response.ok) successful++;
-      const header = response.headers.get('x-service-tier') ?? response.headers.get('service-tier');
-      if (header && /^[a-z0-9_-]{1,32}$/i.test(header)) tiers.add(header);
-      return response;
-    }) as typeof fetch;
-    const server = Bun.serve({ unix: socket, fetch: cerebrasHighHandler(key, routeLimits, send) });
-    let code: number | null = null;
-    try {
-      const child = Bun.spawn([paths.bwrap, '--unshare-all', '--new-session', '--die-with-parent', '--clearenv',
-        '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--ro-bind', '/nix/store', '/nix/store',
-        '--ro-bind', paths.system, '/system', '--ro-bind', paths.runtime, '/pnp-runtime',
-        '--bind', childRoot, '/run', '--ro-bind', entry.capsule.path, '/run/capsule.json',
-        '--ro-bind', entry.prelude, '/run/prelude', '--ro-bind', entry.preludeManifest.path, '/run/prelude-manifest.json',
-        '--ro-bind', paths.sdk, '/offline-sdk', '--dir', '/offline-controls', ...mounts,
-        '--ro-bind', socket, '/inference.sock', '--symlink', '/system/bin/bash', '/bin/sh',
-        '--symlink', '/system/bin/env', '/usr/bin/env', '--chdir', '/run',
-        '--setenv', 'HOME', '/run/home', '--setenv', 'BUN_BE_BUN', '1', '--setenv', 'GIT_ALLOW_PROTOCOL', '',
-        '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null', '--setenv', 'PYTHONDONTWRITEBYTECODE', '1',
-        '--setenv', 'PATH', `${dirname(paths.python)}:${dirname(paths.git)}:${dirname(paths.node)}:/pnp-runtime/elan/toolchains/leanprover--lean4---v4.36.0/bin:/system/bin`,
-        '--', paths.engine, '/offline-controls/offline-calibration-worker.ts', '/run/capsule.json', entry.capsule.sha256,
-        entry.preludeManifest.sha256], { stdin: 'ignore', stdout: log.fd, stderr: log.fd });
-      let killed = false;
-      const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, routeLimits.wallMs);
-      try { code = await child.exited; }
-      finally { clearTimeout(timer); }
-      if (killed) code = 124;
-    } finally {
-      await server.stop(true);
-      await log.close();
-      await rm(ephemeral, { recursive: true, force: true });
-      await exclusive(join(work, 'transport.json'), {
-        calls, successful, first_hosted_at_ms: sentAt, provider_tiers: [...tiers].sort(),
-        tier_reporting: tiers.size ? 'provider_response_header' : 'provider_default_unreported',
-        worker_outcome: code === 124 ? 'hard_wall' : 'exited_or_setup_failed', worker_exit_code: code, limits: routeLimits,
-      });
-    }
-    const resultDir = join(childRoot, 'result');
-    if (code === 124 && sentAt !== null && successful > 0 &&
-        !(await lstat(resultDir).catch(error => { if (error.code !== 'ENOENT') throw error; }))) {
-      const first = JSON.parse((await childResult(join(childRoot, '.workdir'), 'first-input.json', 256)).toString());
-      need(Number.isSafeInteger(first.first_input_ms) && first.first_input_ms > 0 &&
-        first.first_input_ms <= sentAt, 'missing exact first-input time after the hard wall');
-      await exclusive(join(work, 'terminal.json'), {
-        position: arm.position, case: arm.case, outcome: 'wall_censored', calls,
-        first_input_ms: first.first_input_ms, first_hosted_at_ms: sentAt, observed_end_ms: Date.now(),
-      });
-      console.log(`Calibration terminal ${arm.position}/8 ${arm.case} wall_censored`);
-      continue;
-    }
-    need((code === 0 || code === 124) && successful > 0, 'arm did not reach an exact safe terminal result; queue stopped');
-    let outcome;
-    try { outcome = JSON.parse((await childResult(resultDir, 'result.json', 64 * 1024)).toString()); }
-    catch { throw new Error('invalid child receipt; queue stopped'); }
-    need(outcome.case === arm.case && outcome.arm_id === arm.id && outcome.position === arm.position &&
-      outcome.case_sha256 === arm.case_sha256 && outcome.statement_sha256 === manifest.statement_sha256 &&
-      outcome.prefix_sha256 === manifest.prefix_sha256 && typeof outcome.first_input_ms === 'number' &&
-      sentAt !== null && outcome.first_input_ms > 0 && outcome.first_input_ms <= sentAt &&
-      ['submitted_unchecked', 'finished_without_candidate', 'no_candidate'].includes(outcome.outcome),
-      'exact terminal receipt mismatch; queue stopped');
-    if (outcome.outcome === 'submitted_unchecked') {
-      const candidate = await childResult(resultDir, 'candidate.lean', 512 * 1024);
-      const blob = createHash('sha1').update(`blob ${candidate.length}\0`).update(candidate).digest('hex');
-      need(sha(candidate) === outcome.source_sha256 && blob === outcome.git_blob &&
-        outcome.frozen_at_ms >= outcome.first_input_ms, 'frozen bytes, blob or timing mismatch; queue stopped');
-    }
-    await exclusive(join(work, 'terminal.json'), { position: arm.position, case: arm.case, outcome: outcome.outcome, calls });
-    console.log(`Calibration terminal ${arm.position}/8 ${arm.case} ${outcome.outcome}`);
+  const { arm, entry, manifest, statement } = arms[caseOrder.indexOf('core-08')];
+  const work = join(results, entry.case);
+  await mkdir(work, { mode: 0o700 });
+  const log = await open(join(work, 'worker.log'), 'wx', 0o600);
+  const childRoot = join(work, 'run');
+  await mkdir(childRoot, { mode: 0o700 });
+  await mkdir(join(childRoot, 'home'), { mode: 0o700 });
+  const ephemeral = await mkdtemp('/tmp/pnp-oss-fixture.');
+  const socket = join(ephemeral, 'socket');
+  const fixture = calibrationFixture(statement, manifest.proof_module, variant === 'qualified');
+  const server = Bun.serve({ unix: socket, fetch: cerebrasHighHandler('fixture-not-a-credential', undefined, fixture.send) });
+  let code: number | null = null;
+  try {
+    const child = Bun.spawn([paths.bwrap, '--unshare-all', '--new-session', '--die-with-parent', '--clearenv',
+      '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--ro-bind', '/nix/store', '/nix/store',
+      '--ro-bind', paths.system, '/system', '--ro-bind', paths.runtime, '/pnp-runtime',
+      '--bind', childRoot, '/run', '--ro-bind', entry.capsule.path, '/run/capsule.json',
+      '--ro-bind', entry.prelude, '/run/prelude', '--ro-bind', entry.preludeManifest.path, '/run/prelude-manifest.json',
+      '--ro-bind', paths.sdk, '/offline-sdk', '--dir', '/offline-controls', ...mounts,
+      '--ro-bind', config.supportFiles['offline-proof-diagnostic.sh'].path, '/run/proof.sh',
+      '--ro-bind', socket, '/inference.sock', '--symlink', '/system/bin/bash', '/bin/sh',
+      '--symlink', '/system/bin/env', '/usr/bin/env', '--chdir', '/run',
+      '--setenv', 'HOME', '/run/home', '--setenv', 'BUN_BE_BUN', '1', '--setenv', 'GIT_ALLOW_PROTOCOL', '',
+      '--setenv', 'GIT_CONFIG_GLOBAL', '/dev/null', '--setenv', 'PYTHONDONTWRITEBYTECODE', '1',
+      '--setenv', 'PATH', `${dirname(paths.python)}:${dirname(paths.git)}:${dirname(paths.node)}:/pnp-runtime/elan/toolchains/leanprover--lean4---v4.36.0/bin:/system/bin`,
+      '--', paths.engine, '/offline-controls/offline-calibration-worker.ts', '/run/capsule.json', entry.capsule.sha256,
+      entry.preludeManifest.sha256], { stdin: 'ignore', stdout: log.fd, stderr: log.fd });
+    code = await child.exited;
+  } finally {
+    await server.stop(true);
+    await log.close();
+    await rm(ephemeral, { recursive: true, force: true });
+    await exclusive(join(work, 'transport.json'), { ...fixture.counts(), worker_exit_code: code });
   }
+  const counts = fixture.counts();
+  need(code === 0 && counts.calls === 10 && counts.bytes > 256 * 1024,
+    'native fixture did not cross the historical request limits and settle');
+  const resultDir = join(childRoot, 'result');
+  const outcome = JSON.parse((await childResult(resultDir, 'result.json', 64 * 1024)).toString());
+  need(outcome.case === arm.case && outcome.arm_id === arm.id && outcome.position === arm.position &&
+    outcome.case_sha256 === arm.case_sha256 && outcome.statement_sha256 === manifest.statement_sha256 &&
+    outcome.prefix_sha256 === manifest.prefix_sha256 && outcome.proof_module === manifest.proof_module &&
+    outcome.first_input_ms > 0 && outcome.outcome === 'submitted_unchecked', 'exact terminal receipt mismatch');
+  const candidate = await childResult(resultDir, 'candidate.lean', 512 * 1024);
+  const blob = createHash('sha1').update(`blob ${candidate.length}\0`).update(candidate).digest('hex');
+  need(sha(candidate) === outcome.source_sha256 && outcome.source_sha256 === fixture.sha256 && blob === outcome.git_blob &&
+    outcome.frozen_at_ms >= outcome.first_input_ms, 'frozen bytes, blob or timing mismatch');
+  const diagnostics = JSON.parse((await childResult(join(childRoot, '.native-diagnostics'), 'receipt.json', 64 * 1024)).toString());
+  need(diagnostics.stop_reason === outcome.outcome && diagnostics.first_input_ms === outcome.first_input_ms &&
+    diagnostics.frozen_at_ms === outcome.frozen_at_ms && diagnostics.child_transcript?.state === 'present' &&
+    diagnostics.child_transcript.metrics?.completed_provider_turns === 10, 'missing exact native transcript evidence');
+  await exclusive(join(work, 'terminal.json'), { position: arm.position, case: arm.case, outcome: outcome.outcome, ...counts });
+  console.log(`Native fixture ${variant}: ${outcome.outcome}; ${counts.calls} requests; native diagnostics retained`);
 }
 
 try { await main(); }

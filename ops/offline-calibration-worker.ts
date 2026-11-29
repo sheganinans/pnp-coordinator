@@ -2,6 +2,8 @@ import { closeSync, fsyncSync, lstatSync, openSync, writeFileSync } from 'node:f
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cerebrasEndpoint, workerCerebrasFetch } from './offline-cerebras-route';
+import { nativeDiagnosticSession, writeNativeDiagnostics } from './offline-native-diagnostics';
+import { invokeNativeWorker, workerTaskParameters } from './native-worker-task';
 
 const root = '/run';
 const controls = '/offline-controls';
@@ -15,8 +17,6 @@ const selector = `${modelId}:high`;
 const baseUrl = 'https://api.cerebras.ai/v1';
 const marker = 'offline-calibration-local-marker';
 const socket = '/inference.sock';
-const maxTokens = 4096;
-const maxRequestBytes = 2 * 1024 * 1024;
 const hex = /^[0-9a-f]{64}$/;
 
 function require(condition: unknown, message: string): asserts condition {
@@ -60,12 +60,13 @@ async function run() {
 
   const from = (name: string) => import(Bun.resolveSync(name, sdk));
   const [{ createAgentSession, discoverAuthStorage, Settings }, { ModelRegistry }, { SessionManager },
-    { streamOpenAICompletions }, { workerTaskParameters }] = await Promise.all([
+    { streamOpenAICompletions }, { AgentLifecycleManager }] = await Promise.all([
     from(agent), from(`${agent}/config/model-registry`), from(`${agent}/session/session-manager`),
-    from('@oh-my-pi/pi-ai/providers/openai-completions'), import(join(controls, 'native-parity-dispatch.ts')),
+    from('@oh-my-pi/pi-ai/providers/openai-completions'), from(`${agent}/registry/agent-lifecycle`),
   ]);
   const settings = Settings.isolated({
     'task.maxRecursionDepth': 2, 'task.enableLsp': true, 'models.offline': true,
+    'task.softRequestBudgetNotice': false, 'task.agentSoftRequestBudget': { task: 400 },
     'models.noJudge': true, 'models.noSpotlight': true, 'eval.tools.enabled': true,
     'task.perCallModel': 'on', 'task.perCallModelAllow': [modelId], 'task.maxEffort': 'high',
     // Wait on the actual native result, not an acknowledgement for an async job.
@@ -78,77 +79,69 @@ async function run() {
   let firstInputMs = 0;
   let attempted = 0;
   let requestBytes = 0;
-  let boundaryFailure = false;
+  const stop = new AbortController();
+  let terminal: { outcome: 'submitted_unchecked' | 'finished_without_candidate' | 'no_candidate'; frozen_at_ms: number } | null = null;
   const assertModel = (model: { provider: string; id: string; api: string; baseUrl: string; transport?: string }) => {
     require(model.provider === provider && model.id === id && model.api === api && model.baseUrl === baseUrl &&
       model.transport !== 'pi-native', 'non-designated dispatch model');
   };
   function stopAtTerminal(noCandidateReason = '') {
-    if (firstInputMs && helper('freeze', String(attempted), String(requestBytes), noCandidateReason) !== null) {
-      // The export has fsynced the queued source and receipt. Do not hand
-      // control back to the SDK: it would be free to make another request.
-      process.exit(0);
+    if (!terminal && firstInputMs) {
+      terminal = helper('freeze', String(attempted), String(requestBytes), noCandidateReason);
+      if (terminal) stop.abort();
     }
   }
+  function guardTerminal() {
+    stopAtTerminal();
+    stop.signal.throwIfAborted();
+  }
   const guardedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    try {
-      stopAtTerminal();
-      const request = new Request(input, init);
-      require(request.url === cerebrasEndpoint && request.method === 'POST', 'unexpected stock completions endpoint');
-      const body = await request.clone().arrayBuffer();
-      const wire = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
-      require(wire.model === id && wire.reasoning_effort === 'high' && wire.stream === true &&
-        (wire.max_tokens ?? wire.max_completion_tokens) === maxTokens, 'incorrect completions wire model, effort, or cap');
+    guardTerminal();
+    const request = new Request(input, init);
+    require(request.url === cerebrasEndpoint && request.method === 'POST', 'unexpected stock completions endpoint');
+    const body = await request.clone().arrayBuffer();
+    const wire = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    require(wire.model === id && wire.reasoning_effort === 'high' && wire.stream === true,
+      'incorrect completions wire model or effort');
+    guardTerminal(); // Close the race with another native tool finishing during body inspection.
+    if (!firstInputMs) {
+      require(JSON.stringify(wire.messages).includes(binding.gap), 'first request is not task-bearing');
+      require(JSON.stringify(wire.messages).includes(binding.module), 'first request is missing the exact proof module');
       require(wire.tools?.some((tool: { function?: { name?: string } }) => tool.function?.name === scope),
-        'missing exact scoped completion tool in Worker request');
-      if (body.byteLength > maxRequestBytes) {
-        if (!boundaryFailure) stopAtTerminal('request_context_limit');
-        throw new Error('request exceeds the per-call byte limit');
-      }
-      // Read again after yielding while inspecting the body, before any byte
-      // is handed to the socket. This also gates adapter-internal retries.
-      stopAtTerminal();
-      if (!firstInputMs) {
-        require(JSON.stringify(wire.messages).includes(binding.gap), 'first request is not task-bearing');
-        firstInputMs = Date.now();
-        durableClock(firstInputMs);
-      }
-      ++attempted;
-      requestBytes += body.byteLength;
-      const response = await unixFetch(request);
-      if (!response.ok) boundaryFailure = true;
-      return response;
-    } catch (error) {
-      boundaryFailure = true;
-      throw error;
+        'missing exact scoped completion tool in the first Worker request');
+      firstInputMs = Date.now();
+      durableClock(firstInputMs);
     }
+    ++attempted;
+    requestBytes += body.byteLength;
+    return unixFetch(request);
   }) as typeof fetch;
 
   // Keep the stock catalog entry, API option mapping, completions formatter,
-  // and SSE parser. The provider hook only replaces transport and caps.
+  // and SSE parser. The provider hook changes only the allowed route and transport.
   models.registerProvider(provider, {
     apiKey: marker,
     stream(model: Parameters<typeof assertModel>[0], context: { tools?: { name: string }[] }, options: Record<string, unknown>) {
-      try {
-        assertModel(model);
-        require(scope && context.tools?.some(tool => tool.name === scope) && context.tools.some(tool => tool.name === 'task'),
-          'not the scoped native Worker');
-        require(options.apiKey === marker, 'unexpected Worker authentication configuration');
-        return streamOpenAICompletions(model, context, {
-          ...options, apiKey: marker, maxTokens, maxHttpAttempts: 1, fallbacks: undefined, fetch: guardedFetch,
-        });
-      } catch (error) {
-        boundaryFailure = true;
-        throw error;
-      }
+      assertModel(model);
+      require(scope, 'native Worker scope has not been established');
+      require(options.apiKey === marker, 'unexpected Worker authentication configuration');
+      return streamOpenAICompletions(model, context, {
+        ...options, apiKey: marker, fallbacks: undefined, fetch: guardedFetch,
+      });
     },
   });
   const model = models.find(provider, id);
   require(model, 'stock catalog is missing the exact Cerebras model');
   assertModel(model);
+  const manager = await nativeDiagnosticSession(SessionManager, root);
+  let taskResult: unknown;
+  let childId: string | undefined;
+  const readTerminal = () => terminal;
+  let stopReason: 'submitted_unchecked' | 'finished_without_candidate' | 'no_candidate' |
+    'native_cancelled' | 'native_failure' | 'setup_failure' = 'setup_failure';
   const { session } = await createAgentSession({
     cwd: root, agentDir: profile, settings, model, authStorage: auth, modelRegistry: models,
-    sessionManager: SessionManager.inMemory(root), enableMCP: false, disableExtensionDiscovery: true,
+    sessionManager: manager, enableMCP: false, disableExtensionDiscovery: true,
     noContextFiles: true, skipPythonPreflight: true, cacheWarming: 'off', disableModelFallback: true,
     disableServerSideFallback: true, thinkingLevel: 'high', toolNames: ['task', 'eval'], assertDispatchModel: assertModel,
   });
@@ -166,17 +159,34 @@ async function run() {
     const mounted = await pythonEval(`print('SCOPE=' + mount_lead(${JSON.stringify(binding.run)}, work=_LeadPath(${JSON.stringify(join(root, '.workdir'))})))`);
     scope = /SCOPE=(lead_complete_[0-9a-f]{16})/.exec(mounted)?.[1] ?? '';
     require(scope, 'Python eval failed to mount the exact completion tool');
-    const params = workerTaskParameters(binding, root, scope, [], `${policy.guidance}
-For this independent calibration, the prepared brief is the only task context. Use \`import PEqualNP.Defs\` from the sealed prelude and the pinned \`lean\` executable for local diagnostics; no proof checkout, historical materials, branch operations, or final checking are available. Work within the single native Worker.`);
-    params.tasks[0].model = selector;
-    const result = await task.execute(crypto.randomUUID(), params, undefined);
-    // Some terminal tool responses may not be followed by a model turn.
+    const params = workerTaskParameters(binding, root, scope, [],
+      `${policy.guidance}\nThe exact theorem and checker target for this assignment is ${binding.module}.`, { model: selector });
+    childId = params.tasks[0].name;
+    stopReason = 'native_failure';
+    try {
+      taskResult = await invokeNativeWorker(task, params, stop.signal);
+    } catch (error) {
+      if (!stop.signal.aborted || !terminal) throw error;
+    }
+    // Some terminal tool responses are the last tool call of the session.
     stopAtTerminal();
-    require(firstInputMs && !boundaryFailure && !result.isError, 'native Worker or transport did not settle successfully');
-    stopAtTerminal('native_task_returned');
-    throw new Error('missing native terminal receipt');
+    if (!terminal) {
+      require(firstInputMs && taskResult && typeof taskResult === 'object' &&
+        (!('isError' in taskResult) || taskResult.isError !== true),
+        'native Worker did not settle successfully');
+      stopAtTerminal('native_task_returned');
+    }
+    const result = readTerminal();
+    require(result, 'missing native terminal receipt');
+    stopReason = result.outcome;
   } finally {
-    await Promise.race([session.dispose(), Bun.sleep(2000)]);
+    const lifecycle = AgentLifecycleManager.global();
+    if (childId) await lifecycle.release(childId);
+    await lifecycle.dispose();
+    await session.dispose();
+    const result = readTerminal();
+    await writeNativeDiagnostics({ root, session: manager, taskResult, childId, firstInputMs: firstInputMs || null,
+      frozenAtMs: result?.frozen_at_ms ?? null, stopReason });
   }
 }
 

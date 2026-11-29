@@ -67,25 +67,24 @@ async function readBounded(request: Request, max: number) {
 
 const fail = (status: number, error: string) => Response.json({ error }, { status });
 
-// The per-request byte clamp bounds the broker read, not the provider's tokenization.
-// Neither this broker nor the Worker limits the number of turns before the deadline.
-export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fetch = fetch) {
-  if (![limits.requestBytesPerCall, limits.outputTokensPerCall, limits.wallMs].every(
+// A historical pilot can supply limits. Native parity has no extra cutoff.
+export function cerebrasHighHandler(key: string, limits: Limits | undefined, send: typeof fetch = fetch) {
+  if (limits && ![limits.requestBytesPerCall, limits.outputTokensPerCall, limits.wallMs].every(
     n => Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647,
   )) {
     throw new Error('explicit positive safe-integer benchmark limits required');
   }
-  const stop = AbortSignal.timeout(limits.wallMs);
+  const stop = limits ? AbortSignal.timeout(limits.wallMs) : undefined;
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (url.pathname !== route || url.search) return fail(404, 'route denied');
     if (request.method !== 'POST') return fail(405, 'method denied');
-    if (stop.aborted) return fail(408, 'arm deadline');
+    if (stop?.aborted) return fail(408, 'arm deadline');
     if (request.headers.get('content-type')?.split(';', 1)[0] !== 'application/json') {
       return fail(415, 'expected JSON');
     }
     let body;
-    try { body = await readBounded(request, limits.requestBytesPerCall); }
+    try { body = limits ? await readBounded(request, limits.requestBytesPerCall) : await request.json(); }
     catch { return fail(400, 'invalid or oversize JSON'); }
     if (!body || Object.keys(body).some(field => !Object.hasOwn(supported, field)) ||
         (body.tools !== undefined && (!Array.isArray(body.tools) ||
@@ -99,12 +98,12 @@ export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fe
     const caps = ['max_tokens', 'max_completion_tokens'].filter(field => Object.hasOwn(body, field));
     const output = body[caps[0]];
     if (caps.length !== 1 || !Number.isSafeInteger(output) || output < 1) return fail(400, 'missing exact output cap');
-    if (stop.aborted) return fail(408, 'arm deadline');
-    if (output > limits.outputTokensPerCall) return fail(429, 'per-request output limit');
+    if (stop?.aborted) return fail(408, 'arm deadline');
+    if (limits && output > limits.outputTokensPerCall) return fail(429, 'per-request output limit');
     try {
       const response = await send(cerebrasEndpoint, {
         method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-        body: JSON.stringify(body), signal: AbortSignal.any([stop, request.signal]),
+        body: JSON.stringify(body), signal: stop ? AbortSignal.any([stop, request.signal]) : request.signal,
       });
       if (!response.ok) {
         await response.body?.cancel();
@@ -112,7 +111,7 @@ export function cerebrasHighHandler(key: string, limits: Limits, send: typeof fe
       }
       return new Response(response.body, { headers: { 'content-type': 'text/event-stream' } });
     } catch {
-      return fail(stop.aborted ? 408 : 502, 'provider transport did not complete');
+      return fail(stop?.aborted ? 408 : 502, 'provider transport did not complete');
     }
   };
 }

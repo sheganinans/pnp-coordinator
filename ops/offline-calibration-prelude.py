@@ -88,7 +88,7 @@ def load_case(pool, case_id):
          'capsule pins or original imports do not match approval')
     prefix, statement = (case[key].encode('utf-8') for key in ('lean_prefix', 'statement'))
     manifest = {
-        'version': 1,
+        'version': 2,
         'origin': 'offline-calibration-derived',
         'case': case_id,
         'case_sha256': entry['case_sha256'],
@@ -96,6 +96,7 @@ def load_case(pool, case_id):
         'statement_sha256': sha256(statement),
         'prefix_sha256': sha256(prefix),
         'mode': 'check',
+        'proof_module': 'PEqualNP.Outside.L_calibration_' + case_id.replace('-', '_'),
         'root_module': ROOT_MODULE,
         'child_module': CHILD_MODULE,
         'lean_path': 'prelude',

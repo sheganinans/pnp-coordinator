@@ -36,7 +36,6 @@ FIXTURE_CODE = {
     'desk.py': '559872044f96aefed4fd21cefa971729e10c2d1991e209c0fccddeac61732397',
     'lead_tools.py': 'f91daf5d573020988245fe710e7b6843f25c2ad09fd856f3511e1142082440d0',
     'lifecycle.py': '4b27cdc80c559a4893fd74cd2090293d124647c80a698a331054f89dbaa66e2b',
-    'native-parity-dispatch.ts': '0953e1f5c27da210eb95dbcdc6143cb031b9a278330bfe7fa4966d8dae3adf74',
 }
 
 
@@ -78,14 +77,18 @@ def prepare(capsule_sha, manifest_sha, lean):
     manifest = json.loads(seal)
     case, pins = frozen['case'], frozen['pins']
     case_id = case['id']
+    gap = f'L-calibration-{case_id}'
+    theorem = gap.replace('-', '_')
+    module = f'PEqualNP.Outside.{theorem}'
     require((case_id, capsule_sha) in ARMS, 'unapproved case or capsule bytes')
     position = ARMS.index((case_id, capsule_sha)) + 1
     statement_sha = digest(case['statement'].encode())
     prefix_sha = digest(case['lean_prefix'].encode())
     expected = {key: pins[key] for key in ('accepted_pin', 'verifier_pin', 'lean_toolchain',
                  'mathlib_manifest_sha256', 'worker_policy_sha256', 'native_worker_launcher_sha256', 'imports')}
-    expected.update(version=1, origin='offline-calibration-derived', case=case_id, case_sha256=capsule_sha,
+    expected.update(version=2, origin='offline-calibration-derived', case=case_id, case_sha256=capsule_sha,
                     pool_sha256=POOL_SHA, statement_sha256=statement_sha, prefix_sha256=prefix_sha,
+                    proof_module=module,
                     root_module='PEqualNP.Defs', child_module='PEqualNP.Defs.CalibrationPrelude', lean_path='prelude')
     require(all(manifest[key] == value for key, value in expected.items()), 'prelude binding mismatch')
     require(pins['accepted_pin'] == pins['verifier_pin'] == PIN and pins['imports'] == ['Init'], 'wrong checker substrate')
@@ -118,12 +121,10 @@ def prepare(capsule_sha, manifest_sha, lean):
     # Same prepare/ack sequence as the verified parity fixture. This authority file
     # only admits a fabricated local grant; no credential or running desk is present.
     WORK.mkdir(mode=0o700)
-    gap = f'L-calibration-{case_id}'
     run = WORK / 'runs' / f'{gap}-synthetic'
     (run / 'scratch').mkdir(mode=0o700, parents=True)
     (run / 'tree').mkdir()
     (run / 'work.md').write_text('Independent offline calibration.\n')
-    theorem = gap.replace('-', '_')
     target = f'{theorem}.lean'
     (run / 'brief.md').write_text(f'''# Independent calibration: {case_id}
 
@@ -131,8 +132,9 @@ def prepare(capsule_sha, manifest_sha, lean):
 
 Mode: check. Accepted and verifier pin: {PIN}.
 Use one `.lean` source in `scratch`, beginning with `import PEqualNP.Defs`.
-Declare `theorem {theorem} :` with the exact statement below. Do not restate the prelude
-or use placeholders, new axioms, private context, or historical examples.
+Put helpers inside `namespace {module}` … `end {module}`.
+After closing it, put `theorem {module}` last at top level with the exact statement below. Do not restate the
+prelude or use placeholders, new axioms, private context, or historical examples.
 
 ```lean
 {case['statement']}
@@ -152,7 +154,7 @@ exact candidate bytes. Queueing freezes the arm; it is not a checker result.
     now = time.time()
     lease = str(uuid4())
     raw = json_bytes(dict(gap=dict(id=gap, file='lean/PEqualNP/Outside/' + target,
-                                  module='PEqualNP.Outside.' + theorem, imports=['PEqualNP.Defs'],
+                                  module=module, imports=['PEqualNP.Defs'],
                                   statement=case['statement'], kind='check', level='warmup'),
                           lease=dict(id=lease, expires_at=datetime.fromtimestamp(now + 3600, timezone.utc).isoformat())))
     auth = dict(handle=desk.HANDLE, not_before=0, retired=[], handoff='networkless synthetic calibration only')
@@ -163,10 +165,10 @@ exact candidate bytes. Queueing freezes the arm; it is not a checker result.
     lifecycle.issue(WORK, gap, lease, run, PIN, now=now)
     with desk._local_writer(WORK) as db:
         desk._ack_dispatch(db, gap, now, run=str(run))
-    binding = dict(gap=gap, run=str(run), ref=PIN)
+    binding = dict(gap=gap, run=str(run), ref=PIN, module=module)
     substrate = dict(expected, lean_version=manifest['lean_version'], lean_sha256=manifest['lean_sha256'],
                      prelude_manifest_sha256=manifest_sha, prelude_files=prelude_files,
-                     native_parity_dispatch_sha256=FIXTURE_CODE['native-parity-dispatch.ts'])
+                     shared_native_task_sha256=digest(read(CONTROLS / 'native-worker-task.ts')))
     info = {**substrate, 'binding': binding, 'position': position,
             'arm_id': f'{case_id}:cerebras/gpt-oss-120b:high', 'mode': 'check', 'path': 'lean/PEqualNP/Outside/' + target,
             'candidate_imports': ['PEqualNP.Defs']}
@@ -202,8 +204,7 @@ def freeze(attempted, request_bytes, no_candidate_reason):
     data.update(outcome={'queued': 'submitted_unchecked', 'release': 'finished_without_candidate', 'working': 'no_candidate'}[phase],
                 route='cerebras/gpt-oss-120b', model='cerebras/gpt-oss-120b', effective_effort='high', requested_effort='high',
                 first_input_ms=start, frozen_at_ms=end, elapsed_ms=end - start, checker_runs=0, pr_writes=0,
-                attempted_calls=attempted, serialized_request_bytes=request_bytes,
-                cap={'request_bytes_per_call': 2 * 1024 * 1024, 'requested_output_tokens_per_call': 4096, 'wall_ms': 300000})
+                attempted_calls=attempted, serialized_request_bytes=request_bytes)
     out = ROOT / '.terminal'
     out.mkdir(mode=0o700)
     if phase == 'queued':
@@ -220,13 +221,13 @@ def freeze(attempted, request_bytes, no_candidate_reason):
             require(row['reason'] in lifecycle.UNRESOLVED, 'invalid finish reason')
             data['finish_reason'] = row['reason']
         else:
-            require(no_candidate_reason in ('native_task_returned', 'request_context_limit'), 'invalid no-candidate outcome')
+            require(no_candidate_reason == 'native_task_returned', 'invalid no-candidate outcome')
             data['no_candidate_reason'] = no_candidate_reason
     exclusive_durable(out / 'result.json', json_bytes(data))
     fsync_dir(out)
     out.rename(ROOT / 'result')
     fsync_dir(ROOT)
-    return data['outcome']
+    return {'outcome': data['outcome'], 'frozen_at_ms': end}
 
 
 if __name__ == '__main__':
