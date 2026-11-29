@@ -90,7 +90,34 @@ class PruneRuns(unittest.TestCase):
                 self.assertEqual(prune_runs.sweep(work, now=now), len(eligible))
                 for name in eligible:
                     self.assertTrue((runs[name] / 'tree').is_dir())
-                self.assertEqual(prune_runs.sweep(work, apply=True, now=now), len(eligible))
+
+                # A lease still in its retention period at activation ages into the routine lane.
+                cutoff = prune_runs._initialize(work, now)
+                later = now + prune_runs.RETENTION
+                prune_runs._routine(work, later, cutoff, 24, False)
+                self.assertFalse((runs['fresh'] / 'tree').exists())
+                self.assertTrue(all((runs[name] / 'tree').exists() for name in eligible))
+                psi = work / 'psi'
+                psi.mkdir()
+                with desk._desk_lock(work, 'run-prune.lock', 'fixture holds the prune lock'):
+                    self.assertFalse(prune_runs._backlog_chunk(work, later, False, psi))
+                (psi / 'memory').write_text('full avg10=0.00\n')
+                (psi / 'io').write_text('full avg10=0.00\n')
+                self.assertTrue(prune_runs._backlog_chunk(work, later, False, psi))
+                for _ in cases:
+                    prune_runs._backlog_chunk(work, later, False, psi)
+                    if not (runs['eligible'] / 'tree').exists():
+                        break
+                self.assertFalse((runs['eligible'] / 'tree').exists())
+                self.assertTrue((runs['operator-released'] / 'tree').exists())
+                self.assertEqual(prune_runs._initialize(work, later + 1), cutoff)
+                for _ in cases:
+                    prune_runs._backlog_chunk(work, later + 1, False, psi)
+                    if not (runs['operator-released'] / 'tree').exists():
+                        break
+                self.assertFalse((runs['operator-released'] / 'tree').exists())
+                eligible.add('fresh')
+                self.assertEqual(prune_runs.sweep(work, apply=True, now=later), 0)
                 for name, run in runs.items():
                     self.assertEqual((run / 'scratch/replay.log').read_text(), 'evidence\n')
                     self.assertEqual((run / 'work.md').read_text(), 'prior results\n')

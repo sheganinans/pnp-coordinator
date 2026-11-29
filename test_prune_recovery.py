@@ -175,6 +175,47 @@ class PruneRecovery(unittest.TestCase):
                                      b'read via git show\n')
                     self.assertEqual((attempt / 'proof-workspace/scratch.tar').read_bytes(),
                                      original[Path(ids['eligible']) / 'proof-workspace/scratch.tar'])
+
+                    # A previously active, low-hash ID becomes terminal after the frozen cohort.
+                    with sqlite3.connect(database) as db:
+                        db.execute("UPDATE research SET phase='finding' WHERE id=?", (ids['active'],))
+                    os.utime(tree('active').parent.parent / 'opportunity-result.json', (now + 1, now + 1))
+                    for name in ('hidden', 'changed'):
+                        (tree(name) / 'lean/source.lean').write_text('accepted\n')
+                    workspace._git(tree('hidden'), 'update-index', '--no-assume-unchanged', 'lean/source.lean')
+                    later = now + prune_runs.RETENTION + 1
+                    boundary = prune_runs._initialize(work, later)
+                    self.assertEqual(boundary, now - prune_runs.RETENTION)
+                    psi = work / 'psi'
+                    psi.mkdir()
+                    (psi / 'io').write_text('full avg10=77.68 avg60=0.00 avg300=0.00 total=1\n')
+                    (psi / 'memory').write_text('full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+                    with patch.object(prune_runs.prune_backlog, '_pressure_clear', side_effect=AssertionError):
+                        prune_runs._routine(work, later, boundary, 1, True)
+                    self.assertFalse(tree('active').exists())
+                    self.assertFalse(prune_runs._backlog_chunk(work, later, True, psi))
+                    self.assertTrue(tree('hidden').exists() and tree('changed').exists())
+
+                    # Missing PSI also defers old copies. Low pressure admits exactly one.
+                    (psi / 'io').unlink()
+                    self.assertFalse(prune_runs._backlog_chunk(work, later, True, psi))
+                    (psi / 'io').write_text('full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+                    self.assertTrue(prune_runs._backlog_chunk(work, later, True, psi))
+                    self.assertFalse(tree('hidden').exists())
+                    self.assertTrue(tree('changed').exists())
+                    self.assertTrue(tree('fresh').exists())
+                    self.assertEqual(prune_runs._initialize(work, later + 1), boundary)
+                    # Dirty/unknown historical trees also consume one inspection, not the entire chunk.
+                    self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True, psi))
+                    self.assertTrue(tree('fresh').exists())
+                    for _ in cases:
+                        self.assertTrue(prune_runs._backlog_chunk(work, later + 1, True, psi))
+                        if not tree('fresh').exists():
+                            break
+                    self.assertFalse(tree('fresh').exists())
+                    self.assertTrue(tree('changed').exists())
+                    self.assertEqual(retained()[Path(ids['changed']) / 'sessions/child/attachment'],
+                                     original[Path(ids['changed']) / 'sessions/child/attachment'])
             finally:
                 process.terminate()
                 process.wait(timeout=5)

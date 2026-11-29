@@ -189,26 +189,36 @@ def _inventory(tree, pin, workspace, objects):
     return total
 
 
-def _rows(db_path, after, target):
+def _rows(db_path, after, target, history, historical):
     if db_path.resolve(strict=True) != db_path:
         return []
     _regular(db_path, 1 << 40)
     with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.05)) as db:
         db.row_factory = sqlite3.Row
+        if history is not None:
+            db.execute('ATTACH DATABASE ? AS prune_history', (history.as_uri() + '?mode=ro',))
+            if historical:
+                return db.execute('''SELECT h.id, r.phase, r.capsule, r.result
+                    FROM (SELECT id FROM prune_history.recovery WHERE id>? ORDER BY id LIMIT ?) h
+                    LEFT JOIN research r ON r.id=h.id AND r.phase IN ('finding','skipped')
+                    AND r.result IS NOT NULL ORDER BY h.id''', (after, WINDOW)).fetchall()
+            return db.execute('''SELECT r.id, r.phase, r.capsule, r.result FROM research r
+                WHERE r.phase IN ('finding','skipped') AND r.result IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM prune_history.recovery h WHERE h.id=r.id)''').fetchall()
         scope, key = ('id=?', target) if target else ('id>?', after)
         return db.execute(f'''SELECT id, phase, capsule, result FROM research
             WHERE {scope} AND phase IN ('finding','skipped') AND result IS NOT NULL
             ORDER BY id LIMIT ?''', (key, WINDOW)).fetchall()
 
 
-def _sweep(work, *, apply, after, target, cutoff, limit, in_use):
+def _sweep(work, *, apply, after, target, cutoff, limit, in_use, history=None, historical=False):
     database = work / 'proof-recovery/research.sqlite3'
     if not database.exists():
         return ''
     # The Recovery-owned helper is present on deployments with this journal.
     import opportunity_workspace as workspace
 
-    rows = _rows(database, after, target)
+    rows = _rows(database, after, target, history, historical)
     if not rows:
         return ''
     objects = workspace._objects(work)
@@ -216,7 +226,7 @@ def _sweep(work, *, apply, after, target, cutoff, limit, in_use):
     for row in rows:
         key = row['id']
         after = key
-        if not ID.fullmatch(key):
+        if row['phase'] is None or not ID.fullmatch(key):
             continue
         attempt = work / 'proof-recovery/attempts' / key
         root = attempt / 'proof-workspace'
@@ -248,6 +258,6 @@ def _sweep(work, *, apply, after, target, cutoff, limit, in_use):
             print(f'prune recovery retained {key}: {exc}', flush=True)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f'prune recovery retained {key}: {type(exc).__name__}', flush=True)
-        if processed >= min(BATCH, limit):
+        if (history is None or historical) and processed >= min(BATCH, limit):
             break
     return after
