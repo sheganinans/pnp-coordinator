@@ -626,6 +626,29 @@ def grant(data):
     return gap["id"], token, expiry
 
 
+def _pathless_value_grant(data):
+    # The stock client writes no proof path until a value has been chosen.
+    # We only retain and return the lease; this template is never sent to a Worker.
+    gap = data["gap"]
+    gid = gap.get("id")
+    template, holes, bound = gap.get("template"), gap.get("value_holes"), gap.get("value_max")
+    require(isinstance(gid, str) and re.fullmatch(r"L-[a-z]+-\d+", gid) and valid_gap(gid)
+            and gap.get("file") is None and gap.get("module") is None
+            and gap.get("file_form") == f'lean/PEqualNP/Outside/V_{gid[2:].replace("-", "_")}__k<k>.lean'
+            and type(holes) is int and 1 <= holes <= 16 and type(bound) is int and 0 <= bound <= 9999
+            and isinstance(template, str) and template.strip()
+            and isinstance(gap.get("imports"), list) and all(isinstance(i, str) for i in gap["imports"]),
+            "invalid pathless value grant")
+    parts = template.split("@@VALUE@@")
+    require(len(parts) == holes + 1 and "@@" not in "".join(parts)
+            and all((before[-1:] or (" " if i == 0 else "")) in (" ", "\n", "(")
+                    and (after[:1] or (" " if i == holes - 1 else "")) in (" ", "\n", ")")
+                    for i, (before, after) in enumerate(zip(parts, parts[1:]))),
+            "invalid pathless value template")
+    token, expiry = lease_info(data)
+    return gid, token, expiry
+
+
 def _release_program(reason, program):
     if reason == "exhausted":
         require(isinstance(program, str) and re.fullmatch(r"[0-9a-fA-F]{64}", program),
@@ -707,14 +730,19 @@ def apply_reply(db, req, reply, received, a, now):
     if action == "next":
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
             return "empty", 1
-        gap, token, expiry = grant(body)
+        posted = body.get("gap")
+        pathless_value = isinstance(posted, dict) and posted.get("kind") == "value"
         requested = req["gap"] if "gap" in req.keys() else None
+        require(not pathless_value or requested is None, "named next received a pathless value grant")
+        gap, token, expiry = _pathless_value_grant(body) if pathless_value else grant(body)
         require(requested is None or gap == requested, "named next granted a different gap")
         existing = db.execute("SELECT receipt FROM lease WHERE id=? AND gap=? AND closed IS NULL",
                               (token, gap)).fetchone()
         if existing:
             old = json.loads(existing[0])
             assigned = ("file", "module", "statement", "imports", "kind", "shard_spec")
+            if pathless_value:
+                assigned += ("template", "file_form", "value_holes", "value_max")
             if (all(old["gap"].get(k) == body["gap"].get(k) for k in assigned)
                     and all(old.get(k) == body.get(k) for k in ("shard", "shards"))):
                 return "already_held", 1
@@ -751,6 +779,8 @@ def apply_reply(db, req, reply, received, a, now):
                 # Ordinary intake may already be in flight when the local intent is queued.
                 db.execute("UPDATE opportunity_intent SET state='superseded' "
                            "WHERE gap=? AND state='queued'", (gap,))
+        if pathless_value and expiry > now:
+            _queue_release(db, gap, "other", None, now)
         return "grant " + gap, 0 if expiry > now else 1
     if action == "beat":
         token, expiry = lease_info(body)

@@ -440,6 +440,36 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual((self.work / "desk").stat().st_mode & 0o777, 0o700)
         self.assertEqual((self.work / "desk/state.sqlite3").stat().st_mode & 0o777, 0o600)
 
+    def test_saved_unqualified_value_is_returned_without_dispatch_or_replayed_intake(self):
+        value = receipt(27)
+        value["gap"] = dict(id="L-meta-27", kind="value", imports=["PEqualNP.Defs"],
+                            file_form="lean/PEqualNP/Outside/V_meta_27__k<k>.lean",
+                            template="(@@VALUE@@ = 0)", value_holes=1, value_max=16)
+        with patch.object(desk, "_pathless_value_grant", side_effect=desk.DeskError("old parser")):
+            self.cmd("next", response=reply(value), code=2)
+        pending, = self.status()["pending"]
+        self.assertEqual(self.cmd("recover", pending["id"]), "grant L-meta-27")
+        self.assertEqual(self.status()["pending"], [])
+        self.assertEqual(self.status()["queued_releases"],
+                         [{"gap": "L-meta-27", "reason": "other"}])
+        self.run_schedule(jumps=[], requests=[
+            (self.now, "release", {"lease": value["lease"]["id"], "reason": "other"},
+             reply({"released": "L-meta-27", "reason": "other"}))
+        ])
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual([action for action, _ in self.calls], ["next", "release"])
+
+    def test_malformed_value_stays_unresolved_without_release(self):
+        value = receipt(28)
+        value["gap"] = dict(id="L-meta-28", kind="value", imports=[],
+                            file_form="lean/PEqualNP/Outside/V_meta_28__k<k>.lean",
+                            template="foo@@VALUE@@ = 0", value_holes=1, value_max=16)
+        self.cmd("next", response=reply(value), code=2)
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual(self.status()["queued_releases"], [])
+        pending, = self.status()["pending"]
+        self.assertEqual(pending["status"], 200)
+
     def test_dispatched_is_local_idempotent_and_specific_to_the_lease(self):
         first, second = [self.acquire(n) for n in (1, 2)]
         self.cmd("arm")
