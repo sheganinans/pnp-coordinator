@@ -26,6 +26,7 @@ REVIEWED_WORKFLOW_BLOBS = frozenset({
     '6b7d9740fa39fdc6b3e615276e9e3432e49a1eb8',  # Conditional swap cleanup.
     '6ad31e5c712cd8ef393b306d781407f2064adca6',  # Intake-supplied reduction claims.
     '540cbb0477c989538c6bacce0ce2ef9c49c70b0c',  # Optional reader on acceptance.
+    '45d8ad449ee9af2c870b0c8074b46740e5bb8d1c',  # RD-2 is an acceptance-only reader.
 })
 CHECK_STEP = 'Run the BASE checker on the file (the only step that runs outside code)'
 VERDICT_STEP = "Print the checker's last line, MANIFEST, and the verdict"
@@ -718,6 +719,7 @@ def main(argv=None):
         else:
             seen, emitted = {}, set()
             latest, feedback_issues = 0, ()
+            rejection_degraded = False
             print('repair inbox ready', flush=True)
             latest = _feedback_wakeup(WORK, latest)
             while True:
@@ -727,9 +729,12 @@ def main(argv=None):
                     if key not in emitted:
                         print('repair pending ' + json.dumps(item), flush=True)
                         emitted.add(key)
-                if result['issues'] or result['withheld']:
-                    print('repair inbox evidence incomplete; use scan or pending to inspect', file=sys.stderr,
-                          flush=True)
+                degraded = bool(result['issues'] or result['withheld'])
+                if degraded != rejection_degraded:
+                    health = {'state': 'incomplete' if degraded else 'current',
+                              'issues': len(result['issues']), 'withheld': len(result['withheld'])}
+                    print('repair inbox health ' + json.dumps(health), file=sys.stderr, flush=True)
+                    rejection_degraded = degraded
                 try:
                     current = tuple(feedback_scan(WORK))
                     latest = _feedback_wakeup(WORK, latest)

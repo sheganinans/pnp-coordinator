@@ -1,5 +1,5 @@
 """Offline exact-head repair tests with a real private journal and fixture GitHub reads."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha1, sha256
 from io import StringIO
 import json
@@ -195,7 +195,7 @@ class RepairInbox(unittest.TestCase):
         reader = dict(self.job, id=JOB + 1, name='read', conclusion='skipped',
                       html_url=f'{RUN_URL}/job/{JOB + 1}', steps=[])
         self.responses[JOB_ROUTE] = {'total_count': 2, 'jobs': [reader, self.job]}
-        self.responses[SOURCE_ROUTE]['sha'] = '540cbb0477c989538c6bacce0ce2ef9c49c70b0c'
+        self.responses[SOURCE_ROUTE]['sha'] = '45d8ad449ee9af2c870b0c8074b46740e5bb8d1c'
         for field, value in (('conclusion', 'failure'), ('run_attempt', 2), ('name', 'unreviewed')):
             with self.subTest(field=field), patch.dict(reader, {field: value}):
                 self.assert_not_retained()
@@ -301,6 +301,25 @@ class RepairInbox(unittest.TestCase):
             self.fail(f'out-of-scope GitHub read: {route}')
 
         return read
+
+    def test_watch_reports_rejection_scan_outage_once_then_recovery(self):
+        def snapshot(issues=(), withheld=()):
+            return dict(pending=[], issues=issues, withheld=withheld)
+
+        scans = [snapshot(('exact-rejection-unavailable',)), snapshot(('another-read-fault',)),
+                 snapshot(withheld=(PR,)), snapshot()]
+        out = StringIO()
+        with (patch.object(inbox, 'WORK', self.work),
+              patch.object(inbox, 'scan', side_effect=scans),
+              patch.object(inbox, 'feedback_scan', return_value=[]),
+              patch.object(inbox.time, 'sleep', side_effect=[None, None, None, KeyboardInterrupt]),
+              redirect_stdout(StringIO()), redirect_stderr(out)):
+            self.assertEqual(inbox.main(['watch']), 0)
+        reports = [json.loads(line.removeprefix('repair inbox health ')) for line in out.getvalue().splitlines()]
+        self.assertEqual(reports, [
+            {'state': 'incomplete', 'issues': 1, 'withheld': 0},
+            {'state': 'current', 'issues': 0, 'withheld': 0},
+        ])
 
     def test_format_hold_and_reviews_wake_main_without_creating_a_rejection(self):
         common = dict(user={'login': 'brilliant-hq', 'id': 264814072}, author_association='COLLABORATOR')
