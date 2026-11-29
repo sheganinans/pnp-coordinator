@@ -432,6 +432,12 @@ Proof briefs may reuse an existing reviewed card only when its exact statement a
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
 
+## Isolated Cerebras calibration transport
+
+The staged `ops/offline-cerebras-route.ts` library is for one authorized benchmark arm, not Native Main. Mount only a private per-arm Unix socket into the networkless Worker. The host reads the designated credential from its owner-only file and sends only to Cerebras GPT-OSS 120B High chat completions, without following redirects. The Worker uses a local auth marker and the stock streaming adapter; no secret is included in the Worker environment or forwarded request headers.
+
+Specify total calls, cumulative UTF-8 request bytes, cumulative requested output tokens, and wall time explicitly. Attempts are charged before transmission, including ambiguous failures. The byte limit is not a provider tokenizer or serving-tier attestation. The provider-free test verifies the SDK wire, socket boundary and rejection paths; it does not authorize a smoke, launch a timed arm, or release any held run.
+
 ## Upstream policy review
 
 Run one independent service `pnp-upstream-policy`: `exec python3 -u upstream_policy.py watch`, readiness `^upstream policy ready$`, notification `^upstream policy review `. It samples public `join.txt`, the desk frontend, and the accepted Git pin in the trusted proof checkout every five minutes. It does not touch the desk scheduler or fetch Git itself. Repository coverage is `tools/pnp.sh`, `CONTRIBUTING.md`, `tools/check-lean.mjs`, and supported script/workflow files under `.github/` and `tools/bin`. It retains observed versions, not every intermediate deployment or commit. Website UI changes are advisory; an unavailable source is not treated as removed.
