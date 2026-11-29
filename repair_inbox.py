@@ -551,6 +551,38 @@ def _feedback_item(pr, kind, anchor, row):
     return pr['number'], kind, remote, revision, json.dumps(evidence)
 
 
+def _record_accepted_merge(work, pr, stop):
+    """Retain a merge only when the observed head and accepted file bind the checked revision."""
+    merge = pr.get('merge_commit_sha')
+    if not exact_sha(merge):
+        return
+    merged_at = _feedback_time(pr.get('merged_at'))
+    datetime.fromisoformat(merged_at)
+    job = local_job(work, pr['number'])
+    head = pr['head']['sha']
+    if job is None or job['commit_sha'] != head:
+        return
+    target = Path(job['run']) / 'accepted-merge.json'
+    if os.path.lexists(target):
+        return
+    base = publish._base(work)
+    ready = job['ready']
+
+    def git(*args):
+        remaining = min(2, stop - time.monotonic())
+        if remaining <= 0:
+            raise ObservationError('merge evidence budget elapsed')
+        return publish._git(base, *args, deadline=remaining)
+
+    git('merge-base', '--is-ancestor', merge, publish.UPSTREAM_REF)
+    entry = git('ls-tree', '-z', '--full-tree', merge, '--', ready['path'])
+    if entry != f"100644 blob {ready['git_blob']}\t{ready['path']}\0".encode():
+        return
+    publish._save_json(target, dict(gap=job['gap'], pr=pr['html_url'], head=head,
+                                   path=ready['path'], blob=ready['git_blob'], merge_commit=merge,
+                                   merged_at=merged_at, outcome='merged-' + ready['mode']))
+
+
 def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
     now = int(clock())
     stop = time.monotonic() + FEEDBACK_SECONDS
@@ -602,6 +634,11 @@ def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
                 db.execute(f'UPDATE feedback_pr SET {column}=? WHERE pr=?', (page, number))
             db.executemany('''INSERT OR IGNORE INTO feedback(pr,kind,remote,revision,evidence)
                               VALUES (?,?,?,?,?)''', events)
+        if closed is not None and pr is not None and pr['merged'] and time.monotonic() < stop:
+            try:
+                _record_accepted_merge(work, pr, stop)
+            except FAILED_READ:
+                pass  # Missing accepted objects or exact revision evidence is not a feedback failure.
     return issues
 
 

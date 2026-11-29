@@ -4,6 +4,7 @@ from hashlib import sha1, sha256
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from typing import Any
 import unittest
@@ -76,7 +77,7 @@ class RepairInbox(unittest.TestCase):
         work = tempfile.TemporaryDirectory(dir=parent, prefix='unittest.')
         self.addCleanup(work.cleanup)
         self.work = Path(work.name)
-        self.run_path = self.work / 'runs' / 'L-meta-42-current'
+        self.run_path = self.work / 'runs' / 'L-meta-42-1795700000-current'
         self.run_path.mkdir(parents=True)
         directory = desk._desk_directory(self.work)
         receipt = dict(gap=dict(id=GAP, file=PATH, module='PEqualNP.Outside.L_meta_42', statement='True',
@@ -379,6 +380,52 @@ class RepairInbox(unittest.TestCase):
                                             clock=lambda: clock() + 8 * 86400), [])
         self.assertEqual(self.reads, [])
         self.assertEqual(inbox.feedback_pending(self.work, PR), [merged])
+
+    def test_feedback_records_only_exact_checked_accepted_merge(self):
+        repo = self.work / 'proofs'
+        repo.mkdir()
+
+        def git(*args, data=None):
+            return subprocess.check_output(['git', '-C', repo, '-c', 'user.name=Fixture', '-c',
+                                            'user.email=fixture@example.invalid', *args], input=data).decode().strip()
+
+        git('init', '-q', '--template=', '--object-format=sha1')
+        proof = repo / PATH
+        proof.parent.mkdir(parents=True)
+        proof.write_bytes(b'different blob\n')
+        git('add', '--', PATH)
+        git('commit', '-qm', 'different proof')
+        wrong_blob = git('rev-parse', 'HEAD')
+        proof.write_bytes(SOURCE)
+        git('commit', '-qam', 'exact proof')
+        exact = git('rev-parse', 'HEAD')
+        tree = git('rev-parse', 'HEAD^{tree}')
+        unreachable = git('commit-tree', tree, data=b'not on accepted main\n')
+        git('update-ref', inbox.publish.UPSTREAM_REF, exact)
+        target = self.run_path / 'accepted-merge.json'
+        merged_at = '2026-11-26T14:52:52Z'
+        for reason, head, merge, merged, stamp in (
+                ('open PR', HEAD, exact, False, merged_at),
+                ('different repair head', 'e' * 40, exact, True, merged_at),
+                ('different blob', HEAD, wrong_blob, True, merged_at),
+                ('unaccepted commit', HEAD, unreachable, True, merged_at),
+                ('missing merge timestamp', HEAD, exact, True, None),
+                ('exact accepted proof', HEAD, exact, True, merged_at)):
+            with self.subTest(reason=reason):
+                self.pr['head']['sha'] = head
+                self.pr.update(state='closed' if merged else 'open', merged=merged, closed_at=STARTED,
+                               updated_at=STARTED, merged_at=stamp, merge_commit_sha=merge)
+                self.reads.clear()
+                self.assertEqual(inbox.feedback_scan(self.work, api=self.feedback_api(),
+                                                     numbers=(PR,), clock=lambda: 1795800000), [])
+                self.assertEqual(self.reads, [PR_ROUTE, *(route.format(pr=PR) + '?per_page=30&page=1'
+                                                          for _, route, _ in inbox.FEEDBACK_ROUTES)])
+                if reason == 'exact accepted proof':
+                    self.assertEqual(json.loads(target.read_bytes()), dict(
+                        gap=GAP, pr=self.pr['html_url'], head=HEAD, path=PATH, blob=BLOB,
+                        merge_commit=exact, merged_at=merged_at, outcome='merged-check'))
+                else:
+                    self.assertFalse(target.exists())
 
 
 if __name__ == '__main__':
