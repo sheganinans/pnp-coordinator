@@ -226,6 +226,8 @@ Keep one Main-owned run pruner: `pnp-ec2-prune.service` on EC2, or Omp `pnp-run-
 
 Remove only the `tree/` checkout after an exact recorded release or a desk `gone` reply to that release has been confirmed for at least one hour. It must be inactive, detached at the recorded pin still reachable from accepted main, and clean apart from standard generated Lake build data. Any local modifications, unknown ignored files, lock, or process reference keeps the tree. `work.md`, `brief.md`, `scratch/`, the ledger and verifier evidence remain. Keep new evidence in scratch, not the checkout. For a pruned tree, read an accepted source with `git -C .workdir/proofs show SHA:PATH` or recreate the exact detached pin in a fresh scratch worktree, then attach the runtime; do not resume work in the retired path.
 
+If an operator closes a lease before candidate submission, the job can still be marked `working`. Its checkout is eligible only at revision zero with no candidate or publication metadata, after a positive release for the same lease and gap that matches the recorded close reason. A `gone` response is insufficient for this case. Any unresolved request for the lease keeps the checkout.
+
 Treat an unbound, unpublished or modified older tree as an audit candidate, not proof that it can be deleted. Resolve its exact run, disposition and unique contents before deciding what is rebuildable. The run pruner does not own the frontier catalog or reviewed replay artifacts. Main monitors their growth independently; preserve referenced pins, historical cursors and linked replays until a replacement is verified at the same pins.
 
 ## Lead-owned completion

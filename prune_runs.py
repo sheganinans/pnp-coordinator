@@ -28,7 +28,16 @@ def _terminal_runs(work, now):
             SELECT j.run,j.base,max(r.received) AS released
             FROM lead_job j JOIN lease l ON l.id=j.lease
             JOIN request r ON r.lease=l.id AND r.action='release' AND r.outcome IN ('released','gone')
-            WHERE j.phase IN ('release','submitted') AND l.closed IS NOT NULL
+            WHERE l.closed IS NOT NULL
+              AND (
+                j.phase IN ('release','submitted')
+                OR (
+                  j.phase='working' AND j.revision=0
+                  AND j.submitted_at IS NULL AND j.source IS NULL AND j.source_sha IS NULL
+                  AND j.ready IS NULL AND j.commit_sha IS NULL AND j.pr IS NULL
+                  AND r.outcome='released' AND r.gap=l.gap AND r.reason=l.closed
+                )
+              )
               AND NOT EXISTS (SELECT 1 FROM request q WHERE q.lease=l.id AND q.outcome IS NULL)
             GROUP BY j.run HAVING released<=? ORDER BY released,j.run
         ''', (now - RETENTION,)).fetchall()
