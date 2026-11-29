@@ -440,9 +440,38 @@ Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-ac
 
 ## Local maintenance
 
-### Coordinator Python navigation
+### Coordinator code navigation
 
 Pyright serves the coordinator's root Python files; `pyrightconfig.json` excludes private runs and proof checkouts. To recreate the repo-local server, run `npm install --prefix .workdir/python-lsp --no-save --package-lock=false --ignore-scripts --no-audit --no-fund pyright@1.1.414` from the repo root, then `lsp reload --file '*'`. No global install is required.
+
+For TypeScript, `ops/tsconfig.json` covers `ops/*.ts`, including the coordinator tests. It uses the Bun and Node declarations from the locked tooling install and the declarations from the existing pinned SDK at `.workdir/native-runtime`; it does not scan proof checkouts or run trees. From the coordinator checkout root on EC2:
+
+```sh
+runtime="${XDG_STATE_HOME:-$HOME/.local/state}/pnp/runtime"
+install -d -m 700 .workdir/typescript-lsp
+install -m 600 ops/typescript-lsp/package.json ops/typescript-lsp/package-lock.json .workdir/typescript-lsp/
+PATH="$runtime/node/bin:$runtime/npm/bin:$PATH" npm ci \
+  --prefix .workdir/typescript-lsp --cache "$PWD/.workdir/typescript-lsp/cache" \
+  --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+```
+
+In a coordinator-root Omp session, `lsp reload --file '*'` re-reads the repo config without restarting Omp. Use the definition's reported line for the references lookup if the checkout has moved. These lookups reach from `native-main.ts` to `native_dispatch.ts` and back to callers, including `native_dispatch.test.ts`:
+
+```sh
+lsp definition --file ops/native-main.ts --line 72 --symbol attachNativeDispatch
+lsp references --file ops/native_dispatch.ts --line 178 --symbol attachNativeDispatch
+```
+
+For a no-emit type check from the repo root, run:
+
+```sh
+runtime="${XDG_STATE_HOME:-$HOME/.local/state}/pnp/runtime"
+"$runtime/node/bin/node" .workdir/typescript-lsp/node_modules/typescript/bin/tsc -p ops/tsconfig.json
+```
+
+To run a standalone TypeScript file, use the Bun engine already bundled with pinned Omp: `BUN_BE_BUN=1 "$runtime/omp/lib/omp/omp" run path/to/scratch.ts` (with `runtime` set as above). This is for standalone code, not a replacement for the native Main launcher.
+
+Run these commands and Omp lookups from the coordinator checkout root. Another trusted coordinator worktree can symlink its own `.workdir/typescript-lsp` and `.workdir/native-runtime` to the existing coordinator installations instead of reinstalling. Do not link either into Native proof worktrees, which remain Lean-first. The LSP config uses the EC2 operator's Node path, like the existing local Python and Lean server paths.
 
 ### Storage and cleanup authority
 
@@ -469,7 +498,8 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/verify/lifecycle/` | Trusted worker's per-run/revision check logs, synthetic assignment, accepted-only staged tree and checked bytes. Preserve while queued, checking, repairing or remotely uncertain; after confirmed disposition retain readiness, exact commit/PR and referenced logs before pruning own inactive rebuildable trees. |
 | `.workdir/verify/performance/` | Main-owned aggregate reports and isolated build probes. Retain the measured result and relevant logs; remove completed disposable artifact trees only after active references and evidence are reconciled. |
 | `.workdir/build-queue/`, `.workdir/mathlib-cache/` | Shared by this coordinator's trees. Keep live slots; unused cache/artifacts are rebuildable. Check free space before spawning builds. |
-| `.workdir/python-lsp/` | Repo-local Pyright installation. Rebuild with the command above; remove only while its language server is stopped. |
+| `.workdir/python-lsp/` | Repo-local Pyright installation. Rebuild with the Pyright command above; remove only while its language server is stopped. |
+| `.workdir/typescript-lsp/` | Repo-local TypeScript server, compiler, and typings. Rebuild with the locked install above; remove only while its language server is stopped. |
 | `.workdir/search-tools/` | Versioned PySAT/CaDiCaL and Nix-rooted proof tools. Rebuild via [shared search setup](#shared-search-tools); retain published paths while a lead or replay uses them. Proof inputs, logs and certificates stay in task scratch. |
 | `.workdir/runtime` and its `.workdir/runtime-install.*/` target | This coordinator's private Elan installation, pinned packages and Nix GC roots. Keep both at their registered paths. A published install is not disposable staging; never prune it like a build cache. |
 | `.workdir/lifecycle-bwrap` | Coordinator's Nix GC root for the credential-free verifier sandbox. Re-register after relocation; do not prune while configured. |

@@ -7,6 +7,23 @@
       "languageId": "python",
       "rootMarkers": ["pyrightconfig.json"]
     },
+    "typescript-language-server": {
+      "command": "/home/ace/.local/state/pnp/runtime/node/bin/node",
+      "args": [".workdir/typescript-lsp/node_modules/typescript-language-server/lib/cli.mjs", "--stdio"],
+      "fileTypes": [".ts"],
+      "languageId": "typescript",
+      "rootMarkers": ["ops/tsconfig.json"],
+      "initOptions": {
+        "hostInfo": "omp-coding-agent",
+        "disableAutomaticTypingAcquisition": true,
+        "tsserver": {
+          "path": ".workdir/typescript-lsp/node_modules/typescript/lib/tsserver.js"
+        }
+      }
+    },
+    "typescript-native": {
+      "disabled": true
+    },
     "lean4": {
       "command": "/home/ace/src/pnp/proof.sh",
       "args": ["serve"],

@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "Preserve",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "typeRoots": ["../.workdir/typescript-lsp/node_modules/@types"],
+    "types": ["bun", "node"],
+    "paths": {
+      "@oh-my-pi/pi-coding-agent": ["../.workdir/native-runtime/node_modules/@oh-my-pi/pi-coding-agent/dist/types/index.d.ts"],
+      "@oh-my-pi/pi-coding-agent/*": ["../.workdir/native-runtime/node_modules/@oh-my-pi/pi-coding-agent/dist/types/*.d.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}
