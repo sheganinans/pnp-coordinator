@@ -783,7 +783,7 @@ class DeskCommands(unittest.TestCase):
         self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, status=200, body=receipt(7)))
         self.assertEqual(self.status()["undispatched"], ["L-meta-7"])
 
-    def test_isolated_ordinary_timeout_does_not_prevent_one_exact_request(self):
+    def test_ordinary_timeout_preserves_qualified_intent_until_reconciled(self):
         self.cmd("arm")
         self.cmd("queue-unit", "L-meta-8")
         self.cmd("cancel-unit", "L-meta-8")
@@ -796,12 +796,12 @@ class DeskCommands(unittest.TestCase):
 
         self.run_schedule(jumps=checkpoints(), requests=[
             (start, "next", params, TimeoutError()),
-            (start + 15, "next", params | {"another": "1", "gap": "L-meta-7"}, reply(receipt(7))),
+            (start + 15, "next", params | {"another": "1"}, reply({"gap": None})),
         ])
         state = self.status()
         self.assertTrue(state["quarantined_intake"])
-        self.assertIsNone(state["intake_target"])
-        self.assertEqual(state["undispatched"], ["L-meta-7"])
+        self.assertEqual(state["intake_target"], "L-meta-7")
+        self.assertFalse(state["undispatched"])
 
     def test_exact_target_is_not_reissued_past_its_own_isolated_request(self):
         self.cmd("arm")
@@ -1021,7 +1021,7 @@ class DeskCommands(unittest.TestCase):
         )
         state = self.status()
         self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "missing_lemma"}])
-        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertEqual(state["intake"]["blocker"], "disarmed")
         self.cmd("release", first, "missing_lemma", code=2)
         self.assertEqual([action for action, _ in self.calls], ["next", "next", "beat", "release"])
 
@@ -1385,7 +1385,7 @@ class DeskCommands(unittest.TestCase):
             ])
         self.assertIn("L-meta-3", self.status()["undispatched"])
 
-    def test_fresh_intake_preserves_an_unrecognized_release_response(self):
+    def test_exact_release_http_error_does_not_hold_other_intake(self):
         gap = self.acquire(1)
         self.advance()
         start = self.now
@@ -1398,11 +1398,14 @@ class DeskCommands(unittest.TestCase):
             (start, "next", {"handle": desk.HANDLE, "another": "1"}, TimeoutError()),
             (start + 1, "release", {"lease": str(UUID(int=1)), "reason": "other"},
              desk.Reply(500, None, b"unrecognized failure")),
+            (start + 15, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(2))),
+            (start + 30, "next", {"handle": desk.HANDLE, "another": "1"}, reply({"gap": None})),
         ])
         state = self.status()
         self.assertEqual([(r["action"], r["status"]) for r in state["pending"]],
                          [("next", None), ("release", 500)])
-        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertEqual(state["fenced_releases"], [state["pending"][1]["id"]])
+        self.assertIn("L-meta-2", state["undispatched"])
 
     def test_fresh_next_does_not_send_when_stop_latches_after_planning(self):
         gap = self.acquire(1)
@@ -1471,6 +1474,65 @@ class DeskCommands(unittest.TestCase):
         self.cmd("next", code=2)
         self.assertEqual(len(self.calls), 3)
 
+    def test_lost_committed_grant_survives_restart_without_exceeding_remote_cap(self):
+        remote = set(range(1, 5))
+        for n in sorted(remote):
+            self.acquire(n)
+        self.advance()
+        self.cmd("arm")
+        start = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        failure = reply({"error": "unavailable"}, status=503)
+
+        def commit_hidden():
+            remote.add(5)
+            return failure
+
+        self.run_schedule(jumps=[start + 1], requests=[(start, "next", params, commit_hidden)])
+        before = self.status()
+        incident, = before["pending"]
+        self.assertEqual(before["fenced_intake"], [incident["id"]])
+        self.assertEqual(len(before["active"]), 4)
+        self.cmd("queue-unit", "L-meta-7")
+
+        def cap_or_grant(n):
+            if len(remote) == 5:
+                return reply({"gap": None})
+            remote.add(n)
+            return reply(receipt(n))
+
+        def checkpoints():
+            yield start + 14
+            yield start + 15
+            self.assertEqual(remote, {1, 2, 3, 4, 5})
+            remote.remove(5)  # The fake desk expires the unknown holding independently.
+            yield start + 20
+            yield start + 35
+
+        with patch("checked_pool.select", side_effect=AssertionError("continuity turn selected a checked intent")):
+            self.run_schedule(ordinary_only=False, jumps=checkpoints(), requests=[
+                (start + 15, "next", params, lambda: cap_or_grant(6)),
+                (start + 20, "next", params, lambda: cap_or_grant(6)),
+            ])
+        state = self.status()
+        self.assertEqual(state["pending"], [incident])
+        self.assertEqual(state["intake_target"], "L-meta-7")
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual({r["gap"] for r in state["active"]}, {f"L-meta-{n}" for n in remote})
+        with desk.writer(self.work) as db:
+            self.assertEqual(tuple(db.execute("SELECT status,body,outcome FROM request WHERE id=?",
+                                              (incident["id"],)).fetchone()), (503, failure.body, None))
+
+    def test_error_with_partial_grant_identity_stays_globally_blocking(self):
+        self.cmd("arm")
+        self.cmd("next", response=reply({"error": "unavailable", "lease": {}}, status=503), code=2)
+        self.advance()
+        self.run_schedule(ordinary_only=False, jumps=[self.now + 15], requests=[])
+        state = self.status()
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertNotIn("fenced_intake", state)
+        self.assertEqual(len(self.calls), 1)
+
     def test_exact_worker_fault_does_not_isolate_hard_intake(self):
         fault = desk.Reply(500, None, b"error code: 1101\n")
         self.cmd("arm")
@@ -1480,7 +1542,7 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
         self.assertEqual(len(self.calls), 1)
 
-    def test_schedule_fences_only_the_ambiguous_beat_and_intake(self):
+    def test_schedule_fences_only_the_ambiguous_beat(self):
         first, second = self.two_live_leases()
         sent = second + desk.BEAT_INTERVAL - 3
         self.now = sent
@@ -1495,7 +1557,8 @@ class DeskCommands(unittest.TestCase):
         state = self.status()
         item, = state["pending"]
         self.assertEqual((item["action"], item["gap"], item["sent"]), ("beat", "L-meta-1", sent))
-        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.assertEqual(state["fenced_beats"], [item["id"]])
+        self.assertEqual(state["intake"]["blocker"], "disarmed")
         self.assertEqual([r["beat"] for r in state["active"]], [first, floor])
 
     def test_captured_failed_beat_fences_the_generation_but_not_fresh_ordinary_intake(self):
