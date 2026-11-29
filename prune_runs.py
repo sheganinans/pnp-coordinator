@@ -1,4 +1,4 @@
-"""Remove only rebuildable proof worktrees after confirmed terminal lease disposition."""
+"""Prune rebuildable source copies after confirmed terminal disposition."""
 import argparse
 import os
 from pathlib import Path
@@ -7,6 +7,7 @@ import subprocess
 import time
 
 import desk
+import prune_recovery
 
 
 RETENTION = 3600
@@ -117,20 +118,49 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
         return count
 
 
+def _recovery(work, *, apply, after, limit, target='', now=None):
+    work = work.resolve(strict=True)
+    if not (work / 'proof-recovery/research.sqlite3').is_file():
+        return ''
+    with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
+        cutoff = (time.time() if now is None else now) - RETENTION
+        return prune_recovery._sweep(work, apply=apply, after=after, target=target,
+                                     cutoff=cutoff, limit=limit, in_use=_in_use)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('plan', 'apply', 'watch'))
+    parser.add_argument('mode', nargs='?', default='plan', choices=('plan', 'apply', 'watch'))
     parser.add_argument('--limit', type=int, default=BATCH, choices=range(1, 101), metavar='1..100')
+    parser.add_argument('--recovery-only', action='store_true', help='skip leased proof worktrees')
+    parser.add_argument('--recovery-after', default='', metavar='ATTEMPT', help='resume a Recovery batch after this ID')
+    parser.add_argument('--recovery-attempt', metavar='ATTEMPT', help='plan or apply to only this Recovery attempt')
     args = parser.parse_args()
+    if args.recovery_after and not prune_recovery.ID.fullmatch(args.recovery_after):
+        parser.error('--recovery-after must be an exact Recovery attempt ID')
+    if args.recovery_attempt and (not prune_recovery.ID.fullmatch(args.recovery_attempt)
+                                  or args.recovery_after or args.mode == 'watch'):
+        parser.error('--recovery-attempt requires one exact ID, plan or apply, and no --recovery-after')
+    after = args.recovery_after
     if args.mode == 'watch':
         print('prune ready', flush=True)
     while True:
         try:
-            sweep(desk.WORK, apply=args.mode != 'plan', limit=args.limit)
-        except (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            after = _recovery(desk.WORK, apply=args.mode != 'plan', after=after, limit=args.limit,
+                              target=args.recovery_attempt or '')
+            if after and not args.recovery_attempt and args.mode != 'watch':
+                print(f'prune recovery next_after={after}', flush=True)
+        except (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, ImportError) as exc:
             if args.mode != 'watch':
                 parser.exit(1, f'prune stopped: {type(exc).__name__}\n')
             print(f'prune fault: {type(exc).__name__}', flush=True)
+        if not args.recovery_only and not args.recovery_attempt:
+            try:
+                sweep(desk.WORK, apply=args.mode != 'plan', limit=args.limit)
+            except (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                if args.mode != 'watch':
+                    parser.exit(1, f'prune stopped: {type(exc).__name__}\n')
+                print(f'prune fault: {type(exc).__name__}', flush=True)
         if args.mode != 'watch':
             return
         time.sleep(INTERVAL)
