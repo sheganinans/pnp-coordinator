@@ -112,6 +112,34 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(self.calls, [(GAP, lease)])
         self.assertEqual(self.status()['held'][0]['state'], 'ready')
 
+    def test_native_route_counts_two_existing_claims_until_exact_lease_leaves(self):
+        session = 'MainSession'
+
+        def begin(index, *, available=True):
+            gap = f'L-meta-{index}'
+            lease = self.grant(index, gap)
+            self.arm()
+            run = self.work / 'runs' / f'prepared-{index}'
+            (run / 'scratch').mkdir(parents=True)
+            lifecycle.issue(self.work, gap, lease, run, BASE, now=NOW)
+            attempt = self.native('reserve', run, BASE, session)['attempt']
+            args = ('--oss-available',) if available else ()
+            reply = self.native('begin', run, attempt, session, *args)
+            self.assertEqual(reply['state'], 'invoking')
+            return run, lease, attempt, reply.get('route')
+
+        first, second, third = (begin(i) for i in (1, 2, 3))
+        self.assertEqual([r[3] for r in (first, second, third)], ['oss', 'oss', None])
+        run, lease, attempt, _ = first
+        self.assertEqual(self.native('record', run, attempt, session, 'Job1', 'Agent1')['state'], 'dispatched')
+        with desk._local_writer(self.work) as db:
+            db.execute('UPDATE lease SET closed=? WHERE id=?', (NOW, lease))
+        self.assertIsNone(begin(4, available=False)[3])
+        self.assertEqual(begin(5)[3], 'oss')
+        with desk._local_writer(self.work) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT route FROM native_dispatch ORDER BY lease')],
+                             ['oss', 'oss', None, None, 'oss'])
+
     def test_native_claim_fences_manual_ack_and_ready_until_cancel(self):
         lease = self.grant(1)
         self.arm()

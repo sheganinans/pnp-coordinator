@@ -1,8 +1,10 @@
 import { realpathSync, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { AgentSession, CreateAgentSessionOptions, ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { attachNativeDispatch } from './native_dispatch';
+import { loadNativeOssPin } from './native-oss-transport';
 
 // native-main.sh pins the SDK/engine, exact transcript, profile and exclusive
 // owner lock. This uses the stock CLI's existing TUI factory, not a second UI
@@ -69,10 +71,17 @@ await runRootCommand(parseArgs(argv), argv, {
           return;
         }
         try {
-          active = await attachNativeDispatch(session, { root, runtime, python, sessionFile, report: event => {
-            report(event, failed);
-            if (event.state === 'fault') warn(`Native dispatch ${event.operation} needs review${event.gap ? `: ${event.gap}` : ''}.`);
-          } });
+          active = await attachNativeDispatch(session, { root, runtime, python, sessionFile,
+            ...(isolated ? { loadOssPin: owner => loadNativeOssPin(owner, runtime,
+              join(homedir(), '.pnp-credentials/cerebras.key'), () => {
+                report({ state: 'fault', operation: 'oss', reason: 'provider-limit' }, failed);
+                warn('Cerebras credit limit reached; new proof workers use Sol.');
+              }) } : {}),
+            report: event => {
+              report(event, failed);
+              if (event.state === 'fault') warn(`Native dispatch ${event.operation} needs review${event.gap ? `: ${event.gap}` : ''}.`);
+            },
+          });
           report({ state: 'attached' }, failed);
         } catch {
           report({ state: 'blocked', reason: 'native-attachment' }, failed);

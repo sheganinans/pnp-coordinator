@@ -23,7 +23,9 @@ python=$(realpath -e "$(command -v python3)")
 
 case ${1:-} in
     prepare)
-        [[ $# == 1 ]] || fail 'prepare takes no arguments'
+        [[ $# == 1 || ( $# == 2 && $2 == native-runtime.candidate ) ]] ||
+            fail 'expected prepare [native-runtime.candidate]'
+        runtime=$work/${2:-native-runtime}
         install -d -m 700 -- "$work"
         exec 9>"$work/native-runtime.lock"
         flock -n 9 || fail 'another SDK installer owns the runtime'
@@ -47,6 +49,8 @@ case ${1:-} in
         ln -s pi-coding-agent "$stage/node_modules/@oh-my-pi/coding-agent"
         [[ -f $relay/extension/messages.ts && -f $stage/node_modules/@oh-my-pi/coding-agent/src/tools/browser/relay/protocol.ts ]] ||
             fail 'pinned SDK sibling source is incomplete'
+        patch --batch --forward --fuzz=0 -p1 -d "$stage/node_modules/@oh-my-pi/pi-coding-agent" \
+            < "$root/ops/native-runtime/host-task-model-pin.patch"
         # The source frontend must not ask the matching compiled daemon to
         # upgrade merely because the package was installed more recently.
         shopt -s nullglob
@@ -55,7 +59,11 @@ case ${1:-} in
         shopt -u nullglob
         (
             cd -- "$stage"
-            BUN_BE_BUN=1 "$engine" -e 'await import("@oh-my-pi/pi-coding-agent/main")'
+            BUN_BE_BUN=1 "$engine" -e '
+                await import("@oh-my-pi/pi-coding-agent/main");
+                const { TaskTool } = await import("@oh-my-pi/pi-coding-agent/task");
+                if (typeof TaskTool.prototype.executePinned !== "function") process.exit(1);
+            '
         )
         rm -rf -- "$seed" "$stage/cache"
         ln -s -- "${stage##*/}" "$runtime"
@@ -83,5 +91,5 @@ case ${1:-} in
         exec flock --nonblock --close "$work/native-dispatch.owner.lock" \
             env "OMP_PROFILE=$profile" BUN_BE_BUN=1 "${args[@]}"
         ;;
-    *) fail 'expected prepare, run SESSION_FILE, run-local SESSION_FILE, or check-local SESSION_FILE' ;;
+    *) fail 'expected prepare [native-runtime.candidate], run SESSION_FILE, run-local SESSION_FILE, or check-local SESSION_FILE' ;;
 esac

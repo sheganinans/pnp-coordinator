@@ -1,0 +1,1258 @@
+--- a/src/eval/completion-bridge.ts
++++ b/src/eval/completion-bridge.ts
+@@ -514,6 +514,7 @@
+ 	args: unknown,
+ 	options: EvalCompletionBridgeOptions,
+ ): Promise<EvalCompletionHandleResult> {
++	if (options.session.hostTaskModelPin) throw new ToolError("completion() is unavailable under an exact host task model pin.");
+ 	const parsed = completionArgsSchema(args);
+ 	if (parsed instanceof type.errors) {
+ 		throw new ToolError(`completion() received invalid arguments: ${parsed.summary}`);
+--- a/src/eval/judgment-batch-bridge.ts
++++ b/src/eval/judgment-batch-bridge.ts
+@@ -528,6 +528,7 @@
+ 	args: unknown,
+ 	options: EvalJudgmentBatchBridgeOptions,
+ ): Promise<EvalJudgmentBatchResult> {
++	if (options.session.hostTaskModelPin) throw new ToolError("judge_batch() is unavailable under an exact host task model pin.");
+ 	if (!isRecord(args) || typeof args.op !== "string") throw invalid("expected { op, … }");
+ 	const { session } = options;
+ 	switch (args.op) {
+--- a/src/eval/judgment-bridge.ts
++++ b/src/eval/judgment-bridge.ts
+@@ -241,6 +241,7 @@
+ 	onUsage?: (usage: JudgmentUsage) => void,
+ ): ChainJudge {
+ 	const { session } = options;
++	if (session.hostTaskModelPin) throw new ToolError("judge() is unavailable under an exact host task model pin.");
+ 	const registry = session.modelRegistry;
+ 	if (!registry) throw new ToolError("judge() has no model registry.");
+ 	const journal = journalJudgmentUsage(session.sessionManager);
+--- a/src/internal-urls/agent-protocol.ts
++++ b/src/internal-urls/agent-protocol.ts
+@@ -293,6 +293,11 @@
+ 		// A spawn waiting for a slot (or still opening its session) has a job but
+ 		// no live session yet: hold the message for its run to take on start.
+ 		const recipient = registry.get(to);
++		// A send can revive or wake a model outside the pinned subtree, even
++		// when the caller merely intends to send a progress update.
++		if (session.hostTaskModelPin) {
++			throw new Error("Outbound peer messaging is unavailable under an exact host task model pin. Use the native task result.");
++		}
+ 		const startingJob =
+ 			recipient?.session || (recipient && recipient.status !== "running")
+ 				? undefined
+--- a/src/registry/agent-registry.ts
++++ b/src/registry/agent-registry.ts
+@@ -54,6 +54,8 @@
+ 	/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
+ 	directCost?: number;
+ 	readOnly?: boolean;
++	/** Restored transcript has no live host model grant and is display-only. */
++	hostModelPinned?: true;
+ 	/** Durable task output artifact, when the executor wrote one. */
+ 	outputPath?: string;
+ 	/** Captured isolated-worktree patch, when patch capture succeeded. */
+@@ -101,6 +103,7 @@
+  */
+ export function isResumable(ref: AgentRef | undefined): boolean {
+ 	if (ref?.status === "idle") return true;
++	if (ref?.history?.hostModelPinned) return false;
+ 	return (ref?.status === "parked" || ref?.status === "aborted") && ref.sessionFile !== null;
+ }
+ 
+--- a/src/registry/persisted-agents.ts
++++ b/src/registry/persisted-agents.ts
+@@ -391,6 +391,7 @@
+ 						typeof record.modelRole === "string" ? record.modelRole : (history.modelRole ?? inferred.modelRole),
+ 					resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
+ 					readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
++					...(record.hostModelPinned === true ? { hostModelPinned: true } : {}),
+ 				};
+ 				return false;
+ 			},
+--- a/src/sdk.ts
++++ b/src/sdk.ts
+@@ -302,6 +302,7 @@
+ import type { AgentDefinition } from "./task/types";
+ import { refreshAgentDiscovery } from "./task";
+ import { AgentOutputManager } from "./task/output-manager";
++import { type HostTaskModelPin, hostTaskModelRegistries } from "./task/host-model-pin";
+ import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
+ import { sessionDelegationBias } from "./task/prompt-policy";
+ import { isScoutSpawnable } from "./task/spawn-policy";
+@@ -706,6 +707,8 @@
+ 	 * operator did not approve.
+ 	 */
+ 	assertDispatchModel?: (model: Model) => void;
++	/** In-process authorization inherited by the native task subtree. */
++	hostTaskModelPin?: HostTaskModelPin;
+ 	/**
+ 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
+ 	 * with, its own model instead. Startup model selection, and the return to the primary after a
+@@ -2045,6 +2048,15 @@
+ 	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
+ 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
+ 	}
++	const hostPin = options.hostTaskModelPin;
++	hostPin?.signal.throwIfAborted();
++	if (
++		hostPin &&
++		(options.model !== hostPin.model || options.modelPattern !== undefined || options.thinkingLevel !== "high" ||
++			resolveConfiguredThinkingLevel(hostPin.model, "high") !== "high")
++	) {
++		throw new Error("The host-pinned task must start on its exact model at high thinking.");
++	}
+ 	const cwd = options.cwd ?? getProjectDir();
+ 	const agentDir = options.agentDir ?? getAgentDir();
+ 	const eventBus = options.eventBus ?? new EventBus();
+@@ -2229,6 +2241,12 @@
+ 		logger.time("sessionManager", () =>
+ 			SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir)),
+ 		);
++	if (
++		!hostPin && options.sessionManager &&
++		sessionManager.getEntriesView().some(entry => entry.type === "session_init" && entry.hostModelPinned)
++	) {
++		throw new Error("This transcript cannot be opened for inference without its in-process host task model grant.");
++	}
+ 	const configuredDirs = options.additionalDirectories
+ 		? options.additionalDirectories
+ 		: cfgWorkspaceAdditionalDirectories.get(settings);
+@@ -2352,7 +2370,7 @@
+ 	if (!options.modelRegistry) {
+ 		modelRegistry.refreshInBackground();
+ 	}
+-	const allowedModels = await logger.time("resolveAllowedModels", () =>
++	const allowedModels = hostPin ? [] : await logger.time("resolveAllowedModels", () =>
+ 		explicitDefaultProviders
+ 			? modelRegistry.getAvailableForProviders(explicitDefaultProviders)
+ 			: resolveAllowedModels(modelRegistry, settings, modelMatchPreferences),
+@@ -2451,6 +2469,9 @@
+ 		effectiveThinkingLevel = logger.time("resolveThinkingLevelForModel", () =>
+ 			resolveConfiguredThinkingLevel(resolvedModel, thinkingLevel),
+ 		);
++	}
++	if (model && !hostPin) {
++		const resolvedModel = model;
+ 		// Fire-and-forget connection warm-up so the handshake overlaps the rest
+ 		// of session setup (extension/skill load, tool registry, system prompt
+ 		// build). Effective for endpoints known before any request (official
+@@ -2575,8 +2596,19 @@
+ 	let contextFiles = initialContextFiles;
+ 
+ 	let agent: Agent;
+-	const effectiveGetApiKey =
+-		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
++	const stockGetApiKey = options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
++	const assertHostTaskDispatchModel = (requestModel: Model): void => {
++		if (!hostPin) return;
++		hostPin.signal.throwIfAborted();
++		if (requestModel !== hostPin.model) throw new Error("Refusing a model outside the exact host task pin.");
++	};
++	const effectiveGetApiKey = hostPin
++		? (requestModel: Model) => {
++				assertHostTaskDispatchModel(requestModel);
++				// An opaque marker keeps host-owned credentials out of every SDK auth store.
++				return hostPin.stream ? "host-task-transport" : stockGetApiKey(requestModel);
++			}
++		: stockGetApiKey;
+ 	let session!: AgentSession;
+ 	let hasSession = false;
+ 	let hasRegistered = false;
+@@ -2687,6 +2719,7 @@
+ 			}
+ 		};
+ 		const toolSession: ToolSession = {
++			hostTaskModelPin: hostPin,
+ 			get cwd() {
+ 				return sessionManager.getCwd();
+ 			},
+@@ -2876,7 +2909,7 @@
+ 			getArtifactManager: () => sessionManager.getArtifactManager(),
+ 			settings,
+ 			authStorage,
+-			modelRegistry,
++			modelRegistry: hostPin ? undefined : modelRegistry,
+ 			getTelemetry: () => agent?.telemetry,
+ 			// Late-bound: the session is constructed after this object; completion()
+ 			// and other oneshots record here so their frames surface in `/debug`.
+@@ -2886,11 +2919,12 @@
+ 			// Tools and nested subagents use this root's manager, never another root's singleton.
+ 			asyncJobManager: scopedAsyncJobManager,
+ 		};
++		if (hostPin && !hostTaskModelRegistries.has(hostPin)) hostTaskModelRegistries.set(hostPin, modelRegistry);
+ 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
+ 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
+ 		// Helper sessions (security scan, spec generation) stay out of it.
+ 		const spotlightExperiment =
+-			options.bindProcessState === false
++			hostPin || options.bindProcessState === false
+ 				? undefined
+ 				: startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
+ 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
+@@ -2987,7 +3021,7 @@
+ 		});
+ 
+ 		// Restricted sessions cannot inherit or discover MCP capabilities.
+-		const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
++		const enableMCP = !hostPin && !restrictToolNames && (options.enableMCP ?? true);
+ 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
+ 		// state read whenever a server is attached, so like the shared-LSP mode below
+ 		// only a session that binds process state holds it, until disposed. Taken
+@@ -3133,7 +3167,7 @@
+ 		const inlineExtensions: ExtensionFactory[] = [];
+ 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
+ 		let customToolsFactory: ExtensionFactory | undefined;
+-		if (!restrictToolNames) {
++		if (!restrictToolNames && !hostPin) {
+ 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
+ 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
+ 			// the FS walk, but ALWAYS re-call `loadCustomTools` here so factories bind
+@@ -3321,6 +3355,7 @@
+ 		// starter in CreateAgentSessionResult and calls it after mode.init paints.
+ 		let runtimeDiscoveryPromise: Promise<void> | undefined;
+ 		const startRuntimeDiscovery = (): Promise<void> => {
++			if (hostPin) return Promise.resolve();
+ 			runtimeDiscoveryPromise ??= modelRegistry.refreshRuntimeProviders().catch(error => {
+ 				logger.warn("runtime provider discovery failed", {
+ 					error: error instanceof Error ? error.message : String(error),
+@@ -3916,7 +3951,7 @@
+ 			}
+ 		}
+ 
+-		if (model) {
++		if (model && !hostPin) {
+ 			const selectedModel = model;
+ 			const refreshedModel = await logger.time("refreshInitialModelMetadata", () =>
+ 				modelRegistry.refreshSelectedModelMetadata(selectedModel),
+@@ -4119,7 +4154,7 @@
+ 		const reconcileSettingsGatedCustomTools = async (): Promise<{ added: Tool[]; removed: string[] }> => {
+ 			const added: Tool[] = [];
+ 			const removed: string[] = [];
+-			if (restrictToolNames) return { added, removed };
++			if (hostPin || restrictToolNames) return { added, removed };
+ 			const wanted: CustomTool[] = [];
+ 			// Image generation also honors an explicit tool whitelist: custom tools are
+ 			// force-activated, so `--no-tools` or a list without `generate_image` must
+@@ -4483,7 +4518,7 @@
+ 					setActiveRules(nextActiveRules);
+ 				}
+ 			}
+-			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
++			const memoryBackend = hostPin || restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+ 			const memoryInstructions = memoryBackend
+ 				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session)
+ 				: undefined;
+@@ -5016,12 +5051,12 @@
+ 			wrapStreamFnWithProviderConcurrency(
+ 				settings,
+ 				guardStreamFn(
+-					createSettingsAwareStreamFn(settings, undefined, {
++					createSettingsAwareStreamFn(settings, hostPin?.stream, {
+ 						canAutoAccept: streamModel =>
+ 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+ 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+ 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+-						disableServerSideFallback: options.disableServerSideFallback,
++						disableServerSideFallback: hostPin !== undefined || options.disableServerSideFallback,
+ 					}),
+ 					currentCostGate,
+ 				),
+@@ -5035,10 +5070,34 @@
+ 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
+ 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
+ 			}
++			if (hostPin) {
++				assertHostTaskDispatchModel(streamModel);
++				if (streamOptions?.reasoning !== "high" || streamOptions.forceReasoningOff || streamOptions.disableReasoning) {
++					throw new Error("Refusing a request outside the high thinking pin.");
++				}
++			}
+ 			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
+ 				settingsBoundStreamFn(streamModel, context, {
+ 					...streamOptions,
+ 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
++					...(hostPin ? {
++						signal: streamOptions?.signal ? AbortSignal.any([hostPin.signal, streamOptions.signal]) : hostPin.signal,
++						beforeDispatch: () => {
++							hostPin.signal.throwIfAborted();
++							streamOptions?.beforeDispatch?.();
++						},
++						...(!hostPin.stream && streamModel.provider === "cerebras" && streamModel.api === "openai-completions" ? {
++							onPayload: async (payload: unknown, payloadModel?: Model, signal?: AbortSignal) => {
++								const replacement = await streamOptions?.onPayload?.(payload, payloadModel, signal);
++								hostPin.signal.throwIfAborted();
++								const body = (replacement ?? payload) as { model?: unknown; reasoning_effort?: unknown } | null;
++								if (body?.model !== hostPin.model.id || body?.reasoning_effort !== "high") {
++									throw new Error("Refusing a Cerebras payload outside the exact host task model and high thinking pin.");
++								}
++								return replacement;
++							},
++						} : {}),
++					} : {}),
+ 				}),
+ 			);
+ 		};
+@@ -5058,7 +5117,7 @@
+ 		// expire, so long tool calls and idle gaps do not force a full-prefix
+ 		// cache re-write, and bridges a wait that outgrows renting with
+ 		// compaction. One-shot sessions opt out via `cacheWarming: "off"`.
+-		const cacheWarmingCap = options.cacheWarming ?? "idle";
++		const cacheWarmingCap = hostPin ? "off" : options.cacheWarming ?? "idle";
+ 		const cacheWarmer: CacheWarmer | undefined =
+ 			cacheWarmingCap === "off"
+ 				? undefined
+@@ -5129,6 +5188,7 @@
+ 			streamFn: (streamModel, context, streamOptions) => {
+ 				mainRequestProvider = undefined;
+ 				options.assertDispatchModel?.(streamModel);
++				assertHostTaskDispatchModel(streamModel);
+ 				// The loop checks the cap before each request, but a side request can finish
+ 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
+ 				const refusal = currentCostGate()?.check();
+@@ -5148,7 +5208,7 @@
+ 					}
+ 				}
+ 				const externalThinking =
+-					cfgExternalThinking.get(settings) &&
++					!hostPin && cfgExternalThinking.get(settings) &&
+ 					agent.state.tools.some(tool => tool.name === "think") &&
+ 					supportsExternalThinking(streamModel);
+ 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
+@@ -5251,7 +5311,7 @@
+ 		// Catalog rows carry the registry settings' extended-window opt-ins; this
+ 		// session adopts every model with the window its own settings select (a
+ 		// subagent with a compaction override must not inherit the parent's).
+-		agent.setModelResolver(next => modelRegistry.fitContextWindow(next, settings));
++		if (!hostPin) agent.setModelResolver(next => modelRegistry.fitContextWindow(next, settings));
+ 
+ 		cursorEventEmitter = event => agent.emitExternalEvent(event);
+ 
+@@ -5482,11 +5542,11 @@
+ 			agent,
+ 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+ 			thinkingLevelCeiling: options.thinkingLevelCeiling,
+-			disableModelFallback: options.disableModelFallback,
++			disableModelFallback: hostPin !== undefined || options.disableModelFallback,
+ 			initialRetryFallback,
+ 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
+ 			prewalk,
+-			suppressAutoPrewalk: options.suppressAutoPrewalk,
++			suppressAutoPrewalk: hostPin !== undefined || options.suppressAutoPrewalk,
+ 			awaitingAssignment: options.awaitingAssignment,
+ 			planYolo: options.planYolo,
+ 			serviceTierByFamily: initialServiceTierByFamily,
+@@ -5518,9 +5578,9 @@
+ 			skillsReloadable: options.skills === undefined,
+ 			skillsSettings: cfgSkills.get(settings),
+ 			modelRegistry,
+-			allowSessionModelFallback: options.hasUI === true && options.allowSessionModelFallback !== false,
++			allowSessionModelFallback: !hostPin && options.hasUI === true && options.allowSessionModelFallback !== false,
+ 			interactivePrompts: options.interactivePrompts,
+-			rebindModelAfterDiscovery: options.model === undefined || options.rebindModelAfterDiscovery === true,
++			rebindModelAfterDiscovery: !hostPin && (options.model === undefined || options.rebindModelAfterDiscovery === true),
+ 			toolRegistry,
+ 			reconcileBrowserMcpFilter: mcpManager
+ 				? async enabled => {
+@@ -5528,10 +5588,10 @@
+ 						return mcpManager.getTools();
+ 					}
+ 				: undefined,
+-			memoryEnabled: !restrictToolNames,
++			memoryEnabled: !hostPin && !restrictToolNames,
+ 			memoryAgentDir: agentDir,
+ 			memoryTaskDepth: taskDepth,
+-			createMemoryTools: restrictToolNames
++			createMemoryTools: hostPin || restrictToolNames
+ 				? undefined
+ 				: async () => {
+ 						const tools = await Promise.all(
+@@ -5602,7 +5662,7 @@
+ 		});
+ 		hasSession = true;
+ 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
+-		if (options.deferHintCompression !== true) session.startHintCompression();
++		if (!hostPin && options.deferHintCompression !== true) session.startHintCompression();
+ 		credentialNoticeSession = session;
+ 		// Tool state belongs to one conversation: /new and switchSession fire the
+ 		// change callbacks, so start a fresh one there. Stale hashline tags would
+@@ -5949,7 +6009,7 @@
+ 						}
+ 					}
+ 				}
+-				if (!restrictToolNames && !customToolGenerations.has(scopeKey)) {
++				if (!hostPin && !restrictToolNames && !customToolGenerations.has(scopeKey)) {
+ 					const generation = await loadCustomToolGeneration(cwdNow, scopeKey);
+ 					if (generation) added.push(generation);
+ 				}
+@@ -6318,7 +6378,7 @@
+ 		// `learn`/`manage_skill` on the same setting, and captures resolve those
+ 		// tools per run. The subscription lives for the session's lifetime; the
+ 		// reference is intentionally discarded (the listener retains it).
+-		if (!restrictToolNames) {
++		if (!hostPin && !restrictToolNames) {
+ 			if (cfgAutolearnEnabled.get(settings) && taskDepth === 0) {
+ 				await logger.time("startMemoryStartupTask", startMemoryBackend);
+ 			} else {
+--- a/src/session/agent-session.ts
++++ b/src/session/agent-session.ts
+@@ -3051,6 +3051,7 @@
+ 		});
+ 
+ 		const maintenanceHost: SessionMaintenanceHost = {
++			disableModelCompaction: config.evalToolSession?.hostTaskModelPin !== undefined,
+ 			agent: this.agent,
+ 			sessionManager: this.sessionManager,
+ 			settings: this.settings,
+@@ -4051,6 +4052,7 @@
+ 	 * per call so model, credential, and session switches apply.
+ 	 */
+ 	ruleJudge(): Judge | undefined {
++		if (this.#evalToolSession?.hostTaskModelPin) return undefined;
+ 		const mode = cfgTtsrJudge.get(this.settings);
+ 		if (mode === "off" || (mode === "auto" && !hasNativeJudge(this.settings, this.#modelRegistry, this.model)))
+ 			return undefined;
+@@ -12502,6 +12504,7 @@
+ 		customSystemPrompt?: string,
+ 		signal?: AbortSignal,
+ 	): Promise<string | null> {
++		if (this.#evalToolSession?.hostTaskModelPin) return null;
+ 		const parentSessionId = this.sessionId;
+ 		const sessionGeneration = this.#sessionGeneration;
+ 		const sessionId = this.#resolveTitleProviderSessionId(parentSessionId);
+--- a/src/session/session-entries.ts
++++ b/src/session/session-entries.ts
+@@ -362,6 +362,8 @@
+ 	modelRole?: string;
+ 	/** Initially resolved provider/model selector for historical display. */
+ 	resolvedModel?: string;
++	/** This transcript needs an in-process host grant and cannot cold-revive. */
++	hostModelPinned?: true;
+ 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
+ 	perCallModel?: boolean;
+ 	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
+--- a/src/session/session-maintenance.ts
++++ b/src/session/session-maintenance.ts
+@@ -466,6 +466,7 @@
+ 
+ /** Capabilities borrowed from the owning AgentSession. */
+ export interface SessionMaintenanceHost {
++	disableModelCompaction?: boolean;
+ 	agent: Agent;
+ 	sessionManager: SessionManager;
+ 	settings: Settings;
+@@ -1308,6 +1309,7 @@
+ 		retryController?: AbortController,
+ 		onCommitted?: () => void,
+ 	): Promise<CompactionResult> {
++		if (this.#host.disableModelCompaction) throw new Error("Model compaction is unavailable under a host task model pin.");
+ 		const ownsCompactionController = retryController === undefined;
+ 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
+ 		const background = compactMode?.background === true;
+@@ -2426,6 +2428,7 @@
+ 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
+ 	 */
+ 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
++		if (this.#host.disableModelCompaction) return;
+ 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
+ 		const settings = this.#compactionSettings;
+ 		if (this.#usesExperimentalContextManagement()) {
+@@ -2512,6 +2515,7 @@
+ 	 * blocking semantics.
+ 	 */
+ 	#bridgeMethod(): "remote" | "handoff" | undefined {
++		if (this.#host.disableModelCompaction) return undefined;
+ 		if (this.#host.isDisposed() || this.#usesExperimentalContextManagement()) return undefined;
+ 		const settings = this.#compactionSettings;
+ 		if (!settings.enabled || settings.asyncEnabled === false || settings.midTurnEnabled === false) return undefined;
+@@ -5520,6 +5524,7 @@
+ 			bridgeSpeculation?: ArmedSpeculation;
+ 		} = {},
+ 	): Promise<CompactionCheckResult> {
++		if (this.#host.disableModelCompaction) return COMPACTION_CHECK_NONE;
+ 		const compactionSettings = this.#compactionSettings;
+ 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
+ 		// automatic threshold rollover stays gated exactly as before.
+--- a/src/session/session-manager.ts
++++ b/src/session/session-manager.ts
+@@ -3716,6 +3716,7 @@
+ 		agent?: string;
+ 		modelRole?: string;
+ 		resolvedModel?: string;
++		hostModelPinned?: true;
+ 		perCallModel?: boolean;
+ 		perCallModelIdentity?: string;
+ 		perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+@@ -4795,6 +4796,7 @@
+ 	agent?: string;
+ 	modelRole?: string;
+ 	resolvedModel?: string;
++	hostModelPinned?: true;
+ 	perCallModel?: boolean;
+ 	perCallModelIdentity?: string;
+ 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+@@ -4827,6 +4829,7 @@
+ 			agent: entry.agent,
+ 			modelRole: entry.modelRole,
+ 			resolvedModel: entry.resolvedModel,
++			...(entry.hostModelPinned ? { hostModelPinned: true } : undefined),
+ 			...(entry.perCallModel ? { perCallModel: true } : undefined),
+ 			perCallModelIdentity: entry.perCallModelIdentity,
+ 			perCallThinkingLevel: entry.perCallThinkingLevel,
+--- a/src/task/executor.ts
++++ b/src/task/executor.ts
+@@ -157,6 +157,7 @@
+ 	type YieldItem,
+ } from "@oh-my-pi/pi-tui/tools/task";
+ import { yieldSectionShapes } from "./yield-assembly";
++import type { HostTaskModelPin } from "./host-model-pin";
+ import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+ import { assembleYieldResult } from "@oh-my-pi/pi-tui/tools/task-yield-assembly";
+ import {
+@@ -511,6 +512,7 @@
+ 	journalTaskLabel?: CompletionJournal;
+ 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
+ 	perCallModelGrants?: PerCallModelGrants;
++	hostModelPin?: HostTaskModelPin;
+ 	thinkingLevel?: ConfiguredThinkingLevel;
+ 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
+ 	effort?: TaskEffort;
+@@ -3400,6 +3402,7 @@
+ 	/** Fallback session file when the registry ref carries none. */
+ 	sessionFile?: string;
+ 	maxRuntimeMs?: number;
++	disableModelWidgets?: boolean;
+ 	/**
+ 	 * Whether a turn the owner's own message woke asks for completion estimates
+ 	 * (see {@link isCompletionProbeEnabled}); a peer-woken turn never does.
+@@ -3660,12 +3663,14 @@
+ 						id,
+ 						agentId: id,
+ 						ownerId,
+-						widgetInputs: createTaskWidgetInputs({
+-							manager,
+-							agentId: id,
+-							tools: () => tools,
+-							progress: turnMonitor.progress,
+-						}),
++						widgetInputs: options.disableModelWidgets
++							? undefined
++							: createTaskWidgetInputs({
++									manager,
++									agentId: id,
++									tools: () => tools,
++									progress: turnMonitor.progress,
++								}),
+ 					},
+ 				);
+ 				wakeJob = { ownerId, outcome };
+@@ -4669,7 +4674,7 @@
+  * read from `options.settings`; a call without settings runs here.
+  */
+ export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
++	const pool = !options.hostModelPin && isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
+ 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+ }
+ 
+@@ -4715,6 +4720,7 @@
+ 		signal,
+ 		onProgress,
+ 	} = options;
++	const pin = options.hostModelPin;
+ 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
+ 	const structured = usesYield(outputSchema);
+ 	const startTime = Date.now();
+@@ -4762,7 +4768,7 @@
+ 	// spawn's owner is its parent subagent) and lands on the child's
+ 	// `modelRoles.advisor`. The expanded pattern is also what the session
+ 	// contract persists, so cold revival under root settings reuses it.
+-	const advisorSelection = resolveAgentAdvisorSelection({
++	const advisorSelection = pin ? undefined : resolveAgentAdvisorSelection({
+ 		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
+ 		agentAdvisor: agent.advisor,
+ 	});
+@@ -4775,6 +4781,15 @@
+ 			...compactionThresholdSettings(options.compactionThresholdOverride),
+ 			...subagentLspWritethroughSettings(settings),
+ 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
++			...(pin
++				? {
++						"compaction.enabled": false,
++						"compaction.midTurnEnabled": false,
++						"edit.autoRepair.enabled": false,
++						"memories.enabled": false,
++						"autolearn.enabled": false,
++					}
++				: undefined),
+ 			// Isolated runs must not expose roots outside the worktree.
+ 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
+ 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
+@@ -4847,7 +4862,7 @@
+ 	const lspEnabled = enableLsp ?? true;
+ 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
+ 
+-	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
++	const completionProbe = !pin && isCompletionProbeEnabled(settings, parentDepth);
+ 	const monitor = createSubagentRunMonitor({
+ 		index,
+ 		id,
+@@ -4855,7 +4870,7 @@
+ 		task,
+ 		assignment,
+ 		description: options.description,
+-		modelRegistry: options.modelRegistry,
++		modelRegistry: pin ? undefined : options.modelRegistry,
+ 		settings,
+ 		parentActiveModelPattern: options.parentActiveModelPattern,
+ 		parentActiveProvider: options.parentActiveProvider,
+@@ -4888,6 +4903,7 @@
+ 		index,
+ 		agent,
+ 		completionProbe,
++		disableModelWidgets: pin !== undefined,
+ 		description: options.description,
+ 		modelOverride,
+ 		modelRole,
+@@ -4972,7 +4988,7 @@
+ 			if (options.perCallModelGrants) {
+ 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
+ 			}
+-			const allowedProvider = cfgOffline.get(settings)
++			const allowedProvider = !pin && cfgOffline.get(settings)
+ 				? (options.parentActiveProvider ??
+ 					(options.parentActiveModelPattern
+ 						? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings).model?.provider
+@@ -4981,7 +4997,7 @@
+ 				: undefined;
+ 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
+ 			const inheritedRetryFallbackChain =
+-				configuredModelPatterns.length === 1
++				!pin && configuredModelPatterns.length === 1
+ 					? resolveSubagentInheritedRetryFallbackChain(
+ 							subagentSettings,
+ 							modelRegistry,
+@@ -4994,16 +5010,18 @@
+ 				explicitThinkingLevel,
+ 				authFallbackUsed,
+ 				warning: modelResolutionWarning,
+-			} = await awaitAbortable(
+-				resolveModelOverrideWithAuthFallback(
+-					modelPatterns,
+-					options.parentActiveModelPattern,
+-					modelRegistry,
+-					settings,
+-					id,
+-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+-				),
+-			);
++			} = pin
++				? { model: pin.model, thinkingLevel: pin.thinkingLevel, explicitThinkingLevel: true, authFallbackUsed: false, warning: undefined }
++				: await awaitAbortable(
++						resolveModelOverrideWithAuthFallback(
++							modelPatterns,
++							options.parentActiveModelPattern,
++							modelRegistry,
++							settings,
++							id,
++							{ exactOnly: !!options.perCallModelGrants, allowedProvider },
++						),
++					);
+ 			if (cfgOffline.get(settings) && !model) {
+ 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
+ 			}
+@@ -5046,7 +5064,7 @@
+ 								resolvedModel,
+ 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
+ 							);
+-			const retryFallbackRole = installSubagentRetryFallbackChain({
++			const retryFallbackRole = pin ? undefined : installSubagentRetryFallbackChain({
+ 				settings: subagentSettings,
+ 				id,
+ 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
+@@ -5081,10 +5099,10 @@
+ 			// ceiling, and a model whose lowest effort is above it fails the spawn
+ 			// exactly as an `effort` hint does.
+ 			const spawnEffortCeiling =
+-				options.effort !== undefined || options.perCallModelGrants ? cfgTaskMaxEffort.get(settings) : undefined;
++				!pin && (options.effort !== undefined || options.perCallModelGrants) ? cfgTaskMaxEffort.get(settings) : undefined;
+ 			if (model && spawnEffortCeiling) assertModelSupportsEffortCeiling(model, spawnEffortCeiling);
+ 			const effortLevel =
+-				options.effort !== undefined
++				!pin && options.effort !== undefined
+ 					? resolveTaskEffortLevel(model, options.effort, spawnEffortCeiling)
+ 					: undefined;
+ 			const explicitLevel =
+@@ -5155,14 +5173,14 @@
+ 			const perCallModelGrants = options.perCallModelGrants;
+ 			let prewalk: Prewalk | undefined;
+ 			const judgmentUsage: JudgmentUsage[] = [];
+-			const unconditionalPattern = perCallModelGrants
++			const unconditionalPattern = pin || perCallModelGrants
+ 				? undefined
+ 				: resolveAgentPrewalkPattern({
+ 						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
+ 						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
+ 					});
+ 			const autoEntry =
+-				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
++				unconditionalPattern === undefined && !pin && !perCallModelGrants && !restrictToolNames
+ 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
+ 					: undefined;
+ 			const autoPattern = autoEntry
+@@ -5238,6 +5256,7 @@
+ 					oauthAccountPools: options.oauthAccountPools,
+ 					inheritedSessionAgents: options.inheritedSessionAgents,
+ 					model,
++					hostTaskModelPin: pin,
+ 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
+ 					modelPatternParentFallback:
+ 						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
+@@ -5265,7 +5284,7 @@
+ 					thinkingLevelCeiling: spawnEffortCeiling,
+ 					// Bridge long tool waits (a third of them happen in subagents), but never
+ 					// warm after the subagent settles; the user's `off` still wins.
+-					cacheWarming: "streaming",
++					cacheWarming: pin ? "off" : "streaming",
+ 					toolNames,
+ 					outputSchema,
+ 					outputSchemaMode: options.outputSchemaMode,
+@@ -5280,9 +5299,10 @@
+ 					workspaceTree: options.workspaceTree,
+ 					rules: options.rules,
+ 					extensionRoots: options.extensionRoots,
+-					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
+-					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
+-					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
++					disableExtensionDiscovery: pin ? true : undefined,
++					preloadedExtensionPaths: restrictToolNames || pin ? [] : options.preloadedExtensionPaths,
++					preloadedPreparedExtensions: pin ? [] : options.preloadedPreparedExtensions,
++					preloadedCustomToolPaths: restrictToolNames || pin ? [] : options.preloadedCustomToolPaths,
+ 					hasUI: false,
+ 					prewalk,
+ 					spawns: spawnsEnv,
+@@ -5291,8 +5311,8 @@
+ 					// so nested lifecycle/progress/event frames reach its surfaces
+ 					// without leaking into another root session's traffic.
+ 					subagentEventBus: options.subagentEventBus,
+-					parentHindsightSessionState: options.parentHindsightSessionState,
+-					parentMnemopiSessionState: options.parentMnemopiSessionState,
++					parentHindsightSessionState: pin ? undefined : options.parentHindsightSessionState,
++					parentMnemopiSessionState: pin ? undefined : options.parentMnemopiSessionState,
+ 					parentTaskPrefix: id,
+ 					asyncJobManager: options.asyncJobManager,
+ 					parentAgentId: options.parentAgentId,
+@@ -5445,7 +5465,7 @@
+ 				const reviveCapture: WarmReviveCapture = {
+ 					sessionFile,
+ 					spec: sessionSpec,
+-					perCallModel: perCallModelGrants !== undefined,
++					perCallModel: Boolean(pin || perCallModelGrants),
+ 					settings: captureSubagentSettings(settings, subagentSettings),
+ 					parentArtifactManager: options.parentArtifactManager,
+ 					keepTodo: prewalk !== undefined,
+@@ -5498,8 +5518,9 @@
+ 				tools: persistedSubagentTools,
+ 				mountedTools: session.getMountedToolCommandNames(),
+ 				agent: agent.name,
+-				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
++				modelRole: pin ? undefined : modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+ 				resolvedModel: progress.resolvedModel,
++				...(pin ? { hostModelPinned: true } : {}),
+ 				...(perCallModelGrants
+ 					? {
+ 							perCallModel: true,
+--- /dev/null
++++ b/src/task/host-model-pin.ts
+@@ -0,0 +1,15 @@
++import type { StreamFn } from "@oh-my-pi/pi-agent-core";
++import type { Model } from "@oh-my-pi/pi-ai";
++import type { ModelRegistry } from "../config/model-registry";
++
++/** In-process host authorization. Never serialized or accepted in tool arguments. */
++export interface HostTaskModelPin {
++	readonly model: Model;
++	readonly thinkingLevel: "high";
++	readonly signal: AbortSignal;
++	/** Optional host-owned last-hop transport, after the native request guards. */
++	readonly stream?: StreamFn;
++}
++
++/** Keep the real registry available to recursive native spawns, not auxiliary tools. */
++export const hostTaskModelRegistries = new WeakMap<HostTaskModelPin, ModelRegistry>();
+--- a/src/task/index.ts
++++ b/src/task/index.ts
+@@ -50,6 +50,7 @@
+ import { AgentRegistry, isResumable } from "../registry/agent-registry";
+ import { type DiscoveryResult, discoverAgents } from "./discovery";
+ import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
++import type { HostTaskModelPin } from "./host-model-pin";
+ import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
+ import { generateTaskName } from "./name-generator";
+ import { AgentOutputManager } from "./output-manager";
+@@ -132,6 +133,7 @@
+ export { discoverCommands, expandCommand, getCommand } from "./commands";
+ export { discoverAgents, getAgent } from "./discovery";
+ export { AgentOutputManager } from "./output-manager";
++export type { HostTaskModelPin } from "./host-model-pin";
+ export * from "./read-only-policy";
+ export type { AgentDefinition, SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "./types";
+ export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+@@ -662,6 +664,8 @@
+ // ═══════════════════════════════════════════════════════════════════════════
+ // Tool Class
+ // ═══════════════════════════════════════════════════════════════════════════
++
++const usedHostTaskModelGrants = new WeakSet<HostTaskModelPin>();
+ 
+ /**
+  * Task tool - Delegate tasks to specialized agents.
+@@ -817,7 +821,7 @@
+ 			evalToolsEnabled: evalToolsEnabled(this.session),
+ 			structured: this.#isStructured(),
+ 			steps: cfgTaskSteps.get(this.session.settings),
+-			perCallModel: perCallModelEnabled(this.session.settings, "task"),
++			perCallModel: !this.session.hostTaskModelPin && perCallModelEnabled(this.session.settings, "task"),
+ 			defaultAgent: this.#defaultAgent(),
+ 		});
+ 	}
+@@ -844,7 +848,7 @@
+ 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
+ 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
+ 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
+-		const perCallModel = perCallModelEnabled(this.session.settings, "task");
++		const perCallModel = !this.session.hostTaskModelPin && perCallModelEnabled(this.session.settings, "task");
+ 		const perCallModelAdvertisement =
+ 			this.session.advertisedPerCallModel?.() ??
+ 			(perCallModel
+@@ -937,6 +941,7 @@
+ 		index: number;
+ 		agentId?: string;
+ 		detached: boolean;
++		pin?: HostTaskModelPin;
+ 	}): SpawnRun {
+ 		return new SpawnRun(
+ 			this.#permit,
+@@ -952,6 +957,7 @@
+ 					run.timing,
+ 					spawn.detached ? run.onArtifactsRetained : undefined,
+ 					run.tools,
++					spawn.pin,
+ 				),
+ 			{ agentId: spawn.agentId, detached: spawn.detached },
+ 		);
+@@ -1002,9 +1008,10 @@
+ 	 * normalized task params rather than smuggling internal policy over the
+ 	 * task wire contract.
+ 	 */
+-	#resolveSpawnPreflight(params: TaskParams) {
++	#resolveSpawnPreflight(params: TaskParams, pin?: HostTaskModelPin) {
+ 		return resolveEffectiveSubagentPolicy({
+ 			session: this.session,
++			hostModelPin: pin,
+ 			invocationKind: "task",
+ 			assignment: spawnAssignment(params),
+ 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
+@@ -1053,12 +1060,32 @@
+ 		}
+ 	}
+ 
++	/** Launch exactly one native task under an in-process grant; not a tool argument. */
++	async executePinned(
++		toolCallId: string,
++		params: unknown,
++		grant: HostTaskModelPin,
++		abortSignal?: AbortSignal,
++	): Promise<AgentToolResult<TaskToolDetails>> {
++		if (this.session.hostTaskModelPin) return createTaskModeError("Cannot replace an inherited task model pin.");
++		if (!grant.model || grant.thinkingLevel !== "high" || !grant.signal) {
++			return createTaskModeError("A host task model pin requires a resolved model, high thinking and an abort signal.");
++		}
++		const signal = abortSignal ? AbortSignal.any([grant.signal, abortSignal]) : grant.signal;
++		signal.throwIfAborted();
++		if (usedHostTaskModelGrants.has(grant)) return createTaskModeError("This host task model grant was already used.");
++		usedHostTaskModelGrants.add(grant);
++		const pin = Object.freeze({ ...grant, signal });
++		return await this.#dispatch(toolCallId, params, undefined, signal, undefined, pin);
++	}
++
+ 	async #dispatch(
+ 		toolCallId: string,
+ 		rawParams: unknown,
+ 		launchSession: TaskLaunchSession | undefined,
+ 		signal?: AbortSignal,
+ 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
++		pin?: HostTaskModelPin,
+ 	): Promise<AgentToolResult<TaskToolDetails>> {
+ 		// Schema defaults fill `agent` for model calls, but internal callers
+ 		// and stale transcripts can bypass arktype. `spawnParamsFor` resolves each
+@@ -1077,6 +1104,10 @@
+ 		}
+ 		const { params } = plan;
+ 		const spawnItems = plan.items;
++		if (pin && spawnItems.length !== 1) return createTaskModeError("A host model pin authorizes exactly one task.");
++		if (pin && spawnItems.some(item => item.tools?.length)) {
++			return createTaskModeError("A host-pinned root task cannot borrow Eval tools from its unpinned parent.");
++		}
+ 		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
+ 		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
+ 		if (evalToolNames.length > 0) {
+@@ -1097,7 +1128,7 @@
+ 		const preflights = await Promise.all(
+ 			normalizedSpawnParams.map(async spawn => {
+ 				try {
+-					return { policy: await this.#resolveSpawnPreflight(spawn) };
++					return { policy: await this.#resolveSpawnPreflight(spawn, pin) };
+ 				} catch (error) {
+ 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
+ 				}
+@@ -1171,6 +1202,7 @@
+ 				defaultAgent,
+ 				signal,
+ 				onUpdate,
++				pin,
+ 			);
+ 			if (!advisory) return result;
+ 			let appended = false;
+@@ -1300,6 +1332,7 @@
+ 					manager,
+ 					toolCallId,
+ 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
++					pin,
+ 					agentId: spawn.agentId,
+ 					run: spawn.run,
+ 					progress: spawn.progress,
+@@ -1411,6 +1444,7 @@
+ 		const payloads = await this.#runSyncSpawns({
+ 			toolCallId,
+ 			params,
++			pin,
+ 			defaultAgent,
+ 			signal,
+ 			spawns: syncSpawns.map(spawn => ({
+@@ -1476,6 +1510,7 @@
+ 		manager: AsyncJobManagerApi;
+ 		toolCallId: string;
+ 		spawnParams: TaskParams;
++		pin?: HostTaskModelPin;
+ 		agentId: string;
+ 		/** Run already started while the call streamed; the job adopts it instead of launching. */
+ 		run?: SpawnRun;
+@@ -1572,6 +1607,7 @@
+ 					index: progress.index,
+ 					agentId,
+ 					detached: true,
++					pin: options.pin,
+ 				}));
+ 				activeRun.attach({
+ 					signal: runSignal,
+@@ -1680,13 +1716,15 @@
+ 				agentId,
+ 				queued: true,
+ 				ownerId: this.session.getAgentId?.() ?? undefined,
+-				widgetInputs: createTaskWidgetInputs({
+-					manager,
+-					agentId,
+-					tools: () => spawnRun?.tools,
+-					progress,
+-					intent: this.session.getToolCallIntent?.(toolCallId),
+-				}),
++				widgetInputs: options.pin || this.session.hostTaskModelPin
++					? undefined
++					: createTaskWidgetInputs({
++							manager,
++							agentId,
++							tools: () => spawnRun?.tools,
++							progress,
++							intent: this.session.getToolCallIntent?.(toolCallId),
++						}),
+ 				onProgress: text => {
+ 					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
+ 				},
+@@ -1719,6 +1757,7 @@
+ 		defaultAgent: string,
+ 		signal?: AbortSignal,
+ 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
++		pin?: HostTaskModelPin,
+ 	): Promise<AgentToolResult<TaskToolDetails>> {
+ 		if (spawns.length === 1) {
+ 			const spawn = spawns[0]!;
+@@ -1730,6 +1769,7 @@
+ 					index: spawn.index,
+ 					agentId: spawn.preAllocatedId,
+ 					detached: false,
++					pin,
+ 				});
+ 			run.attach({ signal, onUpdate });
+ 			return await run.result;
+@@ -1754,6 +1794,7 @@
+ 		const payloads = await this.#runSyncSpawns({
+ 			toolCallId,
+ 			params,
++			pin,
+ 			defaultAgent,
+ 			signal,
+ 			spawns,
+@@ -1790,6 +1831,7 @@
+ 	async #runSyncSpawns(args: {
+ 		toolCallId: string;
+ 		params: TaskParams;
++		pin?: HostTaskModelPin;
+ 		defaultAgent: string;
+ 		spawns: SyncSpawnRef[];
+ 		signal?: AbortSignal;
+@@ -1808,6 +1850,7 @@
+ 						index: spawn.index,
+ 						agentId: spawn.preAllocatedId,
+ 						detached: false,
++						pin: args.pin,
+ 					});
+ 				run.attach({
+ 					signal: workerSignal,
+@@ -1861,6 +1904,7 @@
+ 		launchTiming?: { invokedAt: number; acquiredAt: number },
+ 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
+ 		tools?: TextTap,
++		pin?: HostTaskModelPin,
+ 	): Promise<AgentToolResult<TaskToolDetails>> {
+ 		const startTime = Date.now();
+ 		const assignment = spawnAssignment(params);
+@@ -1869,6 +1913,7 @@
+ 		try {
+ 			const execution = await runStructuredSubagent({
+ 				session: this.session,
++				hostModelPin: pin,
+ 				invocationKind: "task",
+ 				assignment,
+ 				context,
+--- a/src/task/persisted-revive.ts
++++ b/src/task/persisted-revive.ts
+@@ -177,7 +177,7 @@
+ 		// probe below, so gate on the stamped contract instead — otherwise a
+ 		// restart + peer message revives the agent outside isolation, in the
+ 		// parent cwd, contradicting the delivery notice.
+-		if (peek.init.isolated) return undefined;
++		if (peek.init.isolated || peek.init.hostModelPinned) return undefined;
+ 		try {
+ 			await fs.stat(peek.cwd);
+ 		} catch {
+@@ -245,6 +245,10 @@
+ 		throw new Error(
+ 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no persisted session contract. The agent was not revived.`,
+ 		);
++	}
++	if (init.hostModelPinned) {
++		await reopened.close();
++		throw new Error("This subagent is transcript-only after restart: its exact host model grant cannot be restored.");
+ 	}
+ 	if (!hasConversationalHistory(entries)) {
+ 		await reopened.close();
+--- a/src/task/structured-subagent.ts
++++ b/src/task/structured-subagent.ts
+@@ -60,6 +60,7 @@
+ import { generateTaskName, sanitizeAgentId } from "./name-generator";
+ import { AgentOutputManager } from "./output-manager";
+ import { ovnfsWorkspace } from "./ovnfs";
++import { type HostTaskModelPin, hostTaskModelRegistries } from "./host-model-pin";
+ import { resolveSpawnPolicy } from "./spawn-policy";
+ import { type AgentDefinition, canSpawnAtDepth } from "./types";
+ import type {
+@@ -126,6 +127,7 @@
+ /** One normalized child invocation. */
+ export interface StructuredSubagentRequest {
+ 	session: ToolSession;
++	hostModelPin?: HostTaskModelPin;
+ 	invocationKind: "task" | "eval";
+ 	assignment: string;
+ 	context?: string;
+@@ -221,6 +223,7 @@
+ 	structured: boolean;
+ 	/** Present for a per-call `model`: every model the child sends to must stay approved by these grants. */
+ 	perCallModelGrants?: PerCallModelGrants;
++	hostModelPin?: HostTaskModelPin;
+ 	schema: StructuredSubagentSchemaResolution;
+ 	planMode: boolean;
+ 	isIsolated: boolean;
+@@ -505,6 +508,15 @@
+ export async function resolveEffectiveSubagentPolicy(
+ 	request: StructuredSubagentRequest,
+ ): Promise<EffectiveSubagentPolicy> {
++	const inheritedPin = request.session.hostTaskModelPin;
++	const pin = inheritedPin ?? request.hostModelPin;
++	if (pin) {
++		pin.signal.throwIfAborted();
++		if ((inheritedPin && request.hostModelPin && request.hostModelPin !== inheritedPin) ||
++			request.model !== undefined || request.perCallModel !== undefined) {
++			throw new StructuredSubagentError("preflight", "An exact host model pin cannot be overridden by a spawn.");
++		}
++	}
+ 	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
+ 	await request.session.settings.reloadFromDisk({
+ 		includeParents: request.perCallModel !== undefined,
+@@ -589,7 +601,7 @@
+ 						? parentModelGrantPattern(parentActiveModel)
+ 						: request.session.getActiveModelString?.(),
+ 				);
+-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
++	const parentActiveModelPattern = pin || perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+ 	const modelResolution = {
+ 		requestModel: request.model,
+ 		settingsOverride: agentModelOverrides[agentName],
+@@ -602,9 +614,11 @@
+ 	// from different sources: the expansion below discards the alias, and the
+ 	// child's inherited retry-fallback chain is keyed off the role. A per-call
+ 	// model is already one exact selector and stays literal, never a role alias.
+-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
+-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+-		: resolveAgentModelSelection(modelResolution);
++	const { patterns: modelOverride, role: modelRole } = pin
++		? { patterns: undefined, role: undefined }
++		: perCallModelGrants
++			? { patterns: [(perCallSelector as string).trim()], role: undefined }
++			: resolveAgentModelSelection(modelResolution);
+ 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
+ 	const isIsolated = request.isolation?.requested === true;
+ 	if (isIsolated && !isolationEnabled) {
+@@ -625,6 +639,7 @@
+ 		oauthAccountPools,
+ 		parentActiveModelPattern,
+ 		perCallModelGrants,
++		hostModelPin: pin,
+ 		structured,
+ 		schema,
+ 		planMode,
+@@ -674,6 +689,9 @@
+ 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
+ 	}
+ 	if (spawnResult?.model === undefined) return policy;
++	if (policy.hostModelPin) {
++		throw new StructuredSubagentError("preflight", "An extension cannot replace an exact host model pin.");
++	}
+ 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
+ 	if (replacement.length === 0) return policy;
+ 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+@@ -748,7 +766,7 @@
+ 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
+ 	const localProtocolOptions = sessionLocalProtocolOptions(session);
+ 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
+-	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
++	const enableMCP = !policy.hostModelPin && !restrictToolNames && (session.enableMCP ?? true);
+ 	const steps = request.steps?.length ? renderStepPrompts(request.steps, policy.structured) : undefined;
+ 	return {
+ 		cwd: session.cwd,
+@@ -783,6 +801,7 @@
+ 		parentActiveProvider: session.getActiveModel?.()?.provider,
+ 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
+ 		perCallModelGrants: policy.perCallModelGrants,
++		hostModelPin: policy.hostModelPin,
+ 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
+ 		effort: policy.effort,
+ 		solutionSpace: request.solutionSpace?.trim() || undefined,
+@@ -802,13 +821,15 @@
+ 		maxRuntimeMs: request.maxRuntimeMs,
+ 		restrictToolNames,
+ 		keepAlive: request.keepAlive,
+-		signal: request.signal,
++		signal: policy.hostModelPin && request.signal
++			? AbortSignal.any([policy.hostModelPin.signal, request.signal])
++			: policy.hostModelPin?.signal ?? request.signal,
+ 		eventBus: session.eventBus,
+ 		subagentEventBus: session.subagentEventBus,
+ 		onProgress: request.onProgress,
+ 		onToolResult: request.onToolResult,
+ 		authStorage: session.authStorage,
+-		modelRegistry: session.modelRegistry,
++		modelRegistry: session.modelRegistry ?? (policy.hostModelPin && hostTaskModelRegistries.get(policy.hostModelPin)),
+ 		settings: session.settings,
+ 		asyncJobManager: session.asyncJobManager,
+ 		inheritedSessionAgents: session.getSessionAgents?.(),
+--- a/src/task/workpool.ts
++++ b/src/task/workpool.ts
+@@ -417,7 +417,7 @@
+ 							subagentEventBus: this.session.subagentEventBus,
+ 							artifactsDir: this.session.getSessionFile()?.slice(0, -6),
+ 							maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+-							completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
++							completionProbe: !this.session.hostTaskModelPin && isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
+ 							...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
+ 						});
+ 					}
+--- a/src/tools/bash.ts
++++ b/src/tools/bash.ts
+@@ -1726,15 +1726,17 @@
+ 					trace: () => liveTrace ?? latestProgressDetails?.trace,
+ 				},
+ 				intent: options.intent,
+-				widgetInputs: {
+-					sources: () => [outputTap, ...pipeSources.list()],
+-					brief: () => ({
+-						kind: "bash",
+-						command: options.command,
+-						timeoutSec: options.timeoutSec,
+-						intent: options.intent,
+-					}),
+-				},
++				widgetInputs: this.session.hostTaskModelPin
++					? undefined
++					: {
++							sources: () => [outputTap, ...pipeSources.list()],
++							brief: () => ({
++								kind: "bash",
++								command: options.command,
++								timeoutSec: options.timeoutSec,
++								intent: options.intent,
++							}),
++						},
+ 			},
+ 		);
+ 
+--- a/src/tools/index.ts
++++ b/src/tools/index.ts
+@@ -42,6 +42,7 @@
+ import type { SessionManager } from "../session/session-manager";
+ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
+ import { TaskTool } from "../task";
++import type { HostTaskModelPin } from "../task/host-model-pin";
+ import type { PerCallModelAdvertisement } from "../task/model-approval";
+ import type { AgentOutputManager } from "../task/output-manager";
+ import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
+@@ -228,6 +229,8 @@
+ 
+ /** Session context for tool factories */
+ export interface ToolSession {
++	/** Inherited host-only exact model authorization, never a tool input. */
++	readonly hostTaskModelPin?: HostTaskModelPin;
+ 	/** Current working directory */
+ 	cwd: string;
+ 	/** Agent-owned database references, released independently from other sessions. */
+--- a/src/tts/shell-speech.ts
++++ b/src/tts/shell-speech.ts
+@@ -313,6 +313,9 @@
+ 
+ /** The speech binding a shell run of `session` hands to its `say` builtin. */
+ export function sessionShellSpeech(session: ToolSession): ShellSpeech {
++	if (session.hostTaskModelPin) {
++		return { handler: async () => ({ configured: true, error: "Speech inference is unavailable under a host task model pin." }) };
++	}
+ 	return new ShellSpeechHost({
+ 		settings: session.settings,
+ 		modelRegistry: session.modelRegistry,
+--- a/src/utils/edit-mode.ts
++++ b/src/utils/edit-mode.ts
+@@ -14,6 +14,7 @@
+ export interface EditModeSessionLike {
+ 	settings: Settings;
+ 	getActiveModelString?: () => string | undefined;
++	readonly hostTaskModelPin?: object;
+ }
+ 
+ /**
+@@ -26,6 +27,7 @@
+ 
+ 	const activeModel = session.getActiveModelString?.();
+ 	const modelVariant = editVariantForModel(session.settings, activeModel);
++	if (session.hostTaskModelPin && (modelVariant ?? mode) === "magic") return "replace";
+ 	if (modelVariant) return modelVariant;
+ 	// `PI_EDIT_VARIANT` pins the mode exactly; only settings-derived hashline adapts to the model.
+ 	if (cfgEditMode.provenance(session.settings) === "env") return mode;

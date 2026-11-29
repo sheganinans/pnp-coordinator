@@ -6,17 +6,19 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { AgentSession } from '@oh-my-pi/pi-coding-agent';
 import type { AgentRegistryApi } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
+import type { NativeOssPin } from './native-oss-transport';
 
 export interface NativeDispatchOptions {
   readonly root: string;
   readonly python: string;
   readonly runtime: string;
   readonly sessionFile: string;
+  readonly loadOssPin?: (session: AgentSession) => Promise<NativeOssPin>;
   readonly report?: (event: NativeDispatchReport) => void;
 }
 
 type Operation = 'status' | 'binding' | 'mode' | 'load-lead' |
-  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record' | 'proof-hint';
+  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record' | 'proof-hint' | 'oss';
 
 export type NativeDispatchReport =
   | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
@@ -37,12 +39,13 @@ interface NativeMode {
 }
 interface Binding { gap: string; run: string; ref: string }
 interface Reservation extends Binding { attempt: string }
-interface Receipt { job: string; agent: string }
+interface Receipt { job: string; agent: string; route?: 'oss' }
 type Pending = Reservation & Receipt;
 interface Held extends Binding { expiry: number; attempt?: string; invoking: boolean }
 interface Status { armed: boolean; held: unknown[] }
 interface BridgeTool {
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
+  executePinned?(id: string, params: Record<string, unknown>, pin: NativeOssPin, signal: AbortSignal): Promise<unknown>;
 }
 interface Retained {
   sessionFile: string;
@@ -52,6 +55,7 @@ interface Retained {
   pending: Map<string, Pending>;
   uncertain: Set<string>;
   hintsAttempted?: Map<string, Set<string>>;
+  oss?: NativeOssPin;
 }
 
 const retainedBySession = new WeakMap<AgentSession, Retained>();
@@ -72,6 +76,7 @@ interface ProofPolicy {
   readonly order: 'ledger' | 'expiry';
   readonly retainedNotes: number;
   readonly guidance: string;
+  readonly ossEnabled: boolean;
   readonly revision: string;
 }
 
@@ -211,7 +216,7 @@ export async function attachNativeDispatch(session: AgentSession, options: Nativ
   retained.active = true;
   retainedBySession.set(session, retained);
   try {
-    return await new DispatchHost(session, root, options.python, mode, retained, options.report).attach();
+    return await new DispatchHost(session, root, options.python, mode, retained, options.report, options.loadOssPin).attach();
   } catch (error) {
     retained.active = false;
     throw error;
@@ -229,6 +234,7 @@ class DispatchHost {
   readonly #mode: NativeMode;
   readonly #retained: Retained;
   readonly #report: NativeDispatchOptions['report'];
+  readonly #loadOssPin: NativeDispatchOptions['loadOssPin'];
   #hintStamp = '';
   #hintEpoch = 0;
   #hintScan?: Promise<void>;
@@ -236,13 +242,14 @@ class DispatchHost {
   #finished = false;
 
   constructor(session: AgentSession, root: string, python: string, mode: NativeMode, retained: Retained,
-      report: NativeDispatchOptions['report']) {
+      report: NativeDispatchOptions['report'], loadOssPin: NativeDispatchOptions['loadOssPin']) {
     this.#session = session;
     this.#root = root;
     this.#python = python;
     this.#mode = mode;
     this.#retained = retained;
     this.#report = report;
+    this.#loadOssPin = loadOssPin;
   }
 
   async #loadPolicy(): Promise<ProofPolicy> {
@@ -251,15 +258,17 @@ class DispatchHost {
       if (row?.version !== 1 || (row.order !== 'ledger' && row.order !== 'expiry') ||
           typeof row.retained_notes !== 'number' || !Number.isInteger(row.retained_notes) ||
           row.retained_notes < 0 || row.retained_notes > 5 || typeof row.guidance !== 'string' ||
+          (row.oss_slots !== undefined && row.oss_slots !== 0 && row.oss_slots !== 2) ||
           !row.guidance.trim() || row.guidance.length > 16 * 1024 || CONTROL.test(row.guidance) ||
           !matches(row.revision, /^[0-9a-f]{64}$/)) {
         throw new Error('incompatible proof policy proposal');
       }
       const next = { order: row.order, retainedNotes: row.retained_notes, guidance: row.guidance,
-        revision: row.revision } satisfies ProofPolicy;
+        ossEnabled: row.oss_slots === 2, revision: row.revision } satisfies ProofPolicy;
       if (this.#policy?.revision !== next.revision) {
         this.#emit({ state: 'policy', revision: next.revision });
       }
+      if (!next.ossEnabled && this.#retained.oss?.signal.aborted) this.#retained.oss = undefined;
       this.#policy = next;
       this.#reported.delete('policy\0');
     } catch (error) {
@@ -396,6 +405,16 @@ class DispatchHost {
     } catch { this.#fault('cancel', binding); }
   }
 
+  async #ossPin(policy: ProofPolicy, task: BridgeTool): Promise<NativeOssPin | undefined> {
+    if (!policy.ossEnabled || !this.#loadOssPin) return;
+    if (typeof task.executePinned !== 'function') { this.#fault('oss'); return; }
+    try {
+      const pin = this.#retained.oss ??= await this.#loadOssPin(this.#session);
+      if (pin.signal.aborted) return;
+      return pin;
+    } catch { this.#fault('oss'); }
+  }
+
   async #dispatch(held: Held, policy: ProofPolicy): Promise<void> {
     let operation: Operation = 'reserve';
     let binding: Reservation | undefined;
@@ -424,20 +443,28 @@ class DispatchHost {
           task: assignment(binding, this.#root, scope, notes, policy.guidance),
         }],
       };
-      if (!this.#canStart() || !this.#tools()) return;
+      const readyTools = this.#canStart() && this.#tools();
+      if (!readyTools) return;
+      const pin = await this.#ossPin(policy, readyTools.task);
+      if (!this.#canStart()) return;
       operation = 'begin';
       canCancel = false; // After an ambiguous begin, read the durable claim again; do not guess its phase.
       const result = object(await this.#action('begin', binding, [
         attempt, this.#retained.sessionId, '--policy-revision', policy.revision,
+        ...(pin && !pin.signal.aborted ? ['--oss-available'] : []),
       ]));
       if (result?.state === 'ineligible') { canCancel = true; return; }
       if (result?.state !== 'invoking') throw new Error('invalid start response');
+      if ((result.route === 'oss' && !pin) ||
+          (result.route !== undefined && result.route !== null && result.route !== 'oss')) {
+        throw new Error('invalid admitted native model route');
+      }
       operation = 'invoke';
       // begin is the last awaited gate: it checks the exact generation, arm and STOP.
       // Never cross a changed Main identity, even when the ledger granted admission.
       const tools = this.#canStart() && this.#tools();
       if (!tools) throw new Error('owning mode changed after admission');
-      this.#invoke(tools.task, binding, params);
+      this.#invoke(tools.task, binding, params, result.route === 'oss' ? pin : undefined);
     } catch {
       this.#fault(operation, binding ?? held);
     } finally {
@@ -445,9 +472,19 @@ class DispatchHost {
     }
   }
 
-  async #taskReceipt(task: BridgeTool, params: Record<string, unknown>, signal: AbortSignal): Promise<Receipt> {
+  async #taskReceipt(task: BridgeTool, params: Record<string, unknown>, signal: AbortSignal,
+      pin?: NativeOssPin): Promise<Receipt> {
     const manager = this.#session.asyncJobManager;
-    const result = object(await task.execute(`pnp-native-task-${randomUUID()}`, params, signal));
+    const call = `pnp-native-task-${randomUUID()}`;
+    let raw: unknown;
+    if (pin) {
+      if (!task.executePinned) throw new Error('native OSS pin unavailable after admission');
+      // The account transport is shared, but each native grant capability is single-use.
+      raw = await task.executePinned(call, params, { ...pin }, signal);
+    } else {
+      raw = await task.execute(call, params, signal);
+    }
+    const result = object(raw);
     const info = object(object(result?.details)?.async);
     if (!result || result.isError === true || info?.type !== 'task' || !matches(info.jobId, NATIVE_ID)) {
       throw new Error('native invocation did not return a receipt');
@@ -455,10 +492,10 @@ class DispatchHost {
     const job = manager?.getJob(info.jobId);
     if (!job || job.id !== info.jobId || job.type !== 'task' || job.ownerId !== this.#mode.main ||
         !matches(job.agentId, NATIVE_ID)) throw new Error('returned job was not registered to Main');
-    return { job: job.id, agent: job.agentId };
+    return { job: job.id, agent: job.agentId, ...(pin ? { route: 'oss' } : {}) };
   }
 
-  #invoke(task: BridgeTool, binding: Reservation, params: Record<string, unknown>): void {
+  #invoke(task: BridgeTool, binding: Reservation, params: Record<string, unknown>, pin?: NativeOssPin): void {
     // Once invocation is possible, never call task again for this run. Keep the
     // real result handler even past the admission deadline so a late receipt is
     // recorded instead of guessed. Other ready bindings do not wait on it.
@@ -467,7 +504,7 @@ class DispatchHost {
     const cancelWait = new AbortController();
     const invoked = (async () => {
       try {
-        const native = await this.#taskReceipt(task, params, AbortSignal.any([deadline.signal, this.#stop.signal]));
+        const native = await this.#taskReceipt(task, params, AbortSignal.any([deadline.signal, this.#stop.signal]), pin);
         const receipt = { ...binding, ...native };
         this.#retained.pending.set(binding.run, receipt);
         this.#retained.uncertain.delete(binding.run);
@@ -498,7 +535,8 @@ class DispatchHost {
         this.#retained.pending.delete(receipt.run);
         if (result.state === 'stale') this.#session.asyncJobManager?.cancel(receipt.job, { ownerId: this.#mode.main });
         else ++this.#hintEpoch;
-        this.#emit({ state: result.state, gap: receipt.gap, run: receipt.run, job: receipt.job, agent: receipt.agent });
+        this.#emit({ state: result.state, gap: receipt.gap, run: receipt.run, job: receipt.job, agent: receipt.agent,
+          ...(receipt.route ? { route: receipt.route } : {}) });
       } catch {
         this.#fault('record', receipt, receipt);
       } finally {

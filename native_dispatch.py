@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS native_dispatch (
 _ATTEMPT = re.compile(r'[0-9a-f]{32}')
 _NATIVE_ID = re.compile(r'[A-Za-z0-9_.-]{1,160}')
 _POLICY_BYTES = 16 * 1024
+_OSS_SLOTS = 2
 
 
 def _policy(work):
@@ -36,9 +37,11 @@ def _policy(work):
         raw = handle.read(_POLICY_BYTES + 1)
     desk.require(0 < len(raw) <= _POLICY_BYTES, 'invalid proof policy size')
     data = json.loads(raw)
-    desk.require(isinstance(data, dict) and data.keys() == {'version', 'order', 'retained_notes', 'guidance'}
+    required = {'version', 'order', 'retained_notes', 'guidance'}
+    desk.require(isinstance(data, dict) and required <= data.keys() <= required | {'oss_slots'}
                  and type(data['version']) is int and data['version'] == 1
                  and data['order'] in ('ledger', 'expiry') and type(data['retained_notes']) is int
+                 and type(data.get('oss_slots', 0)) is int and data.get('oss_slots', 0) in (0, _OSS_SLOTS)
                  and 0 <= data['retained_notes'] <= 5 and isinstance(data['guidance'], str)
                  and data['guidance'].strip() and data['guidance'].isprintable(), 'unsupported proof policy')
     return data | {'revision': sha256(raw).hexdigest()}
@@ -98,7 +101,7 @@ def _reserve(db, work, run, ref, session, now, observed_stop):
     return {'state': 'reserved', 'attempt': attempt} if inserted else {'state': 'ineligible'}
 
 
-def _begin(db, work, claim, now, observed_stop, policy_revision):
+def _begin(db, work, claim, now, observed_stop, policy_revision, oss_available):
     if claim['phase'] != 'reserved':
         raise desk.DeskError('native dispatch attempt is no longer reserved')
     lease = _eligible_lease(db, work, claim['run'], claim['ref'], now, observed_stop)
@@ -108,11 +111,22 @@ def _begin(db, work, claim, now, observed_stop, policy_revision):
         desk.require(re.fullmatch(r'[0-9a-f]{64}', policy_revision), 'expected a proof policy revision')
         if 'policy_revision' not in claim.keys():
             db.execute("ALTER TABLE native_dispatch ADD COLUMN policy_revision TEXT")
-        db.execute("UPDATE native_dispatch SET phase='invoking',policy_revision=? WHERE attempt=?",
-                   (policy_revision, claim['attempt']))
-    else:
-        db.execute("UPDATE native_dispatch SET phase='invoking' WHERE attempt=?", (claim['attempt'],))
-    return {'state': 'invoking'}
+    route = None
+    if oss_available:
+        if 'route' not in claim.keys():
+            db.execute("ALTER TABLE native_dispatch ADD COLUMN route TEXT CHECK(route='oss')")
+        occupied = db.execute("""
+            SELECT COUNT(*) FROM native_dispatch n JOIN lease l ON n.lease=l.id
+             WHERE n.route='oss' AND l.closed IS NULL AND l.expiry>?
+               AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
+        """, (now,)).fetchone()[0]
+        if occupied < _OSS_SLOTS:
+            route = 'oss'
+            db.execute("UPDATE native_dispatch SET route=? WHERE attempt=?", (route, claim['attempt']))
+    db.execute("UPDATE native_dispatch SET phase='invoking' WHERE attempt=?", (claim['attempt'],))
+    if policy_revision is not None:
+        db.execute("UPDATE native_dispatch SET policy_revision=? WHERE attempt=?", (policy_revision, claim['attempt']))
+    return {'state': 'invoking', 'route': route} if oss_available else {'state': 'invoking'}
 
 
 def _cancel(db, claim):
@@ -160,7 +174,7 @@ def _execute(args, work, clock):
             return _reserve(db, work, str(run), args.ref, args.session, now, observed_stop)
         claim = _claim(db, str(run), args.attempt, args.session)
         if args.command == 'begin':
-            return _begin(db, work, claim, now, observed_stop, args.policy_revision)
+            return _begin(db, work, claim, now, observed_stop, args.policy_revision, args.oss_available)
         if args.command == 'cancel':
             return _cancel(db, claim)
         return _record(db, work, claim, args.job, args.agent, now, observed_stop)
@@ -182,6 +196,8 @@ def main(argv=None, *, work=desk.WORK, clock=time.time):
         action.add_argument('session')
         if command == 'begin':
             action.add_argument('--policy-revision')
+            action.add_argument('--oss-available', action='store_true',
+                                help='the trusted native launcher can use the pinned OSS route for this dispatch')
         if command == 'record':
             action.add_argument('job')
             action.add_argument('agent')

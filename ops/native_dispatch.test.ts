@@ -49,6 +49,10 @@ elif command=='finish':
 elif command=='claims':
     with desk.writer(work) as db:
         print(json.dumps([list(r) for r in db.execute('SELECT l.gap,n.phase,n.attempt,n.job,n.policy_revision FROM native_dispatch n JOIN lease l ON l.id=n.lease ORDER BY l.gap')]))
+elif command=='settle':
+    with desk.writer(work) as db, db:
+        db.execute('UPDATE lease SET closed=? WHERE id=?', (now, str(UUID(int=int(args[0])))))
+    print('null')
 `;
 
 async function until(condition: () => boolean) {
@@ -66,6 +70,9 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
   const revisions: string[] = [];
   const reports: NativeDispatchReport[] = [];
   const invoked: { id: string; text: string; scope: string }[] = [];
+  const pinnedInvocations: string[] = [];
+  const pinObjects = new WeakSet<object>();
+  const ossGate = new AbortController();
   const mounts = new Map<string, string>();
   const work = new Map<string, ReturnType<typeof Promise.withResolvers<AsyncJobRunResult>>>();
   const releaseReceipt = Promise.withResolvers<void>();
@@ -76,8 +83,8 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
   const ctl = <T>(...args: string[]): T => JSON.parse(execFileSync(python,
     ['-B', join(root, 'fixture.py'), ...args], { cwd: root, encoding: 'utf8' }));
   const config = join(root, 'ops/native-proof-policy.json');
-  const policy = async (guidance: string, order: string, retained_notes: number, version = 1) => {
-    await writeFile(config + '.new', JSON.stringify({ version, guidance, order, retained_notes }));
+  const policy = async (guidance: string, order: string, retained_notes: number, version = 1, oss_slots?: 0 | 2) => {
+    await writeFile(config + '.new', JSON.stringify({ version, guidance, order, retained_notes, oss_slots }));
     await rename(config + '.new', config);
   };
   const dispatched = (n: number) => reports.some(e => e.state === 'dispatched' && e.gap === `L-meta-${n}`);
@@ -126,10 +133,18 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
           if (id === '1') await releaseReceipt.promise;
           return { details: { async: { type: 'task', jobId } } };
         },
+        async executePinned(key: string, params: { code: string; tasks: { name: string; agent: string; task: string; tools: string[] }[] }, pin: object) {
+          expect(ossGate.signal.aborted).toBe(false);
+          expect(pinObjects.has(pin)).toBe(false);
+          pinObjects.add(pin);
+          pinnedInvocations.push(params.tasks[0].name);
+          return this.execute(key, params);
+        },
       }),
     } as unknown as AgentSession;
     attach = await attachNativeDispatch(fake, { root, python, runtime: join(repo, '.workdir/native-runtime'),
-      sessionFile, report: e => { reports.push(e); if (e.state === 'policy') revisions.push(e.revision); } });
+      sessionFile, loadOssPin: async () => ({ signal: ossGate.signal }) as never,
+      report: e => { reports.push(e); if (e.state === 'policy') revisions.push(e.revision); } });
     await until(() => invoked.length === 1);
     const old = manager.getJob('job-1');
     const claim = ctl<string[][]>('claims')[0];
@@ -202,6 +217,25 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
     expect(old?.status).toBe('completed');
     expect(old?.resultText).toBe('exact closeout');
     expect(reports.filter(e => e.state === 'dispatched' && e.gap === 'L-meta-1')).toHaveLength(1);
+
+    ctl('settle', '1');
+    await policy('Same role', 'ledger', 0, 1, 2);
+    ctl('grant', '6', '500');
+    await until(() => dispatched(6));
+    expect(pinnedInvocations.map(name => name.split('x')[0])).toEqual(['Proof6']);
+    const ossJob = manager.getJob('job-6');
+    expect(reports.find(e => e.state === 'dispatched' && e.gap === 'L-meta-6')).toMatchObject({ route: 'oss' });
+    ctl('settle', '2');
+    ctl('grant', '7', '500');
+    await until(() => dispatched(7));
+    expect(pinnedInvocations.map(name => name.split('x')[0])).toEqual(['Proof6', 'Proof7']);
+    ossGate.abort();
+    ctl('settle', '3');
+    ctl('grant', '8', '500');
+    await until(() => dispatched(8));
+    expect(pinnedInvocations).toHaveLength(2);
+    expect(invoked.filter(item => item.id === '8')).toHaveLength(1);
+    expect(manager.getJob('job-6')).toBe(ossJob);
   } finally {
     releaseReceipt.resolve();
     await attach?.stop();
