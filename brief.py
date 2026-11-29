@@ -594,11 +594,17 @@ def brief(args):
             "of the posted statement.",
         ])
     sections.extend(["## Return condition",
-                     "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
-                     "tool supplied in the launch when available. Without it, use the pinned diagnostic command "
-                     "from the handoff, record the evidence in `work.md`, and return the complete candidate and "
-                     "actual check result, or the exact blocker and bounds, to Main. "
-                     "A diagnostic build is not checker acceptance. No raw desk or GitHub actions."])
+                     "Submit a complete eligible candidate promptly with the exact-run completion tool. Own routine "
+                     "repairs; local preflight is not upstream acceptance. Never pass the tool to a specialist. "
+                     "Without it, return the candidate and actual check result, or the supported unresolved reason "
+                     "and blocker, to Main. No raw desk or GitHub actions.",
+                     "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. If a route stalls, "
+                     "continue only with a specific, feasible step that could clear the blocker or change the disposition. "
+                     "Otherwise call `finish` promptly with the supported reason and evidence already in hand. Use "
+                     "`out_of_time` when time rules out a viable next step, not merely because a probe timed out. "
+                     "`statement_seems_false` needs affirmative evidence against the exact claim; `UNKNOWN` and an "
+                     "incomplete exclusion are not enough. Do not add a probe, wait for approval, or hand off the "
+                     "stalled proof. Stop on lease loss or confirmed settlement."])
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
