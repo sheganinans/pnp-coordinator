@@ -85,3 +85,7 @@ GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAli
 For a reoffer, Main links the retained `work.md` at dispatch; reviewing it is not a launch gate. The new lead compares the exact statement, mode and hypotheses with that evidence and any applicable predecessor record under `.workdir/retirement/checkouts/<checkout>/files/`. Cite the exact replay or check log, what it establishes with its bounds, and the first premise that still blocks the full proof. Do not repeat an excluded search or retry a near-witness unchanged. On release, record a next experiment only if one is already apparent. Distinguish a paper argument or bounded computation from a Lean-checked result.
 
 See [local navigation and storage retention](../README.md#local-maintenance) before rebuilding tools or removing files. Never prune exact receipts, uncertain reservations, candidates or referenced evidence to bypass a stuck operation.
+
+### Elixir replay storage
+
+Use the coordinator checkout's `.workdir/elixir-prototype-data/` for operator-owned staged replay inputs, daemon state, candidate bytes and verification output. Keep state directories `0700`; leave credentials outside them and do not mount them in proof shells. Retain journals, final candidates and verifier output while cited. After stopping the replay daemon, remove disposable staging, scratch and compiler outputs that are not required for evidence. Do not prune a running replay or reuse its directory for a different fixture.

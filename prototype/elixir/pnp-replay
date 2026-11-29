@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+command=${1:-help}
+if [[ $# -lt 2 ]]; then
+  exec "$root/pnp-replay-core" "$@"
+fi
+state=$2
+shift 2
+if [[ "$command" == serve ]]; then
+  mkdir -p -- "$state"
+fi
+[[ ! -L "$state" && -d "$state" ]] || { echo 'expected a real state directory' >&2; exit 1; }
+state=$(realpath -e -- "$state")
+[[ $(stat -c '%u:%a' -- "$state") == "$(id -u):700" ]] || { echo 'state must be owned by you and mode 0700' >&2; exit 1; }
+if [[ "$command" == serve ]]; then
+  [[ ! -L "$state/daemon.lock" ]] || exit 1
+  exec 9>"$state/daemon.lock"
+  flock -n 9 || { echo 'the replay daemon already owns this state' >&2; exit 1; }
+  socket="$state/operator.sock"
+  [[ ! -L "$socket" ]] || exit 1
+  if [[ -S "$socket" ]]; then
+    rm -- "$socket"
+  fi
+fi
+exec "$root/pnp-replay-core" "$command" "$state" "$@"

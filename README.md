@@ -2,6 +2,8 @@
 
 `pnp/` is the operator repository. Omp runs here. The public proof repository is a **separate checkout** at `.workdir/proofs/`; a public PR must never contain coordinator code, receipts, notes or setup files. No external daemon, Linear integration, Pi installation or global configuration is needed. Start with `python3 desk.py status`. A fresh install is **standby**, not permission to join or start the supervised scheduler.
 
+The [Elixir proof replay prototype](prototype/elixir/README.md) is offline with respect to the desk and GitHub publication. It is not part of live recovery or dispatch.
+
 ## Resume after compaction
 
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. A same-owner scheduler restart retains the ledger's arm state; neither a saved job ID nor that flag proves the process is alive.
