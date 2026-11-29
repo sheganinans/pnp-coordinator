@@ -492,9 +492,12 @@ def brief(args):
             "## Submission goal",
             "Close the exact posted statement and mode with a complete one-file Lean candidate. "
             "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
-            "input or bound before formalizing. On a reoffer, compare the prior run to this statement and "
-            "reuse its applicable evidence; do not rerun excluded searches or retry an unchanged near-witness. "
-            "Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "input or bound before formalizing. Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "On a reoffer, reuse evidence already in hand only where the exact statement, mode and assumptions "
+            "match. A fresh lease alone does not justify resuming a stalled route. Continue only with a materially "
+            "changed premise or a distinct, feasible next step. Do not rerun old exploratory code by default or "
+            "wait for missing history. If no viable route remains, close out promptly. Submit a complete matching "
+            "candidate through the normal pinned check.",
             "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
             "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
             "the chance the next check will close the proof, not with tool use or time spent.",
