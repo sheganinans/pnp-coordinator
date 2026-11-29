@@ -87,6 +87,8 @@ For a planned Main restart with active leads, use `python3 desk.py drain` instea
 
 The optional `oss_slots: 2` policy prefers Cerebras GPT-OSS 120B High for the first available two of the existing Worker positions. Omit it or set `0` for Sol-only admission. The desk order, native role, scoped completion tool, checker and publisher do not change. Each lease keeps one route and one Worker; active grants never switch models. The native launch journal binds `route='oss'` at `begin`, including unresolved invocation claims. No second lease or race is created.
 
+The host pin authorizes only the exact `lead_complete_*` tool already mounted for that run. Only the root receives it. The offline native fixture must exercise the Python mount, the root's job receipt and closeout, and absence of the capability from its specialists; a tool-less model check is not sufficient.
+
 Prepare the pinned SDK side by side with `bash ops/native-main.sh prepare native-runtime.candidate`. Switch `.workdir/native-runtime` only during the documented same-transcript Main replacement, preserving the earlier link target. Verify the host-only `executePinned` boundary and the native offline fixture before enabling the policy. The pin constrains the OSS task tree, not Main's model or the default routes. Only this route uses the owner-held Cerebras credential; it is not exported to the environment. A confirmed provider payment limit stops OSS and sends eligible new work to Sol; a transient 429 does not park the account. A policy rollback affects only future leases. Once the real account condition is resolved, have Main observe `oss_slots: 0` before restoring `2`.
 
 ### EC2 worker recovery

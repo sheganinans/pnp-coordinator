@@ -765,7 +765,7 @@
  							perCallModel: true,
 --- /dev/null
 +++ b/src/task/host-model-pin.ts
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 +import type { Model } from "@oh-my-pi/pi-ai";
 +import type { ModelRegistry } from "../config/model-registry";
@@ -775,6 +775,8 @@
 +	readonly model: Model;
 +	readonly thinkingLevel: "high";
 +	readonly signal: AbortSignal;
++	/** Exact Eval tool authorized for the root launch only; never inherited. */
++	readonly rootEvalTool?: string;
 +	/** Optional host-owned last-hop transport, after the native request guards. */
 +	readonly stream?: StreamFn;
 +}
@@ -799,7 +801,27 @@
  export * from "./read-only-policy";
  export type { AgentDefinition, SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "./types";
  export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-@@ -662,6 +664,8 @@
+@@ -220,6 +222,9 @@
+  * `schema` remains an eval-only alias and is rejected.
+  */
+ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string | undefined {
++	if (Object.hasOwn(params, "rootEvalTool")) {
++		return "`rootEvalTool` is an in-process host authorization, not a task argument.";
++	}
+ 	if (Object.hasOwn(params, "schema")) {
+ 		return "The task tool uses `outputSchema`; rename the stale `schema` field.";
+ 	}
+@@ -301,6 +306,9 @@
+ 		}
+ 		for (let i = 0; i < tasks.length; i++) {
+ 			const item = tasks[i];
++			if (item && Object.hasOwn(item, "rootEvalTool")) {
++				return "`rootEvalTool` is an in-process host authorization, not a task argument.";
++			}
+ 			const label = `Task ${i + 1}${item?.name ? ` (\`${item.name}\`)` : ""}`;
+ 			const inputError = validateTaskInput(item, label, stepsEnabled);
+ 			if (inputError) return inputError;
+@@ -662,6 +670,8 @@
  // ═══════════════════════════════════════════════════════════════════════════
  // Tool Class
  // ═══════════════════════════════════════════════════════════════════════════
@@ -808,7 +830,7 @@
  
  /**
   * Task tool - Delegate tasks to specialized agents.
-@@ -817,7 +821,7 @@
+@@ -817,7 +827,7 @@
  			evalToolsEnabled: evalToolsEnabled(this.session),
  			structured: this.#isStructured(),
  			steps: cfgTaskSteps.get(this.session.settings),
@@ -817,7 +839,7 @@
  			defaultAgent: this.#defaultAgent(),
  		});
  	}
-@@ -844,7 +848,7 @@
+@@ -844,7 +854,7 @@
  		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
  		const planMode = this.session.getPlanModeState?.()?.enabled === true;
  		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
@@ -826,7 +848,7 @@
  		const perCallModelAdvertisement =
  			this.session.advertisedPerCallModel?.() ??
  			(perCallModel
-@@ -937,6 +941,7 @@
+@@ -937,6 +947,7 @@
  		index: number;
  		agentId?: string;
  		detached: boolean;
@@ -834,7 +856,7 @@
  	}): SpawnRun {
  		return new SpawnRun(
  			this.#permit,
-@@ -952,6 +957,7 @@
+@@ -952,6 +963,7 @@
  					run.timing,
  					spawn.detached ? run.onArtifactsRetained : undefined,
  					run.tools,
@@ -842,7 +864,7 @@
  				),
  			{ agentId: spawn.agentId, detached: spawn.detached },
  		);
-@@ -1002,9 +1008,10 @@
+@@ -1002,9 +1014,10 @@
  	 * normalized task params rather than smuggling internal policy over the
  	 * task wire contract.
  	 */
@@ -854,7 +876,7 @@
  			invocationKind: "task",
  			assignment: spawnAssignment(params),
  			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
-@@ -1053,12 +1060,32 @@
+@@ -1053,12 +1066,37 @@
  		}
  	}
  
@@ -869,12 +891,16 @@
 +		if (!grant.model || grant.thinkingLevel !== "high" || !grant.signal) {
 +			return createTaskModeError("A host task model pin requires a resolved model, high thinking and an abort signal.");
 +		}
++		const { rootEvalTool, ...modelPin } = grant;
++		if (rootEvalTool !== undefined && (typeof rootEvalTool !== "string" || rootEvalTool.trim() === "")) {
++			return createTaskModeError("A host task Eval tool authorization requires a non-empty exact tool name.");
++		}
 +		const signal = abortSignal ? AbortSignal.any([grant.signal, abortSignal]) : grant.signal;
 +		signal.throwIfAborted();
 +		if (usedHostTaskModelGrants.has(grant)) return createTaskModeError("This host task model grant was already used.");
 +		usedHostTaskModelGrants.add(grant);
-+		const pin = Object.freeze({ ...grant, signal });
-+		return await this.#dispatch(toolCallId, params, undefined, signal, undefined, pin);
++		const pin = Object.freeze({ ...modelPin, signal });
++		return await this.#dispatch(toolCallId, params, undefined, signal, undefined, pin, rootEvalTool);
 +	}
 +
  	async #dispatch(
@@ -884,21 +910,45 @@
  		signal?: AbortSignal,
  		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 +		pin?: HostTaskModelPin,
++		rootEvalTool?: string,
  	): Promise<AgentToolResult<TaskToolDetails>> {
  		// Schema defaults fill `agent` for model calls, but internal callers
  		// and stale transcripts can bypass arktype. `spawnParamsFor` resolves each
-@@ -1077,6 +1104,10 @@
+@@ -1076,12 +1114,32 @@
+ 			return createTaskModeError(plan);
  		}
  		const { params } = plan;
- 		const spawnItems = plan.items;
-+		if (pin && spawnItems.length !== 1) return createTaskModeError("A host model pin authorizes exactly one task.");
-+		if (pin && spawnItems.some(item => item.tools?.length)) {
-+			return createTaskModeError("A host-pinned root task cannot borrow Eval tools from its unpinned parent.");
+-		const spawnItems = plan.items;
++		let spawnItems = plan.items;
++		if (pin) {
++			if (spawnItems.length !== 1) return createTaskModeError("A host model pin authorizes exactly one task.");
++			if (params.tasks !== undefined && params.tools !== undefined) {
++				return createTaskModeError("A host-pinned batch must specify Eval tools on its task item only.");
++			}
++			const item = spawnItems[0]!;
++			const requested = item.tools;
++			if (rootEvalTool === undefined) {
++				if (requested !== undefined && (!Array.isArray(requested) || requested.length !== 0)) {
++					return createTaskModeError("A host-pinned root task cannot borrow Eval tools without host authorization.");
++				}
++			} else if (!Array.isArray(requested) || requested.length !== 1 || requested[0] !== rootEvalTool) {
++				return createTaskModeError("A host-pinned root task must request exactly the Eval tool authorized by its host.");
++			}
++			// Carry only the exact host-authorized name through async launch, not the submitted array.
++			spawnItems = [{ ...item, tools: rootEvalTool === undefined ? undefined : [rootEvalTool] }];
 +		}
  		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
  		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
  		if (evalToolNames.length > 0) {
-@@ -1097,7 +1128,7 @@
+ 			if (this.session.getPlanModeState?.()?.enabled === true) {
+ 				return createTaskModeError("Task execution failed: Eval-defined tools are unavailable in plan mode.");
++			}
++			if (pin && this.session.restrictToolNames) {
++				return createTaskModeError("Task execution failed: Eval-defined tools are unavailable with restricted tool names.");
+ 			}
+ 			try {
+ 				await describeEvalTools(this.session, evalToolNames, signal);
+@@ -1097,7 +1155,7 @@
  		const preflights = await Promise.all(
  			normalizedSpawnParams.map(async spawn => {
  				try {
@@ -907,7 +957,7 @@
  				} catch (error) {
  					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
  				}
-@@ -1171,6 +1202,7 @@
+@@ -1171,6 +1229,7 @@
  				defaultAgent,
  				signal,
  				onUpdate,
@@ -915,7 +965,7 @@
  			);
  			if (!advisory) return result;
  			let appended = false;
-@@ -1300,6 +1332,7 @@
+@@ -1300,6 +1359,7 @@
  					manager,
  					toolCallId,
  					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
@@ -923,7 +973,7 @@
  					agentId: spawn.agentId,
  					run: spawn.run,
  					progress: spawn.progress,
-@@ -1411,6 +1444,7 @@
+@@ -1411,6 +1471,7 @@
  		const payloads = await this.#runSyncSpawns({
  			toolCallId,
  			params,
@@ -931,7 +981,7 @@
  			defaultAgent,
  			signal,
  			spawns: syncSpawns.map(spawn => ({
-@@ -1476,6 +1510,7 @@
+@@ -1476,6 +1537,7 @@
  		manager: AsyncJobManagerApi;
  		toolCallId: string;
  		spawnParams: TaskParams;
@@ -939,7 +989,7 @@
  		agentId: string;
  		/** Run already started while the call streamed; the job adopts it instead of launching. */
  		run?: SpawnRun;
-@@ -1572,6 +1607,7 @@
+@@ -1572,6 +1634,7 @@
  					index: progress.index,
  					agentId,
  					detached: true,
@@ -947,7 +997,7 @@
  				}));
  				activeRun.attach({
  					signal: runSignal,
-@@ -1680,13 +1716,15 @@
+@@ -1680,13 +1743,15 @@
  				agentId,
  				queued: true,
  				ownerId: this.session.getAgentId?.() ?? undefined,
@@ -970,7 +1020,7 @@
  				onProgress: text => {
  					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
  				},
-@@ -1719,6 +1757,7 @@
+@@ -1719,6 +1784,7 @@
  		defaultAgent: string,
  		signal?: AbortSignal,
  		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
@@ -978,7 +1028,7 @@
  	): Promise<AgentToolResult<TaskToolDetails>> {
  		if (spawns.length === 1) {
  			const spawn = spawns[0]!;
-@@ -1730,6 +1769,7 @@
+@@ -1730,6 +1796,7 @@
  					index: spawn.index,
  					agentId: spawn.preAllocatedId,
  					detached: false,
@@ -986,7 +1036,7 @@
  				});
  			run.attach({ signal, onUpdate });
  			return await run.result;
-@@ -1754,6 +1794,7 @@
+@@ -1754,6 +1821,7 @@
  		const payloads = await this.#runSyncSpawns({
  			toolCallId,
  			params,
@@ -994,7 +1044,7 @@
  			defaultAgent,
  			signal,
  			spawns,
-@@ -1790,6 +1831,7 @@
+@@ -1790,6 +1858,7 @@
  	async #runSyncSpawns(args: {
  		toolCallId: string;
  		params: TaskParams;
@@ -1002,7 +1052,7 @@
  		defaultAgent: string;
  		spawns: SyncSpawnRef[];
  		signal?: AbortSignal;
-@@ -1808,6 +1850,7 @@
+@@ -1808,6 +1877,7 @@
  						index: spawn.index,
  						agentId: spawn.preAllocatedId,
  						detached: false,
@@ -1010,7 +1060,7 @@
  					});
  				run.attach({
  					signal: workerSignal,
-@@ -1861,6 +1904,7 @@
+@@ -1861,6 +1931,7 @@
  		launchTiming?: { invokedAt: number; acquiredAt: number },
  		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
  		tools?: TextTap,
@@ -1018,7 +1068,7 @@
  	): Promise<AgentToolResult<TaskToolDetails>> {
  		const startTime = Date.now();
  		const assignment = spawnAssignment(params);
-@@ -1869,6 +1913,7 @@
+@@ -1869,6 +1940,7 @@
  		try {
  			const execution = await runStructuredSubagent({
  				session: this.session,

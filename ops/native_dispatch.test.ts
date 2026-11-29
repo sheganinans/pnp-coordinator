@@ -133,10 +133,13 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
           if (id === '1') await releaseReceipt.promise;
           return { details: { async: { type: 'task', jobId } } };
         },
-        async executePinned(key: string, params: { code: string; tasks: { name: string; agent: string; task: string; tools: string[] }[] }, pin: object) {
+        async executePinned(key: string, params: { code: string; tasks: { name: string; agent: string; task: string; tools: string[] }[] },
+            pin: { rootEvalTool: string }) {
           expect(ossGate.signal.aborted).toBe(false);
           expect(pinObjects.has(pin)).toBe(false);
           pinObjects.add(pin);
+          expect(params.tasks[0].tools).toEqual([pin.rootEvalTool]);
+          expect(mounts.has(pin.rootEvalTool)).toBe(true);
           pinnedInvocations.push(params.tasks[0].name);
           return this.execute(key, params);
         },

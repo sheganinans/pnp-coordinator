@@ -43,9 +43,10 @@ interface Receipt { job: string; agent: string; route?: 'oss' }
 type Pending = Reservation & Receipt;
 interface Held extends Binding { expiry: number; attempt?: string; invoking: boolean }
 interface Status { armed: boolean; held: unknown[] }
+type OssLaunchPin = NativeOssPin & { readonly rootEvalTool: string };
 interface BridgeTool {
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
-  executePinned?(id: string, params: Record<string, unknown>, pin: NativeOssPin, signal: AbortSignal): Promise<unknown>;
+  executePinned?(id: string, params: Record<string, unknown>, pin: OssLaunchPin, signal: AbortSignal): Promise<unknown>;
 }
 interface Retained {
   sessionFile: string;
@@ -464,7 +465,8 @@ class DispatchHost {
       // Never cross a changed Main identity, even when the ledger granted admission.
       const tools = this.#canStart() && this.#tools();
       if (!tools) throw new Error('owning mode changed after admission');
-      this.#invoke(tools.task, binding, params, result.route === 'oss' ? pin : undefined);
+      const launchPin = result.route === 'oss' && pin ? { ...pin, rootEvalTool: scope } : undefined;
+      this.#invoke(tools.task, binding, params, launchPin);
     } catch {
       this.#fault(operation, binding ?? held);
     } finally {
@@ -473,14 +475,13 @@ class DispatchHost {
   }
 
   async #taskReceipt(task: BridgeTool, params: Record<string, unknown>, signal: AbortSignal,
-      pin?: NativeOssPin): Promise<Receipt> {
+      pin?: OssLaunchPin): Promise<Receipt> {
     const manager = this.#session.asyncJobManager;
     const call = `pnp-native-task-${randomUUID()}`;
     let raw: unknown;
     if (pin) {
       if (!task.executePinned) throw new Error('native OSS pin unavailable after admission');
-      // The account transport is shared, but each native grant capability is single-use.
-      raw = await task.executePinned(call, params, { ...pin }, signal);
+      raw = await task.executePinned(call, params, pin, signal);
     } else {
       raw = await task.execute(call, params, signal);
     }
@@ -495,7 +496,7 @@ class DispatchHost {
     return { job: job.id, agent: job.agentId, ...(pin ? { route: 'oss' } : {}) };
   }
 
-  #invoke(task: BridgeTool, binding: Reservation, params: Record<string, unknown>, pin?: NativeOssPin): void {
+  #invoke(task: BridgeTool, binding: Reservation, params: Record<string, unknown>, pin?: OssLaunchPin): void {
     // Once invocation is possible, never call task again for this run. Keep the
     // real result handler even past the admission deadline so a late receipt is
     // recorded instead of guessed. Other ready bindings do not wait on it.
