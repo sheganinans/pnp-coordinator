@@ -10,6 +10,7 @@
 3. Resume the [live loop](#one-assignment-end-to-end) only under the current owner's mandate. Adopt the live scheduler or replace it only after confirming the old process is gone and reconciling interrupted requests. Before arming, identify every held lease and actual lead; reconcile unknown ownership, ambiguous launches and expired grants. To prepare or dispatch a known live grant under native Main while pausing intake, set `desk.py drain`, verify and arm under the drain, then confirm its exact receipt before `desk.py undrain`. `disarm` still permits releases and renewals but blocks new automatic preparation and publication. A full owner pause requires stopping the scheduler, lifecycle runner and preparation sweep and reconciling interrupted requests. The ledger saying `authorized` is not new permission to start or arm.
    Adopt the authorized [lead lifecycle runner](#lead-owned-completion) separately from `desk-schedule`. Use `python3 lifecycle_runner.py status` to recover exact-run phases and exceptions. A pending push or PR is a reservation for read-only reconciliation, not permission to replay.
    Adopt the [own-PR observer and journal follower](#github-feedback-on-our-pull-requests). On resume, triage pending IDs even if no alert arrived. Reconcile actual feedback jobs and delegate anything requiring action.
+   Adopt one [GitHub inbox watcher and Main follower](#github-inbox-alerts); on reattach, recover any alerts after the last seen local sequence.
    Adopt the [local dispatch sweep](#local-dispatch-sweep) separately. Run `python3 dispatch_sweep.py status` to recover ready runs and held-lease exceptions, and compare against actual omp jobs. In the [native live terminal](#native-live-terminal), the host owns dispatch and no waiter is needed. In a stock Main session, adopt or arm its one `wait-ready` fallback while intake is armed.
 4. Look up archived evidence only when it can answer a concrete question. `frontier.py status` reports retained checkpoints, not live upstream freshness. `frontier.py structure GAP --pin SHA` and `history GAP` query the archive; use the fresh accepted Git pin for current proof work.
 
@@ -398,6 +399,21 @@ Use `feedback-review ID no-action|settled|clarification|routed`. Main records on
 The proof lead is the sole writer of private `$RUN/work.md` after dispatch; preparation creates the initial file. The lead records its actual omp job ID, trusted SHA, assigned tree, current phase and next discriminating check. It links the brief, reused or failed evidence, check/readiness, PR or observed release/loss, and updates the note at material transitions. Call `finish` before nonessential notes or cleanup. Specialists write only their own scratch and report back; they do not edit the run note. Main reads the note for resumption, handles exceptions and public verdicts separately, and only takes over writing if ownership is explicitly transferred. The ledger remains authoritative for renewals, release and PR phase. Never put credentials, binding tokens, or private lease UUIDs in the note.
 
 Measure **lead start → frozen candidate → local preflight pass → confirmed PR → public verdict** separately. Count a built candidate lost to a competing merge separately from a failed build, upstream checker rejection, or a run that produced no candidate. Preserve exact blockers and bounded negative evidence for reoffers. Compare proof approaches on matched assignments, not on leaderboard merge timestamps.
+
+## GitHub inbox alerts
+
+Run `python3 -u github_alerts.py watch` under the existing coordinator `gh` login. On EC2, inspect `bash ops/ec2-workers.sh plan github-alerts` and start or adopt that one `pnp-ec2-github-alerts.service`; this service is independent of proof workers, intake, and the exact own-PR observer.
+
+In Main, follow its journal with one async bash job (`timeout: 0`, `notify: '^github inbox (alert |fault |ready;)'`). On resume use `python3 github_alerts.py recent --after SEQUENCE` to catch up; recover from the last sequence actually seen, not from the last scan. A missing alert is not evidence that GitHub has no reply.
+
+```sh
+exec journalctl --user -u pnp-ec2-github-alerts.service --lines=0 --follow --no-pager -o cat \
+  --grep='^github inbox (alert |fault |ready;)'
+```
+
+The authenticated participation inbox covers replies and updates to upstream Discussions, issues and PRs we started or participated in, plus direct-mention threads in public repositories. Private threads and unrelated public activity are dropped before persistence; retained alerts contain only timestamps, signal labels and public links. The watcher never marks an inbox item read or changes a subscription. It starts immediately, then observes GitHub's polling floor (normally 60 seconds) and rate-limit backoff. It retains a 30-minute first-start lookback and resumes from its last complete read after interruption.
+
+GitHub's inbox exposes the latest activity per thread, not a comment stream; it can combine several replies or keep `mention` as the reason after later activity. Treat the link as an attention signal, not proof of a new direct mention or authority to act. Muted or otherwise undelivered notifications cannot be recovered from this inbox. Retain exact-thread watchers where comment-by-comment delivery matters and the own-PR observer for exact head/verdict handling; don't spawn duplicate follow-up jobs.
 
 ## Replaying a proof family
 
