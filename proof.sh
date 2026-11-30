@@ -106,7 +106,12 @@ case ${1:-help} in
     [[ $tree == "$work/"* && $(git -C "$tree" rev-parse --show-toplevel) == "$tree" ]] || fail 'expected a dedicated Git worktree under .workdir/'
     attach "$tree"
     case $action in
-      attach) echo 'Pinned packages attached.';;
+      attach)
+        proof_parent=$tree/lean/PEqualNP
+        [[ $(realpath -e "$proof_parent") == "$proof_parent" && ! -L $proof_parent/Outside ]] ||
+          fail 'expected a local proof directory'
+        mkdir -p -- "$proof_parent/Outside"
+        echo 'Pinned packages attached.';;
       build) verifier_lock -s; cd "$tree/lean"; exec "$base/tools/build.sh" "$@";;
       serve) cd "$tree/lean"; exec "$PEQUALNP_REAL_LAKE" serve;;
       check) [[ $# == 3 ]] || fail 'check needs proof file, exact statement file, and check|refute|reduce'; verifier_lock -s; export PEQUALNP_REPO_ROOT="$tree"; exec node "$base/tools/check-lean.mjs" "$(realpath -e "$1")" "$(realpath -e "$2")" "$3";;
