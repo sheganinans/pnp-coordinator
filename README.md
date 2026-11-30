@@ -312,6 +312,25 @@ Confirm the accepted refresher, provider, scratch, checker and publisher against
 
 `pnp-gleam-feedback.service` reads confirmed native publication receipts; it verifies the exact own PR/head/blob before enrolling it with the read-only PR observer. Discovery does not authorize checking, pushing or replaying a repair. Watch exact feedback and confirmed publication separately from public Discussion and policy signals. Preserve the pinned pre-Gleam checkout while any read-only feed or observer still references it. Do not pull the new `main` into the live checkout; use a separate worktree for builds and documentation.
 
+### Rolling out proof-worker logic
+
+The five slots belong to the sole desk owner, not to individual worker generations. **Spillover** switches which generation receives new admission reservations on the same registry. It does not change capacity or desk timing, transfer lease or publication authority, or move existing scopes.
+
+| Change | Production path |
+|---|---|
+| Agent instructions, messages, or a workflow expressible with the deployed features | Use the owning generation's console, [persistent peers](#initial-agents-and-peer-mail), and [event routes or timers](#timers-and-mailbox-routing). Use exact targets, stable event IDs for triggers, and bounded concurrency and spend. Cancelling a timer prevents future ticks; close its running scopes separately. |
+| Compatible loop-only policy meant to take effect on the running generation | Check `proof-runtime status WORKER_STATE` → `data.loop.abi`, `active_sha256`, and `paused`. [Load the reviewed matching BEAM](#replace-the-loop-without-restarting) through the owner socket. Check the loaded digest and first applicable event, not just the successful reload reply. Keep the known-good BEAM; restart uses the immutable boot image, not the hot-loaded policy. |
+| Worker ABI, startup configuration, host capabilities, or policy meant only for fresh grants | [Spill to a new managed generation](#spill-new-intake-into-a-new-version). Never load a BEAM from `main` solely because it is current in Git. |
+| Capacity, lease servicing, intake pacing, STOP, or proof publication | Update the [native desk owner](#native-ordinary-desk-owner) under its separate single-owner rollout. A worker reload or spillover does not change these contracts. |
+
+For a worker-only spillover:
+
+1. Build an immutable shipment in a separate worktree. Start the new generation with its own private state and bounded scratch and the existing registry. Enroll it without making it active. Qualify the approved provider and trusted verifier for the exact proof pin already bound by the desk owner; a registered generation alone is not proof-ready. Install its boot service before relying on it for live work.
+2. Confirm the new generation's own socket `intake_ready` returns `ok: true, data: true` for `generation`, `identity`, the owner's `proof_pin`, and `live_handoff: true`. Obtain the generation and identity from `handoff … status`; the probe reads readiness and does not request a grant. When authorized to roll out, use `handoff HANDOFF_ROOT cutover GENERATION`; confirm the active pointer and the original bindings of held grants. Keep the desk owner and existing workers running.
+3. Check the first natural matching grant from admission through pinned check and confirmed PR; report only the stages actually observed. To roll back, cut **new** admissions back to the still-ready previous generation. Grants already reserved on either generation stay there. Retire a generation only after its work and unresolved effects settle. Re-establish peers, timers, and routes deliberately if needed; the pointer switch does not move them or their journals.
+
+Optional workflows may report evidence or advise an exact Proof Worker. They do not take leases, publish, or block proof submission. Give them bounded work within the approved budget, with proof work taking priority. Agent-triggered reload is optional and can only load operator-approved artifacts; it is not a prerequisite for an owner reload.
+
 ### Attach alerts to an Omp session
 
 Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one job for each row if already running. These commands tail existing systemd and SQLite sources or wait for durable mail; they never start a second poller, touch the desk, or launch proof work.
@@ -320,9 +339,12 @@ Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one
 |---|---|---|
 | Systemd journals: native owner, workers, STOP feed, confirmed-PR observer, exact own-PR feedback, GitHub inbox, authorized new upstream Discussions, gap mentions, upstream status/policy, checked recovery | `exec python3 tools/ops-alerts.py journal` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
 | Native occupancy, exact scope endings, overdue desk readback, publication, STOP freshness | `exec python3 tools/ops-alerts.py native "$STATE" "$STOP_DIR"` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
+| Persistent workflow reports, per managed generation | `exec "$WORKER_LAUNCHER" watch-reports "$WORKER_STATE" "$CURSOR"` | `async: true`, `timeout: 0`, `notify: "^gleam-report "` |
 | Durable Project Lead mailbox | `exec python3 tools/coord-mail.py ops wait` | `async: true`, `timeout: 0`, **no** `notify`; job completion returns the exact message IDs |
 
 `STATE` is the running desk owner's bound state directory; `STOP_DIR` contains the trusted `checked-at` file and optional `STOP` marker. Derive both from the deployed owner configuration, not a development tree. The mailbox tool uses the shared on-host spool at `/var/lib/pnp-coordination/mailbox`; keep messages and acknowledgements out of Git. On resume run `tools/coord-mail.py ops inbox`. For each returned ID, use `tools/coord-mail.py ops read ID`, record the decision with `tools/coord-mail.py ops ack ID DECISION`, and rearm exactly one waiter. Reply with `--reply-to ID` when needed. A wakeup does not authorize an action.
+
+Use the running worker launcher and its bound state for persistent reports; resume from the last processed `cursor`. For a new subscription with no backlog requirement, start at `status.data.cursor`. Adopt the existing subscriber for each generation; do not unlink its lock. Keep the Project Lead mailbox separate from the Gleam workflow inbox.
 
 If Omp marks notification delivery **stopped**, restore it immediately: preserve the last handled event, stop only the affected session reader, and start its replacement from this table. Do not restart any producer, clear a fence, or wait for the operator just to reattach. For journal catch-up use `journal --since '@SECONDS.MICROSECONDS' --once` with the timestamp printed on the last handled event; reconcile the inclusive boundary before following from the same point. For native catch-up use `native "$STATE" "$STOP_DIR" --once`, then reconcile any missed exact publication or release against the journal. `proc://JOB/streams` retains reader output after live notices stop. Read durable pending PR/policy/Discussion records on resume; a silent follower does not prove there are no pending items.
 

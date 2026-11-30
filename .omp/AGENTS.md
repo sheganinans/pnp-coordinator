@@ -12,6 +12,12 @@ Adopt existing native health, occupancy, publication, upstream Discussion and po
 
 Use [the checked-in alert attachment commands](../README.md#attach-alerts-to-an-omp-session), including the one Project Lead mailbox waiter. If Omp stops sending notices, immediately catch up and replace only the affected reader. Do not restart live services or wait for approval to restore notification delivery.
 
+## Native Gleam workflows and rollout
+
+- Use the [production rollout runbook](../README.md#rolling-out-proof-worker-logic) for all five slots. **Spillover** changes the managed generation for new reservations only. Keep each existing grant, its pinned inputs, and any pending effects on its original generation. The sole desk owner keeps the five-slot cap, renewals, releases, STOP, and publication throughout; no drain, second writer, or Omp overflow.
+- Check the actual owning generation's `status.data.loop.abi` and `active_sha256` before any reload; `main` is not the running artifact. Hot-load only reviewed same-ABI policy. Use spillover for a new host ABI, startup config, or a policy that should apply only to new work. Keep a rollback artifact and verify the running digest and the first applicable event separately.
+- For new agent workflows, prefer scoped peer mail and existing event/timer handlers over a code change. Use exact identities and stable event IDs, bound spend and concurrency, and keep optional research behind leased proof work. Research peers cannot take grants or publish; do not enable recurring spend or agent-triggered code activation by implication.
+
 ## State and credentials
 
 | Storage root | Owner and retention |
