@@ -1,3 +1,3 @@
+/build/
 /.workdir/
-__pycache__/
-*.pyc
+/erl_crash.dump

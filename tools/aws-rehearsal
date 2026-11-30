@@ -1,0 +1,138 @@
+#!/run/current-system/sw/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/run/current-system/sw/bin
+
+mount=/mnt/pnp-data
+unit=pnp-gleam-rehearsal.service
+socket_name=/operator.sock
+
+die() { printf 'aws-rehearsal: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  die 'usage: aws-rehearsal start RUN DATA_UUID CONFIG SHIPMENT ERL DRIVER FREEZE BWRAP JQ MEMORY_MIB'
+}
+
+# ExecStart arguments and the ReadWritePaths entry are literal simple paths.
+absolute() { [[ $1 =~ ^/[a-zA-Z0-9._/+@=-]+$ ]]; }
+executable() { absolute "$1" && [[ -f $1 && -x $1 ]]; }
+private_dir() { [[ ! -L $1 && -d $1 && $(stat -c '%u:%a' -- "$1") == "$EUID:700" ]]; }
+private_file() { [[ ! -L $1 && -f $1 && $(stat -c '%u:%a:%h' -- "$1") == "$EUID:600:1" ]]; }
+
+check_mount() {
+  local data root device
+  [[ $(realpath -e -- "$mount") == "$mount" ]] || die "expected a real $mount"
+  data=$(findmnt -knrv -o SOURCE --mountpoint "$mount") || die "$mount is not mounted"
+  root=$(findmnt -knrv -o SOURCE --mountpoint /) || die 'cannot identify root mount'
+  device=$(realpath -e -- "/dev/disk/by-uuid/$uuid") || die 'data UUID has no device'
+  [[ -b $root && -b $data && -b $device ]] &&
+    [[ $(stat -Lc '%t:%T' -- "$root") != "$(stat -Lc '%t:%T' -- "$data")" &&
+       $(stat -Lc '%t:%T' -- "$data") == "$(stat -Lc '%t:%T' -- "$device")" ]] ||
+    die 'expected distinct root and UUID-pinned data block mounts'
+  [[ $(findmnt -knr -o FSROOT,FSTYPE --mountpoint "$mount") == '/ ext4' ]] ||
+    die "$mount must be the root of the ext4 data filesystem"
+  local mode
+  mode=$(stat -c '%a' -- "$mount")
+  [[ $(stat -c '%u' -- "$mount") == "$EUID" ]] && (( (8#$mode & 022) == 0 )) ||
+    die "$mount must be owned by ace and not writable by group or others"
+}
+
+[[ $# == 11 ]] || usage
+action=$1 run=$2 uuid=$3 config=$4 shipment=$5 erl=$6 driver=$7 freeze=$8 bwrap=$9 jq=${10} memory=${11}
+[[ $(id -un) == ace && $EUID != 0 ]] || die 'run as operator ace'
+[[ $run =~ ^/mnt/pnp-data/[a-zA-Z0-9][a-zA-Z0-9._-]*$ && ! -L $run ]] ||
+  die "RUN must be a direct, non-symlink child of $mount"
+(( ${#run} + ${#socket_name} < 108 )) || die 'RUN is too long for a Unix socket path'
+[[ $uuid =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ ]] || die 'expected an ext4 filesystem UUID'
+[[ $memory =~ ^[1-9][0-9]{0,6}$ ]] || die 'MEMORY_MIB must be a positive integer'
+for path in "$config" "$shipment" "$erl" "$driver" "$freeze" "$bwrap" "$jq"; do
+  absolute "$path" || die "expected an explicit absolute input path: $path"
+done
+[[ ${erl##*/} == erl ]] || die 'ERL must be the absolute path to the OTP bin/erl executable'
+check_mount
+
+case $action in
+  start)
+    # Stage the release outside /home; the unit writes only to its run directory.
+    self=$(realpath -e -- "$0")
+    absolute "$self" || die 'expected a simple absolute launcher path'
+    case $self in /home/*|/root/*|/run/user/*) die 'stage the launcher outside operator home' ;; esac
+    [[ ,$(findmnt -knr -o OPTIONS --mountpoint "$mount"), == *,rw,* ]] || die 'data mount is not writable'
+    if [[ ! -e $run ]]; then mkdir -m 700 -- "$run"; fi
+    private_dir "$run" || die 'RUN must be owned by ace with mode 0700'
+    [[ $(findmnt -knr -o TARGET --target "$run") == "$mount" ]] || die 'RUN is on a different mount'
+    exec systemd-run --user --unit="$unit" --service-type=exec --expand-environment=no \
+      --working-directory="$run" \
+      -p KillMode=control-group -p Restart=no -p UMask=0077 -p LimitCORE=0 \
+      -p CPUQuota=200% -p TasksMax=256 -p MemoryMax="${memory}M" -p MemorySwapMax=0 \
+      -p NoNewPrivileges=yes -p ProtectHome=read-only -p ProtectSystem=strict \
+      -p PrivateNetwork=yes -p PrivateTmp=yes -p "ReadWritePaths=$run" \
+      /run/current-system/sw/bin/env -i PATH="$PATH" HOME="$run" \
+      /run/current-system/sw/bin/bash "$self" _serve "$run" "$uuid" "$config" "$shipment" \
+      "$erl" "$driver" "$freeze" "$bwrap" "$jq" "$memory"
+    ;;
+  _serve)
+    [[ $(</proc/self/cgroup) == */"$unit" ]] || die 'use start to launch the constrained user unit'
+    ;;
+  *) usage ;;
+esac
+
+private_dir "$run" && [[ $(stat -c '%d' -- "$run") == "$(stat -c '%d' -- "$mount")" ]] ||
+  die 'RUN must be private and on the data filesystem in the service namespace'
+entry=$shipment/entrypoint.sh
+[[ -f $config && -r $config && -f $entry && -r $entry && -x $entry ]] || die 'config or shipment entrypoint is not available'
+for binary in "$erl" "$driver" "$freeze" "$bwrap" "$jq"; do
+  executable "$binary" || die "executable not available: $binary"
+done
+[[ ! -u $bwrap && ! -g $bwrap ]] || die 'Bubblewrap must not be setuid or setgid'
+
+# The daemon only receives the canonical, manual-only snapshot, not the original
+# config. This also avoids interpreting duplicate keys with two different decoders.
+snapshot=$("$jq" -cesS '
+  def path: type == "string" and test("\\A/[a-zA-Z0-9._/+@=-]+\\z")
+    and (test("(^|/)([.][.]?)(/|$)|//|/$") | not);
+  def paths: type == "array" and all(.[]; path);
+  select(length == 1) | .[0]
+  | select(type == "object" and keys == ["checker","lean","lean_path","pin","source","tools"]
+    and (.source | path) and (.lean | path) and (.checker | path)
+    and (.lean_path | paths) and (.tools | paths)
+    and (.pin | type == "string" and length > 0 and all(explode[]; . != 0 and . != 10)))
+' -- "$config" 2>/dev/null) || die 'expected a manual-only config with normalized absolute fixture paths'
+inputs=$("$jq" -r '.lean, .checker, .source, .lean_path[], .tools[]' <<< "$snapshot")
+mapfile -t inputs <<< "$inputs"
+executable "${inputs[0]}" && executable "${inputs[1]}" || die 'Lean or checklemma is not executable in the service'
+for directory in "${inputs[@]:2}"; do
+  [[ -d $directory && -r $directory && -x $directory ]] || die "fixture directory not accessible: $directory"
+done
+
+lock=$run/daemon.lock
+if [[ -e $lock || -L $lock ]]; then private_file "$lock" || die 'invalid daemon.lock'; fi
+exec 9>>"$lock"
+private_file "$lock" || die 'daemon.lock must be a private regular file'
+flock -n 9 || die 'another daemon owns this run'
+
+boot=$run/boot.json
+socket=$run$socket_name
+shopt -s dotglob nullglob
+for node in "$run"/*; do
+  case $node in
+    "$run/scratch"|"$run/build"|"$run/candidates") private_dir "$node" || die "invalid state directory: $node" ;;
+    "$socket") [[ ! -L $node && -S $node && -O $node ]] || die 'invalid operator socket' ;;
+    "$lock"|"$boot"|"$run/proof-pin"|"$run/runtime.sqlite3"|"$run/runtime.sqlite3-wal"|"$run/runtime.sqlite3-shm"|"$run/runtime.sqlite3-journal")
+      private_file "$node" || die "invalid state file: $node" ;;
+    *) die "unexpected entry in RUN: $node" ;;
+  esac
+done
+if [[ -e $boot ]]; then
+  [[ $(<"$boot") == "$snapshot" ]] || die 'configured inputs differ from the staged run config'
+else
+  nodes=("$run"/*)
+  [[ ${#nodes[@]} == 1 && ${nodes[0]} == "$lock" ]] || die 'existing state has no staged config'
+  (set -C; printf '%s\n' "$snapshot" > "$boot")
+fi
+if [[ -S $socket ]]; then rm -- "$socket"; fi
+
+export PATH="${erl%/*}:$PATH" PROOF_FREEZE_BIN="$freeze" PNP_SANDBOX_DRIVER="$driver" PNP_BWRAP="$bwrap"
+export ERL_FLAGS='+S 2:2 +SDcpu 1:1 +SDio 1' ERL_CRASH_DUMP_SECONDS=0
+# Keep the owner lock in this process for the lifetime of the Erlang shipment.
+/bin/sh "$entry" run serve "$run" "$boot"
