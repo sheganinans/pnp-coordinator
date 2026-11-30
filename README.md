@@ -306,6 +306,8 @@ Convert a supported pattern into one bounded local comparison on comparable assi
 
 With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, ordinary or hard. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.
 
+GitHub Discussions provide guidance and alerts about changes. A thread or comment neither authorizes nor blocks a poll, and need not be consulted before each request. The authorized coordinator decides when to send `next` using direct desk responses and its saved pacing, capacity, STOP, pause, and uncertainty controls. A retry deadline is the earliest eligible time for another request, not proof the desk has reopened. An operator pause does not expire at that deadline; it requires an explicit rearm.
+
 ## One assignment, end to end
 
 1. **Intake and renewal.** Only Main and its authorized services operate the desk. When authorized, [reconcile grants, alerts and jobs](#resume-after-compaction), then run the one [supervised scheduler](#launching-the-scheduler). A fresh ledger is disarmed; restarting preserves the saved gate. `python3 desk.py arm` enables scheduled `next` up to five held leases, including undispatched ones. For desk calls, `disarm` pauses only scheduled `next`; it cannot undo a sent request, and releases and beats still run. At capacity, neither kind of `next` is sent.
