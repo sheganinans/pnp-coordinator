@@ -11,7 +11,9 @@ import time
 
 import desk
 import lifecycle
-from brief import add_frontier_note_argument, only_core_imports, receipt_fields
+import named_intent
+import prune_headroom
+from brief import _receipt_fields, add_frontier_note_argument, fence, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
@@ -79,14 +81,18 @@ def _checkout(base, tree, ref, gap, remaining):
     subprocess.run([*args, tree, ref], timeout=remaining(), **quiet)
     if sparse:
         git = ['git', '-C', tree]
-        patterns = f"/*\n!/lean/PEqualNP/Outside/*\n/{gap['file']}\n"
+        patterns = "/*\n!/lean/PEqualNP/Outside/*\n"
+        if 'file' in gap:
+            patterns += f"/{gap['file']}\n"
         subprocess.run([*git, 'sparse-checkout', 'set', '--no-cone', '--stdin'],
                        input=patterns.encode(), timeout=remaining(), **quiet)
         subprocess.run([*git, 'read-tree', '-m', '-u', ref], timeout=remaining(), **quiet)
+    if gap.get('kind') == 'value':
+        (tree / 'lean/PEqualNP/Outside').mkdir(parents=True, exist_ok=True)
     return 'sparse' if sparse else 'full'
 
 
-def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
+def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, observation):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
@@ -105,6 +111,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
             return fn(*args, **kwargs)
         finally:
             phases[name] = round(time.monotonic() - start, 3)
+            observation.sample(name)
 
     if ref is None:
         ref = timed('fetch', subprocess.check_output, ['bash', ROOT / 'proof.sh', 'fetch'],
@@ -116,21 +123,36 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
               stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
     present = json.loads(report.read_bytes())['present']
     if not present:
-        posted, _ = receipt_fields(Path(receipt_path))
+        posted, lease = receipt_fields(Path(receipt_path))
         tree = run / 'tree'
         phases['workspace'] = timed('checkout', _checkout, base, tree, ref, posted, remaining)
         timed('attach', subprocess.run, ['bash', ROOT / 'proof.sh', 'attach'], stdout=quiet, stderr=quiet,
               env={**os.environ, 'PNP_TREE': str(tree)}, check=True, timeout=remaining())
         (run / 'scratch').mkdir()
         command = [sys.executable, ROOT / 'brief.py', '--checkout', base, '--ref', ref, '--receipt', receipt_path,
-                   '--declaration-cache', work / 'brief-declarations.sqlite3']
+                   '--declaration-cache', work / 'brief-declarations.sqlite3', '--reoffer-work', work]
         if evidence is not None:
             command.extend(['--evidence', evidence])
-        for note_id in frontier_notes:
-            command.extend(['--frontier-note', str(note_id)])
+        if posted.get('kind') != 'value':
+            for note_id in frontier_notes:
+                command.extend(['--frontier-note', str(note_id)])
         with (run / 'brief.md').open('wb') as out:
             timed('brief', subprocess.run, command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,),
                   check=True, timeout=remaining())
+            try:
+                transfer = named_intent.for_grant(work, posted, lease, run / 'scratch')
+            except (desk.DeskError, OSError, ValueError, sqlite3.Error):
+                transfer = ('Checked recovery could not be verified against this generation. '
+                            'No archived bytes are authorized; use the assignment and normal checker.')
+            if transfer:
+                out.write(('\n## Checked proof recovery\n\n' + fence(transfer) + '\n').encode())
+            else:
+                try:
+                    note = named_intent.finding(work, posted, ref)
+                except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+                    note = None  # Optional advice cannot block preparation.
+                if note:
+                    out.write(('\n## Independent method finding\n\n' + fence(note) + '\n').encode())
     phases['total'] = round(time.monotonic() - started, 3)
     (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
     return ref, present
@@ -145,22 +167,38 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
     runs.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(clock())}-', dir=runs))
     try:
-        # An anonymous receipt pins these exact bytes across subprocesses,
-        # including a same-gap reoffer; it is never retained in a run.
+        raw = json.loads(receipt_data)
+        posted, receipt_token = _receipt_fields(raw)
+        if posted['id'] != gap or receipt_token != token:
+            raise ValueError('receipt does not match the admitted generation')
+        refute_binding = None
+        prepared_data = receipt_data
+        if raw['gap'].get('kind') == 'refute':
+            refute_binding = desk.upstream.observe_refute(receipt_data)
+            if refute_binding.mode != 'check':
+                raise ValueError('authoritative checker mode conflicts with the refute intake contract')
+            # Project only anonymous preparation bytes; bind the original receipt at issue.
+            raw['gap']['kind'] = 'check'
+            raw['gap'].pop('reductions', None)
+            posted = {**posted, 'kind': 'check', 'reductions': False}
+            prepared_data = json.dumps(raw).encode()
         with tempfile.TemporaryFile(dir=work / 'desk') as receipt:
-            receipt.write(receipt_data)
+            receipt.write(prepared_data)
             receipt.seek(0)
-            posted, receipt_token = receipt_fields(Path(f'/proc/self/fd/{receipt.fileno()}'))
-            if posted['id'] != gap or receipt_token != token:
-                raise ValueError('receipt does not match the admitted generation')
             level = posted.get('level')
             if level not in ('warmup', 'solid', 'hard', 'open'):
                 level = 'not posted'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
-            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
-        current_token, _ = _current_receipt(work, gap, expected_lease, clock)
-        if current_token != token:
+            observation = prune_headroom.Observation(work, 'prepare', 'before_files')
+            try:
+                ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes,
+                                              observation=observation)
+            finally:
+                observation.sample('files_exit')
+                observation.record()
+        current_token, current_data = _current_receipt(work, gap, expected_lease, clock)
+        if current_token != token or current_data != receipt_data:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
         note.write_text(f'# {gap}\n\nPosted level: {level}. Accepted pin: `{ref}`. '
                         '[Race preflight](race-dispatch.json).\n\n' + (
@@ -170,12 +208,14 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
         if not present:
             _guard_stop(work)
             # In production, let issue sample wall time under its write transaction.
-            lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock())
+            lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock(),
+                            refute_binding=refute_binding)
             result['completion'] = True
-            try:
-                prepare_frontier_grant(work / 'frontier', posted, ref, token)
-            except (OSError, ValueError):
-                pass  # Optional; neither lease nor readiness state.
+            if posted.get('kind') != 'value':
+                try:
+                    prepare_frontier_grant(work / 'frontier', posted, ref, token)
+                except (OSError, ValueError):
+                    pass  # Optional; neither lease nor readiness state.
     except Ineligible:
         raise
     except (OSError, ValueError, desk.DeskError, sqlite3.Error, subprocess.SubprocessError, KeyError) as exc:

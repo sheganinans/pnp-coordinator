@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 from brief import receipt_fields
+import value_grant
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / '.workdir'
@@ -46,7 +47,8 @@ def main():
     parser.add_argument('--tree', required=True, type=Path)
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--cut', type=int, choices=range(1, 1000), metavar='1..999')
-    parser.add_argument('--build-only', action='store_true', help='ordinary PR preflight; no full kernel verdict')
+    parser.add_argument('--value-filename', help='canonical basename selected for a value receipt')
+    parser.add_argument('--build-only', action='store_true', help='pinned PR preflight; no full kernel verdict')
     args = parser.parse_args()
     with (WORK / 'verifier.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
@@ -57,12 +59,18 @@ def verify(args, lock):
     tree = args.tree.resolve(strict=True)
     if not tree.is_relative_to(WORK) or tree == BASE or Path(os.fsdecode(git(tree, 'rev-parse', '--show-toplevel')).rstrip()) != tree:
         raise ValueError('use a separate proof worktree under .workdir, never the checker checkout')
-    g, _ = receipt_fields(args.receipt)
+    g, _ = receipt_fields(args.receipt, value_filename=args.value_filename, confirm_refute=True)
+    guard_gap = g
+    if g.get('kind') == 'value':
+        raise ValueError('value verification requires its canonical candidate basename')
+    if args.value_filename is not None:
+        guard_gap = {key: g[key] for key in value_grant.FIELDS}
+        guard_gap['kind'] = 'value'
     path, kind = g['file'], g.get('kind', 'check')
     if args.cut is not None:
         if args.build_only:
             raise ValueError('reductions require the full checker')
-        if kind != 'check' or g.get('reductions') is not True:
+        if args.value_filename is not None or kind != 'check' or g.get('reductions') is not True:
             raise ValueError('receipt does not authorize a reduction')
         path = path.replace('/L_', '/R_').removesuffix('.lean') + f'_{args.cut}.lean'
         kind = 'reduce'
@@ -84,7 +92,7 @@ def verify(args, lock):
     guard = ['node', BASE / '.github/scripts/outside-guard.mjs']
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         out = Path(tmp)
-        (out / 'gap.json').write_text(json.dumps({'gaps': [g]}))
+        (out / 'gap.json').write_text(json.dumps({'gaps': [guard_gap]}))
         env = {**os.environ, 'PNP_TREE': str(tree)}
         commands = [guard + ['gap', out / 'gap.json', g['id'], path, out, kind],
                     guard + ['imports', source, out / 'imports.json', path, kind],

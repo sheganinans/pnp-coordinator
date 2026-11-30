@@ -10,6 +10,7 @@ import time
 import _upstream_controls as upstream
 import desk
 import lifecycle
+from lifecycle import PARKED_PUBLICATION, PUBLICATION_PENDING as UNCERTAIN
 import lifecycle_publish as publisher
 
 # More than one GitHub create timeout plus time to journal its result.
@@ -17,8 +18,6 @@ CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
 CHECK_SLOTS = 2
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
-PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
-UNCERTAIN = ('push_pending', 'pr_pending')
 LOCAL_FAILURE = (desk.DeskError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -51,8 +50,7 @@ class Runner:
 
     @staticmethod
     def _parked(job):
-        return (job['phase'] == 'pr_wait' and isinstance(job['message'], str)
-                and job['message'].startswith(PARKED_PUBLICATION))
+        return lifecycle.publication_parked(job['phase'], job['message'])
 
     def verify(self, job):
         try:
@@ -76,6 +74,10 @@ class Runner:
         except publisher.CheckTimedOut as exc:
             if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
                 print(f'lifecycle check-timeout {job["gap"]} revision {job["revision"]}; release queued', flush=True)
+        except publisher.CheckResourceFault as exc:
+            if lifecycle.transition(self.work, job, 'blocked', now=self.clock(), message=str(exc)):
+                print(f'lifecycle check-resource-fault {job["gap"]} {Path(job["run"]).name} '
+                      f'revision {job["revision"]}', flush=True)
         except publisher.PublishError as exc:
             self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE:
@@ -146,6 +148,21 @@ class Runner:
             self.settle(job, STEP_TERMINAL)
             return
         desk._guard_stop(self.work)
+        prior = lifecycle.prior_publications(self.work, job)
+        if prior:
+            if len(prior) != 1:
+                raise publisher.PublishError('Multiple earlier publications of these exact bytes; inspect before publishing.')
+            old, = prior
+            # Check the old generation's PR and fork ref, never adopt either
+            # as confirmation of this generation.
+            self.publish.confirm_pr(self.work, old, old['ready'], old['commit_sha'], old['pr'])
+            if not self.publish.find_push(self.work, old, old['commit_sha']):
+                raise publisher.PublishError('Earlier exact PR found but its fork ref is absent; inspect before publishing.')
+            desk._guard_stop(self.work)
+            evidence = f"Earlier own PR #{old['pr']} already has the exact checked file and fork head."
+            if lifecycle.duplicate_before_push(self.work, job, evidence, now=self.clock()):
+                print(f'lifecycle duplicate {job["gap"]}; release queued', flush=True)
+            return
         commit = self.publish.make_commit(self.work, job, job['ready'], stage)
         desk._guard_stop(self.work)
         # Journal before a potentially ambiguous remote write. A restart only looks up the ref.
@@ -317,7 +334,12 @@ def main():
     retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
-    retry.add_argument('--pin', help='forward recheck of a locally ready candidate before a fork write')
+    retry.add_argument('--pin', help='forward recheck of an exact blocked candidate before a fork write')
+    reopen = sub.add_parser('reopen-resource-fault', help='return a pre-publication OOM to its live lead (Main only)')
+    reopen.add_argument('run', type=Path)
+    reopen.add_argument('--revision', required=True, type=int)
+    reopen.add_argument('--file', required=True, help='different candidate basename in that run’s scratch')
+    reopen.add_argument('--sha256', required=True, help='SHA-256 of the changed bytes')
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -328,6 +350,10 @@ def main():
             return
         if args.command == 'retry-check':
             print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision, pin=args.pin)))
+            return
+        if args.command == 'reopen-resource-fault':
+            print(json.dumps(lifecycle.reopen_resource_fault(
+                desk.WORK, args.run, args.revision, args.file, args.sha256)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

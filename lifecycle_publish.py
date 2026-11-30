@@ -17,7 +17,10 @@ import time
 import unicodedata
 
 import desk
-from brief import only_core_imports, receipt_fields
+import lean_budget
+import prune_headroom
+import value_grant
+from brief import only_core_imports, receipt_fields, receipt_mode
 from desk import uuid_ok
 from verdict import REPO
 
@@ -35,7 +38,9 @@ GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 GIT_LOCAL = 45
 GIT_FETCH = 90
 GH_TIMEOUT = 15
-CHECK_TIMEOUT = 15 * 60
+CHECK_TIMEOUT = 20 * 60
+OUTSIDE_IMPORT_TIMEOUT = 4 * 60
+MAX_CHECK_TIMEOUT = 45 * 60
 LOG_LIMIT = 128 * 1024
 SOURCE_LIMIT = 512 * 1024
 READY_FIELDS = {'ready_at', 'base', 'gap', 'mode', 'verifier', 'path', 'git_blob', 'statement_sha256'}
@@ -56,6 +61,14 @@ class Rejected(PublishError):
 
 class CheckTimedOut(PublishError):
     """The isolated verifier exhausted its wall-clock budget without a verdict."""
+
+
+class CheckResourceFault(PublishError):
+    """The kernel reported an OOM in the isolated verifier's build cgroup."""
+
+    def __init__(self, message, stderr=b''):
+        super().__init__(message)
+        self.stderr = stderr
 
 
 class Settled(PublishError):
@@ -93,11 +106,10 @@ def _stage(work, stage, *, create=False):
     return stage
 
 
-def _candidate(job):
-    gap = job['gap']
-    _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
-    module = 'PEqualNP.Outside.' + gap.replace('-', '_')
-    path = 'lean/' + module.replace('.', '/') + '.lean'
+def _candidate(job, assignment=None):
+    if assignment is None:
+        assignment = _gap(job)
+    gap, path = assignment['id'], assignment['file']
     source = job['source']
     _require(isinstance(source, bytes) and len(source) <= SOURCE_LIMIT, 'invalid frozen candidate bytes')
     _require(hashlib.sha256(source).hexdigest() == job['source_sha'], 'frozen candidate digest differs')
@@ -106,21 +118,33 @@ def _candidate(job):
 
 
 def _gap(job):
-    gap, path, _ = _candidate(job)
+    gap = job['gap']
+    _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
     try:
         original = json.loads(job['receipt'])['gap']
+        binding = job.get('refute_binding')
+        if binding is not None:
+            _require(original.get('kind') == 'refute' and binding.get('mode') == 'check',
+                     'invalid authoritative as-written publication binding')
+        if original.get('kind') == 'value':
+            _require(original['id'] == gap, 'receipt is not for this value assignment')
+            value_grant.validate(original)
+            raw = {key: original[key] for key in value_grant.FIELDS}
+            return value_grant.instantiate(raw, job.get('value_filename'))
         data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
-        data['kind'] = original.get('kind', 'check')
+        data['kind'] = binding['mode'] if binding is not None else receipt_mode(original)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PublishError('invalid frozen publication receipt') from None
-    _require(data['id'] == gap and data['file'] == path and data['kind'] in ('check', 'refute')
+    path = 'lean/PEqualNP/Outside/' + gap.replace('-', '_') + '.lean'
+    _require(job.get('value_filename') is None and data['id'] == gap and data['file'] == path
+             and data['kind'] in ('check', 'refute')
              and isinstance(data['statement'], str), 'receipt is not for this ordinary assigned path')
     return data
 
 
 def _ready(job, ready, verifier=None):
-    gap, path, blob = _candidate(job)
     data = _gap(job)
+    gap, path, blob = _candidate(job, data)
     _require(isinstance(ready, dict) and
              (ready.get('base'), ready.get('gap'), ready.get('path'), ready.get('mode'), ready.get('git_blob'),
               ready.get('statement_sha256')) ==
@@ -175,35 +199,53 @@ def _network_env(*, github=False, ssh=False):
     return env
 
 
-def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124):
+def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024,
+          timeout_code=124, budget=None):
     # Neither arbitrary compiler output nor remote messages belong in exceptions or the journal.
     # File-backed capture bounds RAM and keeps tool arguments/parent environment out of errors.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        resource_fault = False
+        returncode = None
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, close_fds=True,
-                                    stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                                    stdout=out, stderr=err)
+            if budget is not None and lean_budget.enabled(budget[0]):
+                returncode = lean_budget.run(budget[0], argv, kind='trusted', report=budget[1],
+                                             deadline=time.monotonic() + deadline,
+                                             cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                             stdout=out, stderr=err)
+            else:
+                proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, close_fds=True,
+                                        stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                        stdout=out, stderr=err)
+                try:
+                    proc.communicate(data, timeout=deadline)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    returncode = None
+                else:
+                    returncode = proc.returncode
+        except lean_budget.ResourceFault:
+            resource_fault = True
+        except lean_budget.BudgetError:
+            raise PublishError(f'{label}: could not establish or account for the Lean build budget') from None
         except OSError:
-            raise PublishError(f'{label}: could not start command') from None
-        try:
-            proc.communicate(data, timeout=deadline)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+            raise PublishError(f'{label}: could not start or wait for command') from None
+        if not resource_fault and returncode is None:
             err.seek(0, os.SEEK_END)
             err.write(f'\n{label}: timed out after {deadline}s\n'.encode())
             returncode = timeout_code
-        else:
-            returncode = proc.returncode
-        out.seek(0)
-        output = out.read(output_limit + 1) if returncode is not None else b''
-        _require(len(output) <= output_limit, f'{label}: oversized response')
         size = err.seek(0, os.SEEK_END)
         err.seek(max(0, size - LOG_LIMIT))
         diagnostic = (b'[earlier diagnostic omitted]\n' if size > LOG_LIMIT else b'') + err.read(LOG_LIMIT)
+        if resource_fault:
+            raise CheckResourceFault('isolated checker exhausted its memory budget; no verdict, see check.log',
+                                     diagnostic)
+        out.seek(0)
+        output = out.read(output_limit + 1) if returncode is not None else b''
+        _require(len(output) <= output_limit, f'{label}: oversized response')
         return returncode, output, diagnostic
 
 
@@ -327,7 +369,10 @@ def _prepare(work, attempt, job, gap, runtime):
     _git(tree, 'update-ref', UPSTREAM_REF, accepted)
     _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
-    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
+    filename = job.get('value_filename')
+    settled = (value_grant.accepted_path(gap, tree, accepted, executable=_tool('git'), env=_git_env())
+               if filename is not None else _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']))
+    if settled:
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
@@ -362,18 +407,22 @@ def _prepare(work, attempt, job, gap, runtime):
     shutil.copyfile(base / '.git/index', meta / 'index')
 
     receipt = attempt / 'checker-receipt.json'
-    _save_json(receipt, {'gap': gap, 'lease': {'id': '00000000-0000-0000-0000-000000000000'}})
+    checker_gap = gap
+    if filename is not None:
+        checker_gap = {key: gap[key] for key in value_grant.FIELDS}
+        checker_gap['kind'] = 'value'
+    _save_json(receipt, {'gap': checker_gap, 'lease': {'id': '00000000-0000-0000-0000-000000000000'}})
     # Apply the normal receipt parser before invoking the isolated checker, but never put the real
     # lease, receipt, run or worker tree into the namespace.
     try:
-        receipt_fields(receipt)
+        receipt_fields(receipt, value_filename=filename)
     except (TypeError, ValueError):
-        raise PublishError('unsupported ordinary assignment metadata') from None
+        raise PublishError('unsupported checker assignment metadata') from None
     receipt.chmod(0o400)
     return verifier, tree, meta, receipt
 
 
-def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
+def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, *, value_filename=None):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
@@ -394,7 +443,7 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
     argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
-    for name in ('check.py', 'brief.py', 'proof.sh'):
+    for name in ('check.py', 'brief.py', 'proof.sh', 'value_grant.py'):
         file = work.parent / name
         argv += ['--ro-bind', file, file]
     for name, file in tools.items():
@@ -406,7 +455,12 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
         argv += ['--setenv', key, value]
     # This is the sandbox PID namespace's /proc, not the host's. No host home, sockets or env.
     return [*argv, '--remount-ro', '/', '--chdir', work.parent, '--', python,
-            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only']
+            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only',
+            *_value_arguments(value_filename)]
+
+
+def _value_arguments(filename):
+    return ['--value-filename', filename] if filename is not None else []
 
 
 def _safe_log(raw, work):
@@ -429,15 +483,39 @@ def _rejection(code, log):
     return None
 
 
+def _check_timeout(work, gap, tree, attempt):
+    if only_core_imports(gap['imports']):
+        return CHECK_TIMEOUT
+    # The public wall budget includes the transitive Outside closure of the
+    # posted import list, not just the imports written in the candidate.
+    # This guard invocation reads accepted files as text; the complete guards
+    # and the only Lean build still run inside the sandbox.
+    imports = attempt / 'deadline-imports.json'
+    _save_json(imports, gap['imports'])
+    guard = _base(work) / '.github/scripts/outside-guard.mjs'
+    code, stdout, stderr = _exec(
+        [_tool('node'), guard, 'closure', tree, imports, gap['file'], attempt, gap['kind']],
+        'checker deadline import closure', {}, deadline=GIT_LOCAL, cwd=attempt,
+    )
+    if code:
+        _save(attempt / 'import-closure.log', _safe_log(stdout + b'\n' + stderr, work).encode())
+        raise PublishError('could not determine the checker deadline; see import-closure.log')
+    with (attempt / 'outside-imports.txt').open('rb') as lines:
+        outside = sum(1 for line in lines if line.strip())
+    return min(CHECK_TIMEOUT + OUTSIDE_IMPORT_TIMEOUT * outside, MAX_CHECK_TIMEOUT)
+
+
 def verify(work, job, stage):
     """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
     work = Path(work)
     stage = _stage(work, stage, create=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
+    observation = prune_headroom.Observation(work, 'check', 'verify_entry')
     try:
-        bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
+        _require(gap['kind'] != 'refute', 'refute-tagged grant has no authoritative as-written mode binding')
+        bwrap, runtime = _sandbox_runtime(work)
         with (work / 'verifier.lock').open('ab') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -445,25 +523,39 @@ def verify(work, job, stage):
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
             start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
+            observation.sample('staging_complete')
             desk._guard_stop(work)
+            deadline = _check_timeout(work, gap, tree, attempt)
             with tempfile.TemporaryDirectory(prefix='defs.', dir=attempt) as tmp:
                 backing = Path(tmp)
                 _defs_backing(_base(work), backing)
+                observation.sample('before_sandbox')
                 staged = time.monotonic()
                 try:
-                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
+                    command = _sandbox(work, bwrap, runtime, tree, meta, receipt, backing,
+                                       value_filename=job.get('value_filename'))
+                    result = _exec(command, 'isolated checker', {},
+                                   deadline=deadline, output_limit=8192, cwd=attempt, timeout_code=None,
+                                   budget=(work, attempt / 'memory.json'))
+                except CheckResourceFault as exc:
+                    log = _safe_log(exc.stderr, work) + f'\n{exc}\n'
+                    _save(log_path, log.encode())
+                    _save(stage / 'check.log', log.encode())
+                    raise
                 finally:
+                    sandbox_s = round(time.monotonic() - staged, 3)
+                    observation.sample('sandbox_exit')
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
-                        'sandbox_s': round(time.monotonic() - staged, 3),
+                        'wall_limit_s': deadline,
+                        'sandbox_s': sandbox_s,
                     })
         code, output, stderr = result
         log = _safe_log(stderr, work)
         _save(log_path, log.encode())
         _save(stage / 'check.log', log.encode())
         if code is None:
-            raise CheckTimedOut(f'isolated checker exceeded {CHECK_TIMEOUT}s; no verdict, see check.log')
+            raise CheckTimedOut(f'isolated checker exceeded {deadline}s; no verdict, see check.log')
         if code:
             if reason := _rejection(code, log):
                 raise Rejected(reason)
@@ -473,8 +565,10 @@ def verify(work, job, stage):
         _require(ready.get('validation') == 'pinned-build', 'isolated preflight did not identify its validation')
         _require((tree / gap['file']).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
         _save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': ready})
+        observation.sample('verify_return')
         return ready
     except (OSError, PublishError) as exc:
+        observation.sample('verify_error_before_cleanup')
         if not log_path.exists():
             msg = str(exc) if isinstance(exc, PublishError) else 'could not prepare the isolated checker'
             line = (msg + '\n').encode()
@@ -486,6 +580,8 @@ def verify(work, job, stage):
         if isinstance(exc, OSError):
             raise PublishError('could not prepare or preserve isolated verification; see check.log') from None
         raise
+    finally:
+        observation.record()
 
 
 def preflight(work, job, ready, stage):
@@ -493,6 +589,7 @@ def preflight(work, job, ready, stage):
     work = Path(work)
     stage = _stage(work, stage)
     _ready(job, ready)
+    _require(ready['mode'] != 'refute', 'refute-tagged grant has no authoritative as-written mode binding')
     _, attempt = _verified(stage, ready)
     base = _base(work)
     env = _git_env()
@@ -509,10 +606,11 @@ def preflight(work, job, ready, stage):
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
-    # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
+    # race.py --ready checks accepted Git only, with no GitHub credentials.
     label = 'upstream compatibility preflight'
     result = _exec([sys.executable, work.parent / 'race.py', '--receipt', attempt / 'checker-receipt.json',
-                    '--ref', current, '--ready', ready_path], label, env, deadline=45, cwd=work.parent)
+                    '--ref', current, '--ready', ready_path, *_value_arguments(job.get('value_filename'))],
+                   label, env, deadline=45, cwd=work.parent)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
     report = _json(_ok(result, label), label)
@@ -524,6 +622,13 @@ def preflight(work, job, ready, stage):
         raise Settled(f'assigned path already exists on accepted main at {current}')
     _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
+    if (binding := job.get('refute_binding')) is not None:
+        try:
+            observed = desk.upstream.observe_refute(job['receipt'])
+        except ValueError as exc:
+            raise PublishError(str(exc)) from None
+        _require((observed.mode, observed.row_sha) == (binding['mode'], binding['row_sha']),
+                 'authoritative refute row no longer agrees with its frozen binding')
 
 
 def _verified(stage, ready):
@@ -592,8 +697,10 @@ def make_commit(work, job, ready, stage):
 
 
 def _branch(job):
-    gap, _, _ = _candidate(job)
-    return f"{gap}-{job['source_sha'][:16]}"
+    assignment = _gap(job)
+    gap, _, _ = _candidate(job, assignment)
+    value = f"-k{assignment['value']}" if 'value' in assignment else ''
+    return f"{gap}{value}-{job['source_sha'][:16]}"
 
 
 def _ssh_git(work, *args, deadline):

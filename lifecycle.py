@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,12 +12,16 @@ import subprocess
 import time
 
 import desk
+import value_grant
+from brief import receipt_mode
 
 
 MAX_SOURCE = 512 * 1024
 MAX_EVIDENCE = 2048
 MAX_MESSAGE = 4096
 UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
+PUBLICATION_PENDING = ("push_pending", "pr_pending")
+PARKED_PUBLICATION = "Terminal after confirmed fork write; reconcile exact PR before disposition: "
 PUBLICATION_PHASES = ("ready", "push_pending", "pushed", "pr_wait", "pr_pending")
 OPERATIONAL = ("queued", "checking", *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
@@ -34,6 +39,20 @@ CREATE TABLE IF NOT EXISTS lead_job (
     revision INTEGER NOT NULL DEFAULT 0, reason TEXT, evidence TEXT,
     submitted_at REAL, source BLOB, source_sha TEXT, ready TEXT,
     commit_sha TEXT, pr INTEGER, message TEXT)
+"""
+
+VALUE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_value (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease), filename TEXT NOT NULL
+) WITHOUT ROWID
+"""
+
+REFUTE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_refute (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease), mode TEXT NOT NULL CHECK(mode='check'),
+    receipt_sha TEXT NOT NULL, row_sha TEXT NOT NULL, source TEXT NOT NULL,
+    observed_at REAL NOT NULL, pin TEXT NOT NULL, guard_blob TEXT NOT NULL
+) WITHOUT ROWID
 """
 
 TIMING_SCHEMA = """
@@ -223,10 +242,33 @@ def mount_token(work, run):
             return _read_token(directory, run.name, row["cap_hash"])
 
 
-def issue(work, gap, lease, run, base, now=None):
+def bound_refute(db, lease, receipt):
+    """Read the immutable mode for this generation, never infer it from lease terms."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_refute'").fetchone():
+        return None
+    saved = db.execute("SELECT mode,receipt_sha,row_sha FROM lead_refute WHERE lease=?", (lease,)).fetchone()
+    if saved is None:
+        return None
+    desk.require(isinstance(receipt, bytes) and saved["receipt_sha"] == hashlib.sha256(receipt).hexdigest(),
+                 "authoritative mode binding no longer matches the raw receipt")
+    return {"mode": saved["mode"], "row_sha": saved["row_sha"]}
+
+
+def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
     """Bind a prepared, undispatched generation; keep its secret operator-only."""
     desk.require(desk.valid_gap(gap) and desk.uuid_ok(lease), "expected an exact prepared lease identity")
     desk.require(isinstance(base, str) and BASE_SHA.fullmatch(base), "expected a full accepted base SHA")
+    if refute_binding is not None:
+        desk.require(isinstance(refute_binding, desk.upstream.RefuteBinding) and refute_binding.mode == "check"
+                     and SOURCE_SHA.fullmatch(refute_binding.receipt_sha) and SOURCE_SHA.fullmatch(refute_binding.row_sha)
+                     and math.isfinite(refute_binding.observed_at) and refute_binding.observed_at > 0,
+                     "expected an exact authoritative as-written binding")
+        try:
+            guard_blob = desk.upstream._git(work / "proofs", "rev-parse", "--verify",
+                                           f"{base}:.github/scripts/outside-guard.mjs").decode("ascii").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise desk.DeskError("could not identify the accepted guard for the refute binding") from None
+        desk.require(BASE_SHA.fullmatch(guard_blob), "expected an exact accepted guard blob")
     try:
         with _scratch(work, run) as (prepared, _):
             run = str(prepared)
@@ -245,7 +287,14 @@ def issue(work, gap, lease, run, base, now=None):
             """, (lease, gap, _now(now))).fetchone()
         if row is None or lease in retired:
             raise desk.DeskError("expected a live undispatched prepared lease")
-        _posted(row)
+        posted = _posted(row)["gap"]
+        desk.require((posted.get("kind") == "refute") == (refute_binding is not None),
+                     "a refute-tagged grant requires its exact authoritative mode binding")
+        if refute_binding is not None:
+            desk.require(not desk._latched_stop(db), desk._STOPPED)
+            desk.require(isinstance(row["receipt"], bytes)
+                         and hashlib.sha256(row["receipt"]).hexdigest() == refute_binding.receipt_sha,
+                         "mode observation is not for this exact lease receipt")
         db.execute(SCHEMA)
         other_run = db.execute("SELECT 1 FROM lead_job WHERE run=? AND lease!=?", (run, lease)).fetchone()
         desk.require(other_run is None, "prepared run belongs to another lease generation")
@@ -260,6 +309,10 @@ def issue(work, gap, lease, run, base, now=None):
         with _completion_files(work, create=True) as directory:
             if previous is not None and previous["run"] == run:
                 desk.require(previous["base"] == base, "cannot change the accepted base of an existing prepared run")
+                if refute_binding is not None:
+                    desk.require(bound_refute(db, lease, row["receipt"]) ==
+                                 {"mode": refute_binding.mode, "row_sha": refute_binding.row_sha},
+                                 "reprepare the run for the exact authoritative binding")
                 return _read_token(directory, prepared.name, previous["cap_hash"])
             capability = secrets.token_urlsafe(32)
             _write_token(directory, prepared.name, capability)
@@ -267,6 +320,13 @@ def issue(work, gap, lease, run, base, now=None):
                 INSERT INTO lead_job(lease,cap_hash,run,base,phase) VALUES(?,?,?,?,'working')
                 ON CONFLICT(lease) DO UPDATE SET cap_hash=excluded.cap_hash,run=excluded.run,base=excluded.base
                 """, (lease, _cap_hash(capability), run, base))
+            if refute_binding is not None:
+                db.execute(REFUTE_SCHEMA)
+                db.execute("""INSERT OR REPLACE INTO lead_refute
+                              (lease,mode,receipt_sha,row_sha,source,observed_at,pin,guard_blob)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (lease, refute_binding.mode, refute_binding.receipt_sha, refute_binding.row_sha,
+                            f"{desk.upstream.REFUTE_ROW_URL}?gap={gap}", refute_binding.observed_at, base, guard_blob))
     if previous_run is not None:
         # Once the replacement is committed this name has no binding. Old
         # secrets are unusable even if a crash interrupts removal.
@@ -319,6 +379,29 @@ def inspect(work, capability, now=None):
         return _status(_known(db, cap_hash), _now(now))
 
 
+def publication_parked(phase, message):
+    return phase == "pr_wait" and isinstance(message, str) and message.startswith(PARKED_PUBLICATION)
+
+
+def _publication_status(row, active, confirmed_pr):
+    phase = row["phase"]
+    if confirmed_pr is not None:
+        return "pr_confirmed"
+    if phase in PUBLICATION_PENDING:
+        return "remote_effect_unconfirmed"
+    if publication_parked(phase, row["message"]):
+        return "parked"
+    if row["ready"] is None:
+        return None
+    if not active:
+        return "inactive_without_confirmed_pr"
+    if phase == "blocked":
+        return "blocked"
+    if phase in PUBLICATION_PHASES:
+        return "in_progress"
+    return None
+
+
 def inventory(work, now=None):
     """List recent redacted runs and the lifecycle timings recorded by Main."""
     with _reader(work) as db:
@@ -336,8 +419,21 @@ def inventory(work, now=None):
         for row in rows:
             status = _status(row, now)
             active = not status["stale"] and status["release"] is None
-            result.append({"run": row["run"], **status, "timings_s": _timings(row, now, active, tracked)})
+            confirmed_pr = row["pr"] if row["phase"] == "submitted" else None
+            result.append({
+                "run": row["run"], **status, "timings_s": _timings(row, now, active, tracked),
+                "local_check_pass_recorded": row["ready"] is not None,
+                "confirmed_pr": confirmed_pr,
+                "publication": _publication_status(row, active, confirmed_pr),
+            })
         return result
+
+
+def _resource_blocked(row):
+    # Historical rows have the trusted runner's typed resource diagnostic,
+    # not a separate phase. Never reopen or release a publication reservation.
+    return (row["phase"] == "blocked" and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
+            and row["message"] == "isolated checker exhausted its memory budget; no verdict, see check.log")
 
 
 def finish(work, capability, reason, evidence, now=None):
@@ -355,7 +451,8 @@ def finish(work, capability, reason, evidence, now=None):
                          "different release decision already accepted")
             return _status(row, now)
         desk.require(_live(row, now, _authorization(work)), "completion lease is not live and dispatched")
-        desk.require(row["phase"] in LEAD_PHASES, "completion is not accepting a lead release")
+        desk.require(row["phase"] in LEAD_PHASES or _resource_blocked(row),
+                     "completion is not accepting a lead release")
         # _queue_release looks up by gap. The exact, live generation was
         # verified above in this same write transaction, so it cannot rebind.
         desk._queue_release(db, row["gap"], reason, None, now)
@@ -364,17 +461,32 @@ def finish(work, capability, reason, evidence, now=None):
         return _status(_known(db, cap_hash), now)
 
 
-def _candidate_row(work, db, cap_hash, digest, now):
+def _value_candidate(db, lease):
+    return db.execute("SELECT filename FROM lead_value WHERE lease=?", (lease,)).fetchone()
+
+
+def _candidate_row(work, db, cap_hash, filename, digest, now):
     row = _known(db, cap_hash)
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
     gap = receipt["gap"]
-    desk.require(gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
+    kind = receipt_mode(gap)
+    if kind == "refute":
+        binding = bound_refute(db, row["lease"], row["receipt"])
+        desk.require(binding is not None, "refute-tagged receipt has no authoritative mode binding")
+        kind = binding["mode"]
+    desk.require(kind in ("check", "value") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
-                 "candidate submission is only for ordinary check/refute grants")
+                 "candidate submission requires a non-search check, refute or value grant")
+    value = kind == "value"
+    if value:
+        value_grant.instantiate(gap, filename)
     accepted = row["source_sha"] == digest and row["phase"] != "release"
+    if accepted and value:
+        saved = _value_candidate(db, row["lease"])
+        accepted = saved is not None and saved["filename"] == filename
     desk.require(accepted or row["phase"] in LEAD_PHASES, "completion is not accepting a new candidate revision")
-    return row, accepted
+    return row, accepted, value
 
 
 def _snapshot(work, run, filename):
@@ -400,7 +512,7 @@ def submit(work, capability, filename, sha256, now=None):
     digest = sha256.lower()
     with _reader(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted, _ = _candidate_row(work, db, cap_hash, filename, digest, current)
         if accepted:
             return _status(row, current)
     # No write transaction across filesystem reads. Recheck capability,
@@ -409,8 +521,14 @@ def submit(work, capability, filename, sha256, now=None):
     desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
     with desk._local_writer(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted, value = _candidate_row(work, db, cap_hash, filename, digest, current)
         if not accepted:
+            if value:
+                db.execute(VALUE_SCHEMA)
+                db.execute("""
+                    INSERT INTO lead_value(lease,filename) VALUES(?,?)
+                    ON CONFLICT(lease) DO UPDATE SET filename=excluded.filename
+                    """, (row["lease"], filename))
             db.execute("""
                 UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
                     ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?
@@ -446,15 +564,15 @@ def retry_check(work, run, revision, now=None, *, pin=None):
                      "expected a live dispatched run without a release decision")
         desk.require(row["phase"] == "blocked" and row["revision"] == revision,
                      "expected the exact blocked revision")
-        # A pre-push compatibility block can discard old readiness only by
-        # starting a new isolated check. Never discard a remote reservation.
+        # A forward retry always runs a fresh isolated check, before or after
+        # old readiness. Never discard a remote reservation.
         desk.require(row["commit_sha"] is None and row["pr"] is None,
                      "publication state exists; reconcile it without retrying the checker")
         if pin is None:
             desk.require(row["ready"] is None, "publication state exists; recheck on an accepted pin")
         else:
-            desk.require(row["base"] == previous and row["ready"] is not None and not desk._latched_stop(db),
-                         "expected a locally checked, pre-push block without STOP")
+            desk.require(row["base"] == previous and not desk._latched_stop(db),
+                         "expected the unchanged pre-push block without STOP")
         desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
                                    (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
         source = db.execute("SELECT source FROM lead_job WHERE lease=?", (row["lease"],)).fetchone()[0]
@@ -462,6 +580,35 @@ def retry_check(work, run, revision, now=None, *, pin=None):
                      "frozen candidate bytes are missing or do not match their digest")
         db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL,
                       base=?,ready=NULL WHERE lease=?""", (now, pin or row["base"], row["lease"]))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
+
+
+def reopen_resource_fault(work, run, revision, filename, digest, now=None):
+    """Let the live lead submit changed bytes after the exact pre-publication OOM."""
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
+                 and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
+    desk.require(isinstance(digest, str) and SOURCE_SHA.fullmatch(digest), "expected a candidate SHA-256")
+    digest = digest.lower()
+    desk._guard_stop(work)
+    source = _snapshot(work, run, filename)
+    desk.require(hashlib.sha256(source).hexdigest() == digest, "replacement bytes do not match their digest")
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute(SELECT_JOB + " WHERE j.run=?", (str(run),)).fetchone()
+               if _has_table(db) else None)
+        desk.require(row is not None and _live_worker(row, now, _authorization(work)),
+                     "expected a live dispatched run without a release decision")
+        desk.require(not desk._latched_stop(db), desk._STOPPED)
+        desk.require(row["phase"] == "blocked" and row["revision"] == revision,
+                     "expected the exact blocked revision")
+        desk.require(_resource_blocked(row), "expected a pre-publication trusted checker memory fault")
+        desk.require(row["source_sha"] is not None and row["source_sha"] != digest,
+                     "expected changed candidate bytes; do not replay the blocked revision")
+        desk.require(not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
+                                   (row["lease"],)).fetchone(), "reconcile the same-generation desk request first")
+        db.execute("UPDATE lead_job SET phase='repair' WHERE lease=?", (row["lease"],))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
@@ -479,13 +626,48 @@ def jobs(work, now=None):
                           + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
                             " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
         result = []
+        has_values = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_value'").fetchone() is not None
+        has_refutes = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_refute'").fetchone() is not None
         for row in rows:
             if _live_worker(row, now, retired):
                 job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
                                                  "reason", "evidence", "submitted_at", "source", "source_sha",
                                                  "commit_sha", "pr", "message")}
                 job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
+                if has_values:
+                    saved = _value_candidate(db, row["lease"])
+                    if saved is not None:
+                        job["value_filename"] = saved["filename"]
+                if has_refutes and (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
+                    job["refute_binding"] = binding
                 result.append(job)
+        return result
+
+
+def prior_publications(work, job):
+    """Find closed generations with confirmed publication of this exact candidate."""
+    with _reader(work) as db:
+        if not _has_table(db):
+            return []
+        rows = db.execute("""
+            SELECT l.id AS lease,l.gap,l.receipt,j.base,j.submitted_at,j.ready,j.commit_sha,j.pr
+            FROM lease l JOIN lead_job j ON j.lease=l.id
+            WHERE l.gap=? AND l.id!=? AND l.closed IS NOT NULL
+              AND j.phase='submitted' AND j.commit_sha IS NOT NULL AND j.pr IS NOT NULL
+              AND j.source_sha=? AND j.source=?""", (job["gap"], job["lease"], job["source_sha"], job["source"]))
+        result = []
+        for row in rows:
+            ready = json.loads(row["ready"])
+            if (ready["path"], ready["git_blob"]) != (job["ready"]["path"], job["ready"]["git_blob"]):
+                continue
+            old = {**dict(row), "ready": ready, "source": job["source"], "source_sha": job["source_sha"]}
+            if job.get("value_filename") is not None:
+                saved = _value_candidate(db, row["lease"])
+                desk.require(saved is not None, "missing historical value publication binding")
+                old["value_filename"] = saved["filename"]
+            if (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
+                old["refute_binding"] = binding
+            result.append(old)
         return result
 
 
@@ -547,6 +729,13 @@ def submitted(work, job, number, now=None):
 def settled_before_push(work, job, evidence, now=None):
     """Return an untouched publication after an exact accepted path or confirmed desk not_open."""
     if job["phase"] not in ("checking", "ready"):
+        return False
+    return _release_before_push(work, job, "other", evidence, now)
+
+
+def duplicate_before_push(work, job, evidence, now=None):
+    """Return an untouched reoffer; an earlier PR never submits this generation."""
+    if job["phase"] != "ready":
         return False
     return _release_before_push(work, job, "other", evidence, now)
 

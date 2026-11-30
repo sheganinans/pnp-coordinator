@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -83,11 +84,30 @@ def fence(text, language=""):
     return ticks + language + "\n" + text + ("" if text.endswith("\n") else "\n") + ticks
 
 
-def receipt_fields(path):
-    return _receipt_fields(json.loads(path.read_bytes()))
+def receipt_mode(gap):
+    """Translate the desk's ordinary receipt label, not lease terms or theorem polarity."""
+    kind = gap.get("kind", "check")
+    return "check" if kind == "prove" else kind
 
 
-def _receipt_fields(receipt):
+def receipt_fields(path, *, value_filename=None, confirm_refute=False):
+    raw = path.read_bytes()
+    receipt = json.loads(raw)
+    gap, secret = _receipt_fields(receipt, value_filename=value_filename)
+    return (_as_written(raw, gap) if confirm_refute else gap), secret
+
+
+def _as_written(raw, gap):
+    if gap.get("kind") != "refute":
+        return gap
+    from _upstream_controls import observe_refute
+
+    if observe_refute(raw).mode != "check":
+        raise BriefError("authoritative refute mode conflicts with the as-written rule")
+    return {**gap, "kind": "check", "reductions": False}
+
+
+def _receipt_fields(receipt, *, value_filename=None):
     if not isinstance(receipt, dict) or not isinstance(receipt.get("lease"), dict):
         raise BriefError("expected a private {gap, lease} receipt")
     secret = receipt["lease"].get("id")
@@ -96,6 +116,20 @@ def _receipt_fields(receipt):
         raise BriefError("missing lease ID or gap in receipt")
     if not isinstance(gap.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", gap["id"]):
         raise BriefError("invalid gap ID")
+    if gap.get("kind") == "value":
+        import value_grant
+
+        if receipt.get("shard") is not None or receipt.get("shards") is not None or gap.get("shard_spec"):
+            raise BriefError("value grants do not support search shards")
+        try:
+            value_grant.validate(gap)
+            if value_filename is not None:
+                gap = value_grant.instantiate(gap, value_filename)
+        except ValueError as exc:
+            raise BriefError(str(exc)) from None
+        return gap, secret
+    if value_filename is not None:
+        raise BriefError("candidate value basename requires a value receipt")
     module = gap.get("module")
     if not isinstance(module, str) or not re.fullmatch(r"PEqualNP\.Outside\." + STEM, module):
         raise BriefError("missing or invalid posted theorem module")
@@ -103,9 +137,11 @@ def _receipt_fields(receipt):
         raise BriefError("posted module and canonical filename do not agree")
     if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
         raise BriefError("gap ID does not match its theorem")
-    kind = gap.get("kind", "check")
+    kind = receipt_mode(gap)
     if kind not in ("check", "refute"):
         raise BriefError("unrecognized checker mode")
+    if gap.get("kind") == "prove":
+        gap = {**gap, "kind": kind}
     shard, count = receipt.get("shard"), receipt.get("shards")
     if shard is not None or count is not None or gap.get("shard_spec"):
         if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):
@@ -124,8 +160,9 @@ def _receipt_fields(receipt):
 
 def only_core_imports(imports):
     """Outside files are not needed in the working tree for these imports."""
-    return all(name in ("Mathlib", "PEqualNP.Defs") or name.startswith(("Mathlib.", "PEqualNP.Defs."))
-               for name in imports)
+    # LinkN2 is a base-library module; the upstream guard refuses base -> Outside imports.
+    return all(name in ("Mathlib", "PEqualNP.Defs", "PEqualNP.Library.LRAT.LinkN2")
+               or name.startswith(("Mathlib.", "PEqualNP.Defs.")) for name in imports)
 
 
 @dataclass
@@ -206,8 +243,14 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                  "cannot resolve --ref to a local commit in --checkout").decode("ascii").strip()
     tree = run(["ls-tree", "-rz", "--full-tree", commit, "--", OUTSIDE],
                "cannot read pinned proof tree locally")
-    posted = " ".join(gap["statement"].split())
-    already_present = False
+    if gap.get("kind") == "value":
+        import value_grant
+
+        already_present = value_grant.accepted_path(gap, checkout, commit, env=env) is not None
+        posted = " ".join(gap["template"].split())
+    else:
+        already_present = False
+        posted = " ".join(gap["statement"].split())
     examples = []
     note_blobs = {}
     # Reviewed replay semantics can depend on definitions outside the corpus.
@@ -234,7 +277,7 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                 mode, kind, oid = meta.split()
                 if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
                     note_blobs[path] = oid.decode("ascii")
-                if path == gap["file"]:
+                if path == gap.get("file"):
                     already_present = True
                     continue
                 if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
@@ -277,33 +320,41 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
 
 
 def leads(examples, statement):
+    if not examples:
+        return []
     wanted = terms(statement)
     numbers = set(re.findall(r"\b\d+\b", statement))
     family = family_signature(statement)
-    freq = Counter(term for item in examples for term in item.terms)
-    weights = {term: 1 + math.log((1 + len(examples)) / (1 + n)) for term, n in freq.items()}
-    unseen = 1 + math.log(1 + len(examples))
+    count = len(examples)
+    average_length = sum(len(item.terms) for item in examples) / count or 1.0
+    freq = Counter(term for item in examples for term in item.terms if term in wanted)
+    idf = {term: math.log((count + 1) / (n + 0.5)) for term, n in freq.items()}
+    k1, b = 1.2, 0.75
 
-    def weight(names):
-        return math.fsum(weights.get(t, unseen) for t in sorted(names))
+    def candidates():
+        for item in examples:
+            shared = wanted & item.terms
+            same_family = family is not None and item.family == family
+            if not (item.same_text or same_family or shared - COMMON):
+                continue
+            # The declaration index uses unique identifiers, so term frequency is binary.
+            norm = k1 * (1 - b + b * len(item.terms) / average_length)
+            score = math.fsum(idf[term] for term in shared) * (k1 + 1) / (1 + norm)
+            numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
+            key = (not item.same_text, -score, not same_family, -numeric, item.path, item.line)
+            yield key, item, same_family, shared
 
-    rows = []
-    for item in examples:
-        shared = wanted & item.terms
-        same_family = family is not None and item.family == family
-        if not (item.same_text or same_family or shared - COMMON or len(shared) >= 2):
-            continue
-        overlap = weight(shared) / max(1, weight(wanted | item.terms))
-        numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
-        reasons = sorted(shared, key=lambda t: (-weights[t], t))[:5]
+    result = []
+    for _, item, same_family, shared in heapq.nsmallest(5, candidates(), key=lambda row: row[0]):
         if item.same_text:
-            tier, why = 0, "same whitespace-normalized statement text"
+            why = "same whitespace-normalized statement text"
         elif same_family:
-            tier, why = 1, "same declaration shape with different numeric parameters"
+            why = "same declaration shape with different numeric parameters"
         else:
-            tier, why = 2, "shared names: " + ", ".join(reasons)
-        rows.append((tier, -overlap, -numeric, item.path, item.line, clip(why, 160)))
-    return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
+            reasons = sorted(shared, key=lambda term: (-idf[term], term))[:5]
+            why = "shared names: " + ", ".join(reasons)
+        result.append(f"- `{item.path}:{item.line}` — {clip(why, 160)}")
+    return result
 
 
 @dataclass(frozen=True)
@@ -313,7 +364,7 @@ class _FrontierNote:
     anchors: tuple[tuple[str, str, str], ...]
 
 
-def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
+def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic, root=None):
     # The frontier writer imports this module. Neither that import nor the
     # journal is needed to validate the receipt or build a proof.
     from contextlib import closing
@@ -326,7 +377,7 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
     newer = ("EXISTS (SELECT 1 FROM proof_card newer WHERE newer.gap=c.gap "
              "AND newer.method=c.method AND newer.note>c.note)")
     try:
-        path = DEFAULT / "frontier.sqlite3"
+        path = (DEFAULT if root is None else root) / "frontier.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.execute("BEGIN")
             has_cards = db.execute(
@@ -384,12 +435,12 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
     return selected, auto, pin
 
 
-def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
-    section = ["## Reviewed Frontier at preparation"]
-    if pin is None:
-        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
-    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
-                   "These notes are advisory; recheck their applicability and limits.")
+def _allows_automatic_cards(gap):
+    return (gap.get("kind", "check") == "check" and "search_assignment" not in gap
+            and only_core_imports(gap["imports"]))
+
+
+def _compatible_cards(checkout, commit, ids, notes, blobs, limit):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
     deadline = monotonic() + 0.75
@@ -418,8 +469,19 @@ def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit)
                 if len(selected) == limit:
                     break
         except (OSError, subprocess.TimeoutExpired):
-            section.append("Optional model comparison unavailable; no unchecked note was added.")
-            break
+            return selected, False
+    return selected, True
+
+
+def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
+    section = ["## Reviewed Frontier at preparation"]
+    if pin is None:
+        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
+    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
+                   "These notes are advisory; recheck their applicability and limits.")
+    selected, complete = _compatible_cards(checkout, commit, ids, notes, blobs, limit)
+    if not complete:
+        section.append("Optional model comparison unavailable; no unchecked note was added.")
     if selected:
         section.extend(_frontier_section(selected, notes, blobs)[1:])
     else:
@@ -448,20 +510,57 @@ def _frontier_section(ids, notes, blobs):
     return sections
 
 
+def _value_target(gap, commit, statement_sha, *, present):
+    basename_form = gap["file_form"].rsplit("/", 1)[1]
+    module_form = "PEqualNP.Outside." + basename_form.removesuffix(".lean")
+    sections = [
+        f"Canonical file form: `{gap['file_form']}` (no file assigned until k is chosen).",
+        f"Module and theorem form: `{module_form}`.",
+        "## Posted template (verbatim)",
+        fence(gap["template"], "lean"),
+        "Template SHA-256 (UTF-8): `" + statement_sha + "`.",
+        f"Replace all {gap['value_holes']} occurrences of `@@VALUE@@` with the same plain decimal k "
+        f"from 0 through {gap['value_max']} inclusive (no leading zero except `0`). "
+        "Do not otherwise change the statement. The upstream goal is the least k for which the "
+        "statement holds. The range is only a bound, not evidence of optimality; a proof at one k "
+        "does not rule out smaller values.",
+    ]
+    if not present:
+        sections.extend([
+            "## Value proof and submission",
+            f"Replace `<k>` in `{basename_form}` by the same numeral. Put the complete Lean proof "
+            f"in that file in scratch, with helpers inside `namespace {module_form}` … `end {module_form}` "
+            f"after substitution, and put the fully qualified `theorem {module_form}` last at top level.",
+            f"For a diagnostic, copy that candidate to its canonical path under the assigned `tree/` "
+            f"at `{commit}`. Use the handoff's `proof.sh` with `PNP_TREE=\"$RUN/tree\"` and `build +MODULE`, "
+            "replacing `MODULE` with the derived module. This is not submission verification.",
+            "Call the scoped `submit` with `filename` equal to the canonical scratch basename (no directories) "
+            "and `sha256` equal to the hash of that file's exact bytes. Submit one file, not a set of alternatives.",
+        ])
+    for key, label in (("value_max_why", "Posted bound rationale"), ("size_in_words", "Posted size convention"),
+                       ("unlocks", "Posted motivation")):
+        if text := gap.get(key):
+            text = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False, sort_keys=True)
+            sections.append(label + " (advisory):\n" + fence(clip(text, 900)))
+    return sections
+
+
 def brief(args):
     # The sandboxed checker imports receipt_fields, not the renderer.
     import pair_promise
 
-    receipt = json.loads(args.receipt.read_bytes())
+    raw = args.receipt.read_bytes()
+    receipt = json.loads(raw)
     gap, secret = _receipt_fields(receipt)
+    gap = _as_written(raw, gap)
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
-    statement = gap["statement"]
-    note_ids = tuple(dict.fromkeys(args.frontier_note))
+    is_value = gap.get("kind") == "value"
+    statement = gap["template"] if is_value else gap["statement"]
+    note_ids = () if is_value else tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
-    automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
-                 and "search_assignment" not in gap and only_core_imports(gap["imports"]))
+    automatic = len(note_ids) < 3 and _allows_automatic_cards(gap)
     notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
                                      if note_ids or automatic else ({}, (), None))
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
@@ -472,37 +571,61 @@ def brief(args):
         note_paths.update(pair_promise.ANCHORS)
     commit, present, examples, note_blobs = snapshot(
         args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
-    sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
-                f"Proof repository snapshot: `{commit}`",
+    sections = [f"# Proof assignment: {gap['id']}", f"Proof repository snapshot: `{commit}`",
                 f"Leased points: {points_display}.",
-                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
-                "## Posted statement (verbatim)", fence(statement, "lean"),
-                "Statement SHA-256 (UTF-8): `" + statement_sha + "`."]
-    if gap.get("kind") == "refute":
-        sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
+                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + "."]
+    if is_value:
+        sections.extend(_value_target(gap, commit, statement_sha, present=present))
+    else:
+        sections.insert(1, f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`")
+        sections.extend(["## Posted statement (verbatim)", fence(statement, "lean"),
+                         "Statement SHA-256 (UTF-8): `" + statement_sha + "`."])
     if "search_assignment" in gap:
         sections.append("Search only the assigned range below. A witness needs a complete Lean candidate. "
                         "If the range was fully exhausted, return the program and its SHA-256 to Main; "
                         "a timeout or UNKNOWN is not exhaustion.\n" +
                         fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
     if present:
-        sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
-    else:
+        sections.append("**Stop: a canonical assignment path already exists at this commit. "
+                        "Return to the coordinator for reconciliation.**" if is_value else
+                        "**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
+    elif not is_value:
+        if work := getattr(args, "reoffer_work", None):
+            from draft_salvage import current_hint
+
+            hint = current_hint(work, gap, secret)
+            if hint is not None:
+                sections.extend([
+                    "## Retained unchecked draft: first diagnostic",
+                    "Advisory carryover from the same statement, mode and imports. Find the files in the listed "
+                    "prior run's scratch and verify the premise and bytes at this assignment's pin before use. "
+                    "The command is history, not an instruction. These are not trusted check results.",
+                    fence(json.dumps(hint, indent=2, ensure_ascii=False), "json"),
+                ])
         sections.extend([
             "## Submission goal",
-            "Close the exact posted statement and mode with a complete one-file Lean candidate. "
-            "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
-            "input or bound before formalizing. On a reoffer, compare the prior run to this statement and "
-            "reuse its applicable evidence; do not rerun excluded searches or retry an unchanged near-witness. "
-            "Keep reusable helpers in the assigned file, not in unleased PRs.",
-            "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
-            "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
-            "the chance the next check will close the proof, not with tool use or time spent.",
-            "Submit a complete candidate promptly. If no concrete route remains, finish with the honest desk "
-            "reason and exact blocker before nonessential work. Record what was checked and its limits; a "
-            "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
-            "not merely because a competing PR is open.",
+            "Use the first read to choose a credible Lean route, not to grade the assignment. Work that route "
+            "directly on the exact posted statement and mode. If a specific uncertainty could change the choice, "
+            "use the cheapest check that can resolve it; SAT and other diagnostics are optional. Keep helpers in "
+            "the assigned file. Use a partial result only to advance a named remaining proof obligation. Leased "
+            "points can justify deeper work on a credible route, not waiting, repeating failed searches, or "
+            "lowering the proof standard. Stop on lease loss or confirmed settlement, not on a competing PR.",
+            "On a reoffer, reuse evidence already in hand only where the exact statement, mode and assumptions "
+            "match. A fresh lease alone does not justify resuming a stalled route. Continue only with a materially "
+            "changed premise or a distinct, feasible next step. Do not rerun old exploratory code by default or "
+            "wait for missing history. If no viable route remains, close out promptly. Submit a complete matching "
+            "candidate through the normal pinned check.",
         ])
+        if gap.get("kind", "check") == "check" and "search_assignment" not in gap:
+            module = gap["module"]
+            sections.append(f"Put helpers inside `namespace {module}` … `end {module}`. "
+                            f"After closing it, put `theorem {module}` last at top level.")
+    if (not present and not is_value and receipt_mode(receipt["gap"]) == "check"
+            and "search_assignment" not in gap and only_core_imports(gap["imports"])
+            and "PEqualNP.MetaComplexity.HasCircuitSize" in statement):
+        from table_orbit import brief_advice
+
+        sections.extend(brief_advice(args.checkout, commit, statement, declaration=_declaration))
     if args.evidence:
         with args.evidence.open("rb") as src:
             data = src.read(65537)
@@ -515,18 +638,14 @@ def brief(args):
     if automatic:
         sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
                                                     notes, note_blobs, min(2, 3 - len(note_ids))))
-    sections.extend(["## Nearby proofs to inspect",
-                     "Start with the closest applicable proof at this pin, if any. Matches are leads, not equivalences.",
+    sections.extend(["## Optional nearby proof leads",
+                     "Up to five leads at the accepted pin, exact text first. Inspect only those that could remove a blocker.",
                      "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
-                     "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
-                     "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
-                     "If a pinned accepted helper matches, you may port its necessary implementation into the "
-                     "assigned file's helper namespace; independent reimplementation is not required. Attribute the "
-                     "source commit and path, retain applicable notices, and identify adaptations in checker-safe "
-                     "comments. Use only the posted dependency list and check the exact posted theorem.",
-                     f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
-                     f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
-                     f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
+                     "Before reuse, check the hypotheses and exact theorem. You may port a matching helper into "
+                     "the assigned namespace using only posted dependencies; credit its commit and path, keep "
+                     "applicable notices, and note adaptations in checker-safe comments.",
+                     f"`Outside` may be sparse. Use `git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside` "
+                     f"or `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
                      ])
     sections.append("## Desk notes (advisory, not additional hypotheses)")
     for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:
@@ -539,16 +658,11 @@ def brief(args):
     if not present:
         sections.extend([
             "## Optional delegation",
-            ("On hard/open work, consider an independent specialist when it could close the proof. "
+            ("For hard/open work, consider a specialist for an independent check that could close the proof. "
              if gap.get("level") in ("hard", "open") else "") +
-            "Delegate a question only if its answer could change your next move: verify one transfer premise, "
-            "find a witness meeting a bound, or rule out a specific route. Give the exact hypotheses, mode, pin, "
-            "writable scratch and stop condition; ask for evidence and what it establishes. "
-            "Keep tightly coupled work with the lead. Do not pass completion tools.",
-            "## Optional frontier lookup",
-            f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
-            "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
-            "Pass relevant excerpts and their limits to specialists, not the tool.",
+            "Delegate only to resolve a specific blocker. Give the exact hypotheses, mode, pin, scratch and stop "
+            "condition. Share relevant checked evidence and its limits. Integrate results yourself; keep tightly "
+            "coupled work and the completion tool with you.",
         ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
         solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
@@ -575,7 +689,7 @@ def brief(args):
             ])
         sections.extend([
             "## Optional local search tools",
-            "Use search only when it can resolve a specific blocker on a viable proof route; it is not a required step.",
+            "Use a solver only when its result could change a concrete proof decision.",
             "Leads and specialists may use these shared tools from scratch without asking Main. "
             "Pass the relevant path and scratch limits to any specialist who needs them. "
             "Do not modify these installations or wait for a missing tool.",
@@ -592,13 +706,39 @@ def brief(args):
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
+            "## Lean diagnostics",
+            "Coordinate with specialists: run at most one heavy local Lean diagnostic at a time for this grant. "
+            "Prefer the smallest check that can change the proof route. Once the lifecycle checker takes a "
+            "frozen candidate, retain diagnostic logs and stop overlapping worker-owned builds for this grant. "
+            "Do not rebuild those bytes or start a heavy alternate for this grant while the frozen check is "
+            "pending. Leave the lifecycle checker running; reason or inspect sources instead.",
         ])
     sections.extend(["## Return condition",
-                     "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
-                     "tool supplied in the launch when available. Without it, use the pinned diagnostic command "
-                     "from the handoff, record the evidence in `work.md`, and return the complete candidate and "
-                     "actual check result, or the exact blocker and bounds, to Main. "
-                     "A diagnostic build is not checker acceptance. No raw desk or GitHub actions."])
+                     "Submit a complete eligible candidate promptly with the exact-run completion tool. Own routine "
+                     "repairs; local preflight is not upstream acceptance. Never pass the tool to a specialist. "
+                     "Without it, return the candidate and actual check result, or the supported unresolved reason "
+                     "and blocker, to Main. No raw desk or GitHub actions.",
+                     "Follow pinned `CONTRIBUTING.md`. Use the least work that solves the task: go direct or reuse "
+                     "sufficient evidence. Rewrite for a concrete saving in whole-check time or memory. Substitute "
+                     "a short diagnostic of the same bottleneck for a likely stalled run only if cheaper and "
+                     "decision-changing. A small pass is not a full verdict. Skip default profiling and duplicate builds.",
+                     "If a route stalls, continue only with a specific, feasible step that could clear the blocker or "
+                     "change the disposition. Otherwise call `finish` promptly with the supported reason and evidence "
+                     "already in hand. Use `out_of_time` when time rules out a viable next step, not merely because "
+                     "a probe timed out. `statement_seems_false` needs affirmative evidence against the exact claim; "
+                     "`UNKNOWN` and an incomplete exclusion are not enough. Do not add a probe, wait for approval, "
+                     "or hand off the stalled proof. Stop on lease loss or confirmed settlement. Retain checked "
+                     "components and the first unclosed obligation in `work.md`; draft salvage is optional and only "
+                     "for artifacts already in hand."])
+    if getattr(args, "reoffer_work", None) and not present and "search_assignment" not in gap:
+        sections.append(
+            "For unresolved ordinary work, flag an already-retained complete unchecked draft in `work.md` only "
+            "if its diagnostic log and a successful component log for an incorporated part already exist in scratch. "
+            "Use one `Draft salvage: ` line in the first 8 KiB with JSON: `candidate`, `candidate_sha256`, `log`, "
+            "`log_sha256`, `component_log`, `component_log_sha256`, `verdict` (`diagnostic-passed`, "
+            "`diagnostic-failed`, `interrupted`, or `no-verdict`), `last_command`, `checked_components`, and "
+            "`next_check`. Use scratch basenames, exact SHA-256 digests, and short credential-free text. "
+            "Do not start another build to qualify or delay finishing or submitting.")
     result = "\n\n".join(sections) + "\n"
     if secret in result or UUID.search(result):
         raise BriefError("selected material contains a private identifier; no brief emitted")
@@ -613,6 +753,7 @@ def main():
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
     parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
+    parser.add_argument("--reoffer-work", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
     add_frontier_note_argument(parser)
     try:

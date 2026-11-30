@@ -7,14 +7,20 @@ import subprocess
 
 from brief import digest, receipt_fields
 from check import BASE, ROOT, git
+import value_grant
 
 SHA = re.compile(r'[0-9a-f]{40}')
 
 def preflight(args):
-    gap, _ = receipt_fields(args.receipt)
-    path, mode = gap['file'], gap.get('kind', 'check')
+    filename = getattr(args, 'value_filename', None)
+    gap, _ = receipt_fields(args.receipt, value_filename=filename, confirm_refute=True)
+    mode = gap.get('kind', 'check')
+    value = mode == 'value' or filename is not None
+    if mode == 'value' and args.ready is not None:
+        raise ValueError('value readiness requires its canonical candidate basename')
+    path = gap['file_form'] if mode == 'value' else gap['file']
     if args.cut is not None:
-        if mode != 'check' or gap.get('reductions') is not True:
+        if value or mode != 'check' or gap.get('reductions') is not True:
             raise ValueError('receipt does not authorize a reduction')
         path = path.replace('/L_', '/R_').removesuffix('.lean') + f'_{args.cut}.lean'
         mode = 'reduce'
@@ -24,8 +30,14 @@ def preflight(args):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode != 0:
         raise ValueError('expected an exact commit on fetched upstream/main')
-    present = bool(git(BASE, 'ls-tree', '-z', ref, '--', path))
+    settled = (value_grant.accepted_path(gap, BASE, ref) if value else
+               path if git(BASE, 'ls-tree', '-z', ref, '--', path) else None)
+    if mode == 'value' and settled is not None:
+        path = settled
+    present = settled is not None
     report = {'gap': gap['id'], 'path': path, 'upstream': ref, 'present': present}
+    if settled is not None and settled != path:
+        report['settled_path'] = settled
     if present:
         return report
     if args.ready:
@@ -48,6 +60,7 @@ def main():
     parser.add_argument('--ref', required=True, help='exact fetched upstream SHA from proof.sh fetch')
     parser.add_argument('--ready', type=Path, help='check the exact readiness record against accepted Git')
     parser.add_argument('--cut', type=int, choices=range(1, 1000), metavar='1..999')
+    parser.add_argument('--value-filename', help='canonical basename selected for a value receipt')
     args = parser.parse_args()
     try:
         print(json.dumps(preflight(args), indent=2))
