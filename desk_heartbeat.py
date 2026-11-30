@@ -140,5 +140,5 @@ def record_read(db, row, reply, handle, sent, received, spacing, beat_timeout):
 
 def open_step(reply, gap, sent, received):
     body = _fresh_read(reply, sent, received)
-    return (body is not None and body.get('gap') == gap and body.get('state') == 'open'
+    return (body is not None and body.get('gap') == gap and body.get('state') in ('open', 'leased')
             and body.get('withdrawn', False) is False and _retry_floor(reply, body, received) == received)

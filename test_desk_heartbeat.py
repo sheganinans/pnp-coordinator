@@ -58,7 +58,7 @@ class BeatRecovery(unittest.TestCase):
                                 'live': True, 'expires_at': self.grant['lease']['expires_at']} | overrides)
 
     def step(self):
-        return self.read_reply({'gap': self.gap, 'state': 'open'})
+        return self.read_reply({'gap': self.gap, 'state': 'leased'})
 
     def recover(self, original, transport):
         with desk.writer(self.work) as db:
@@ -155,7 +155,8 @@ class BeatRecovery(unittest.TestCase):
                 self.assertEqual(desk.status(self.work, self.now)['fenced_beats'], [original])
 
     def test_recheck_after_read_respects_stop_release_expiry_reoffer_and_staleness(self):
-        for variant in ('stop', 'release_during_step_read', 'local_expiry', 'reoffer', 'stale', 'withdrawal'):
+        denied = ('withdrawal', 'pr_open', 'unknown_step', 'wrong_step', 'stale_step')
+        for variant in ('stop', 'release_during_step_read', 'local_expiry', 'reoffer', 'stale', *denied):
             with self.subTest(variant=variant):
                 self.setUp()
                 original = self.valid_read()
@@ -176,14 +177,19 @@ class BeatRecovery(unittest.TestCase):
 
                 def transport(action, params):
                     self.assertEqual((action, params), ('step', {'gap': self.gap}))
-                    if variant == 'withdrawal':
-                        return self.read_reply({'gap': self.gap, 'state': 'not_open'})
+                    if variant in ('withdrawal', 'pr_open', 'unknown_step'):
+                        state = {'withdrawal': 'not_open', 'pr_open': 'pr_open', 'unknown_step': 'unrecognized'}[variant]
+                        return self.read_reply({'gap': self.gap, 'state': state})
+                    if variant == 'wrong_step':
+                        return self.read_reply({'gap': 'L-meta-2', 'state': 'leased'})
+                    if variant == 'stale_step':
+                        return self.read_reply({'gap': self.gap, 'state': 'leased'}, date=self.now - 2)
                     self.assertEqual(variant, 'release_during_step_read')
                     with desk._local_writer(self.work) as db:
                         desk._queue_release(db, self.gap, 'other', None, self.now)
                     return self.step()
 
-                if variant == 'withdrawal':
+                if variant in denied:
                     self.assertEqual(self.recover(original, transport)[0], 1)
                 else:
                     with self.assertRaises((desk._ScheduleChanged, desk._UpstreamStopped)):
