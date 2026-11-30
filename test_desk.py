@@ -3,9 +3,11 @@ from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,9 @@ from uuid import UUID
 import desk
 
 
+REGISTRY_ID = "ab" * 16
+
+
 def receipt(n):
     stem = f"L_meta_{n}"
     return {"gap": {"id": f"L-meta-{n}", "file": f"lean/PEqualNP/Outside/{stem}.lean",
@@ -23,6 +28,16 @@ def receipt(n):
                     "context": "A sketched proof", "dead": ["old idea"]},
             "lease": {"id": str(UUID(int=n)), "expires_at": "2030-01-01T00:00:00Z",
                       "renew": f"/desk/beat?lease={UUID(int=n)}"}, "shard": 1, "shards": 3}
+
+
+def proof_receipt(n, *, expires="2030-01-01T00:00:00Z"):
+    data = receipt(n)
+    del data["shard"], data["shards"]
+    data["lease"].update(expires_at=expires, terms={
+        "kind": "prove", "level": "solid", "issued_at": "2023-11-14T22:00:00Z",
+        "points": 10, "reductions_open": False,
+    })
+    return data
 
 
 def reply(data=None, status=200, retry=None):
@@ -67,9 +82,11 @@ class DeskCommands(unittest.TestCase):
             actual = desk.main(args, work=self.work, clock=lambda: self.now, transport=transport,
                                sleep=self.fail if sleep is None else sleep)
         self.assertEqual(actual, code, (out.getvalue(), err.getvalue()))
-        for _, params in self.calls:
+        for action, params in self.calls:
             if "lease" in params:
                 self.assertNotIn(params["lease"], out.getvalue() + err.getvalue())
+            if action == "lease":
+                self.assertNotIn(params["id"], out.getvalue() + err.getvalue())
         return out.getvalue().strip()
 
     def status(self):
@@ -1534,6 +1551,332 @@ class DeskCommands(unittest.TestCase):
         evidence = self.evidence(item, outcome="inactive", lease=token, affected_lease=token, affected_gap=g)
         self.cmd("recover", item["id"], "--evidence", evidence)
         self.assertEqual(self.status()["active"], [])
+
+    def gleam_state(self, state, reserved=False):
+        self.assertEqual(self.status()["gleam_handoff"], {"state": state, "capacity_reserved": reserved})
+
+    def arm_gleam(self):
+        self.cmd("arm-gleam-handoff", REGISTRY_ID)
+        self.gleam_state("armed")
+
+    def ordinary_params(self, *, another=False, hard=False):
+        params = {"handle": desk.HANDLE, "value": "1"}
+        if another:
+            params["another"] = "1"
+        if hard:
+            params["hard"] = "1"
+        return params
+
+    def scheduled_ordinary(self, response, *, another=False):
+        self.advance()
+        self.run_schedule(jumps=[], requests=[(self.now, "next", self.ordinary_params(another=another), response)])
+
+    def transfer_gleam(self, data):
+        self.arm_gleam()
+        self.cmd("arm")
+        self.scheduled_ordinary(reply(data), another=bool(self.status()["active"]))
+        self.gleam_state("reserved", True)
+
+    def lease_readback(self, data, *, live, status=200, freshness=0, cache_control="no-store", **fields):
+        lease = data["lease"]
+        body = {"lease": lease["id"], "gap": data["gap"]["id"], "handle": desk.HANDLE,
+                "live": live, "terms": lease["terms"], "issued_at": lease["terms"]["issued_at"]}
+        if live is True:
+            body["expires_at"] = lease["expires_at"]
+        return desk.Reply(status, None, json.dumps(body | fields).encode(),
+                          date=formatdate(self.now + freshness, usegmt=True), cache_control=cache_control)
+
+    def test_gleam_arm_requires_authority_writer_lock_and_one_registry(self):
+        self.gleam_state("unarmed")
+        self.cmd("arm-gleam-handoff", "AB" * 16, code=2)
+        path = self.work / "handoff.json"
+        self.acquire(1)
+        self.cmd("export-gleam-handoff", str(path), code=2)
+        self.assertFalse(path.exists())
+        (self.work / "authority.json").unlink()
+        self.cmd("arm-gleam-handoff", REGISTRY_ID, code=2)
+        self.authorize()
+        with desk.writer(self.work):
+            self.cmd("arm-gleam-handoff", REGISTRY_ID, code=2)
+        self.arm_gleam()
+        self.cmd("arm-gleam-handoff", "01" * 16, code=2)
+        self.assertFalse(self.status()["intake_armed"])
+        self.cmd("export-gleam-handoff", str(path), code=2)
+
+    def test_gleam_selects_only_scheduled_unqualified_supported_ordinary(self):
+        self.arm_gleam()
+        self.cmd("next", response=reply(proof_receipt(1)))
+        self.cmd("arm")
+        self.cmd("queue-unit", "L-meta-2")
+        self.advance()
+        self.run_schedule(jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "gap": "L-meta-2", "another": "1"}, reply(proof_receipt(2))),
+        ])
+        self.gleam_state("armed")
+        self.advance()
+        now = self.now
+        self.run_schedule(jumps=[now + desk.POLL_INTERVAL], ordinary_only=False, requests=[
+            (now, "next", self.ordinary_params(another=True), reply({"gap": None})),
+            (now + desk.POLL_INTERVAL, "next", self.ordinary_params(another=True, hard=True), reply(proof_receipt(3))),
+        ])
+        self.gleam_state("armed")
+        nonproof = proof_receipt(4)
+        nonproof["lease"]["terms"]["kind"] = "search"
+        sharded = proof_receipt(5) | {"shard": 0, "shards": 1}
+        value = proof_receipt(6)
+        value["gap"] = {"id": "L-meta-6", "kind": "value", "value_holes": 1, "value_max": 10,
+                        "file_form": "lean/PEqualNP/Outside/V_meta_6__k<k>.lean",
+                        "template": "True ∧ (@@VALUE@@ = 0)", "imports": []}
+        value["lease"]["terms"]["kind"] = "value"
+        missing = proof_receipt(7)
+        del missing["lease"]["terms"]
+        open_problem = proof_receipt(8)
+        open_problem["lease"]["terms"]["level"] = "open"
+        unsafe_statement = proof_receipt(9)
+        unsafe_statement["gap"]["statement"] = "(True"
+        for rejected in (nonproof, sharded, value, missing, open_problem, unsafe_statement):
+            with self.subTest(n=rejected["gap"]["id"]):
+                self.scheduled_ordinary(reply(rejected), another=True)
+                self.gleam_state("armed")
+                gap = rejected["gap"]["id"]
+                self.assertIn(gap, self.status()["undispatched"])
+                self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}))
+        self.advance()
+        short = proof_receipt(10, expires=datetime.fromtimestamp(self.now + 119, timezone.utc).isoformat())
+        self.scheduled_ordinary(reply(short), another=True)
+        self.gleam_state("armed")
+        self.advance()
+        candidate = proof_receipt(11, expires=datetime.fromtimestamp(self.now + 120, timezone.utc).isoformat())
+        self.scheduled_ordinary(reply(candidate), another=True)
+        self.gleam_state("reserved", True)
+        self.assertNotIn(candidate["gap"]["id"], self.status()["undispatched"])
+
+    def test_gleam_known_throttle_and_reconstructed_recovery_leave_permit_available(self):
+        self.arm_gleam()
+        self.cmd("arm")
+        self.scheduled_ordinary(reply(None, status=429))
+        self.gleam_state("armed")
+        self.scheduled_ordinary(TimeoutError())
+        request, = self.status()["pending"]
+        self.gleam_state("pending")
+        evidence = self.evidence(request, outcome="reply", status=200, body=proof_receipt(1))
+        self.cmd("recover", request["id"], "--evidence", evidence)
+        self.gleam_state("armed")
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
+        self.scheduled_ordinary(reply(proof_receipt(2)), another=True)
+        self.gleam_state("reserved", True)
+
+    def test_gleam_binds_before_send_and_quarantine_does_not_consume_twice(self):
+        self.arm_gleam()
+        self.cmd("arm")
+        now = self.now
+        data = proof_receipt(1)
+        raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\r\n").encode()
+        request = None
+
+        def timeout():
+            nonlocal request
+            request, = self.status()["pending"]
+            self.gleam_state("pending")
+            raise TimeoutError
+
+        later = now + desk.POLL_INTERVAL
+        self.run_schedule(jumps=[later], requests=[
+            (now, "next", self.ordinary_params(), timeout),
+            (later, "next", self.ordinary_params(another=True), reply(proof_receipt(2))),
+        ])
+        self.gleam_state("pending")
+        self.assertEqual(self.status()["quarantined_intake"], [request["id"]])
+        self.assertEqual(self.status()["undispatched"], ["L-meta-2"])
+        self.cmd("export-gleam-handoff", str(self.work / "handoff.json"), code=2)
+        evidence = dict(outcome="reply", status=200, body=data, body_raw=raw.decode())
+        different = self.evidence(request, **(evidence | {"body_raw": json.dumps(proof_receipt(3))}))
+        self.cmd("recover", request["id"], "--evidence", different, code=2)
+        self.gleam_state("pending")
+        exact = self.evidence(request, **evidence)
+        self.cmd("recover", request["id"], "--evidence", exact, response=self.lease_readback(data, live=True))
+        self.gleam_state("reserved", True)
+        self.assertEqual(self.status()["undispatched"], ["L-meta-2"])
+        output = self.work / "handoff.json"
+        self.cmd("export-gleam-handoff", str(output))
+        self.assertEqual(json.loads(output.read_bytes())["receipt"].encode(), raw)
+
+    def test_gleam_retains_restart_503_outcome_and_does_not_rebind(self):
+        self.arm_gleam()
+        self.cmd("arm")
+        now = self.now
+        self.run_schedule(jumps=[now + desk.POLL_INTERVAL], requests=[
+            (now, "next", self.ordinary_params(), reply({"error": desk.heartbeat.RESTARTED}, status=503)),
+            (now + desk.POLL_INTERVAL, "next", self.ordinary_params(another=True), reply(proof_receipt(1))),
+        ])
+        request, = self.status()["pending"]
+        self.assertEqual(request["status"], 503)
+        self.assertEqual(self.status()["fenced_intake"], [request["id"]])
+        self.gleam_state("pending")
+        self.now += 3600
+        self.cmd("recover", request["id"], code=2)
+        self.gleam_state("pending")
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
+
+    def test_gleam_finish_rolls_back_and_recovers_exact_captured_bytes(self):
+        self.arm_gleam()
+        self.cmd("arm")
+        data = proof_receipt(1)
+        data["gap"]["context"] = "a Unicode proof hint: α"
+        raw = (" " + json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
+        token = data["lease"]["id"]
+        gap = data["gap"]["id"]
+        with desk.writer(self.work) as db, db:
+            db.execute("""
+                CREATE TRIGGER interrupt_finish BEFORE UPDATE OF outcome ON request
+                WHEN NEW.outcome='gleam_handoff'
+                BEGIN SELECT RAISE(ABORT, 'injected transaction fault'); END
+            """)
+        self.cmd("schedule", "--ordinary-only", response=desk.Reply(200, None, raw), code=2)
+        request, = self.status()["pending"]
+        self.assertEqual(request["status"], 200)
+        self.gleam_state("pending")
+        with desk.writer(self.work) as db, db:
+            self.assertIsNone(db.execute("SELECT id FROM lease").fetchone())
+            self.assertIsNone(db.execute("SELECT lease FROM lease_grant").fetchone())
+            db.execute("DROP TRIGGER interrupt_finish")
+        self.cmd("recover", request["id"], response=self.lease_readback(data, live=True, handle="other"), code=2)
+        self.gleam_state("pending")
+        self.cmd("recover", request["id"], response=self.lease_readback(data, live=True))
+        self.cmd("recover", request["id"], code=2)
+        self.gleam_state("reserved", True)
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual(self.status()["undispatched"], [])
+        for command, arguments in (("receipt", ()), ("beat", ()), ("release", ("other",)),
+                                   ("queue-release", ("other",)), ("dispatched", ()), ("queue-unit", ())):
+            self.cmd(command, gap, *arguments, code=2)
+        with desk.writer(self.work) as db:
+            self.assertEqual(tuple(db.execute("SELECT id,receipt,closed FROM lease").fetchone()),
+                             (token, raw, "gleam_handoff"))
+        output = self.work / "handoff.json"
+        self.assertNotIn(token, self.cmd("export-gleam-handoff", str(output)))
+        content = output.read_bytes()
+        inode = output.stat().st_ino
+        envelope = json.loads(content)
+        self.assertRegex(envelope["transfer_id"], "^[0-9a-f]{32}$")
+        self.assertEqual(envelope, {"version": 1, "transfer_id": envelope["transfer_id"], "registry_id": REGISTRY_ID,
+                                    "handle": desk.HANDLE, "receipt": raw.decode(), "receipt_sha256": sha256(raw).hexdigest()})
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+        self.cmd("export-gleam-handoff", str(output))
+        self.assertEqual((output.read_bytes(), output.stat().st_ino), (content, inode))
+        self.assertNotIn(token, json.dumps(self.status()))
+        self.assertNotIn(envelope["transfer_id"], json.dumps(self.status()))
+
+    def test_gleam_export_does_not_replace_or_follow_links(self):
+        self.transfer_gleam(proof_receipt(1))
+        public = self.work / "public"
+        public.mkdir(mode=0o755)
+        public.chmod(0o755)
+        link_dir = self.work / "alias"
+        link_dir.symlink_to(self.work, target_is_directory=True)
+        different = self.work / "different.json"
+        different.write_bytes(b"not the receipt")
+        different.chmod(0o600)
+        link = self.work / "link"
+        link.symlink_to(different)
+        for path in (different, link, public / "handoff.json", link_dir / "handoff.json"):
+            self.cmd("export-gleam-handoff", str(path), code=2)
+        self.assertEqual(different.read_bytes(), b"not the receipt")
+        self.assertFalse((public / "handoff.json").exists())
+        self.assertFalse((self.work / "handoff.json").exists())
+        with patch.object(desk.os, "link", side_effect=OSError):
+            self.cmd("export-gleam-handoff", str(self.work / "handoff.json"), code=2)
+        self.assertFalse(any(self.work.glob(".gleam-handoff-*")))
+        self.gleam_state("reserved", True)
+        self.cmd("export-gleam-handoff", str(self.work / "handoff.json"))
+
+    def test_gleam_occupies_capacity_until_exact_read_only_end(self):
+        expiry = self.now + 120
+        data = proof_receipt(1, expires=datetime.fromtimestamp(expiry, timezone.utc).isoformat())
+        self.transfer_gleam(data)
+        self.advance()
+        self.cmd("next", response=reply(receipt(2)))
+        self.assertEqual(self.calls[-1], ("next", self.ordinary_params(another=True)))
+        for n in range(3, 6):
+            self.acquire(n)
+        self.advance()
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+        self.cmd("next", code=2)
+        self.now = expiry + 1
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+        self.gleam_state("reserved", True)
+        for failed in ({"live": True}, {"live": False, "gap": "L-meta-8"}, {"live": False, "handle": "other"},
+                       {"live": False, "lease": str(UUID(int=2))}, {"live": False, "status": 410},
+                       {"live": False, "terms": data["lease"]["terms"] | {"points": 20}},
+                       {"live": 0}, {"live": False, "freshness": -1}, {"live": False, "cache_control": "private"}):
+            self.cmd("close-gleam-handoff", response=self.lease_readback(data, **failed), code=2)
+            self.gleam_state("reserved", True)
+        self.cmd("close-gleam-handoff", response=TimeoutError(), code=2)
+        self.gleam_state("reserved", True)
+        self.cmd("close-gleam-handoff", response=self.lease_readback(data, live=False))
+        self.assertEqual(self.calls[-1], ("lease", {"id": data["lease"]["id"]}))
+        self.cmd("close-gleam-handoff")
+        self.gleam_state("ended")
+        self.cmd("arm-gleam-handoff", REGISTRY_ID, code=2)
+        self.assertIsNone(self.status()["intake"]["blocker"])
+        self.acquire(6)
+        self.cmd("receipt", data["gap"]["id"], code=2)
+
+    def test_gleam_reserved_capacity_also_fences_recovered_grant(self):
+        data = proof_receipt(1)
+        self.transfer_gleam(data)
+        self.scheduled_ordinary(TimeoutError(), another=True)
+        request, = self.status()["pending"]
+        for n in range(2, 6):
+            self.scheduled_ordinary(reply(proof_receipt(n)), another=True)
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+        evidence = self.evidence(request, outcome="reply", status=200, body=proof_receipt(6))
+        self.cmd("recover", request["id"], "--evidence", evidence, code=2)
+        self.assertEqual(self.status()["pending"], [request])
+        self.gleam_state("reserved", True)
+        self.cmd("close-gleam-handoff", response=self.lease_readback(data, live=False))
+        self.cmd("recover", request["id"], "--evidence", evidence)
+        self.assertEqual(len(self.status()["active"]), 5)
+
+    def test_gleam_discards_hard_companion_when_export_fills_fifth_slot(self):
+        for n in range(1, 5):
+            self.acquire(n)
+        self.arm_gleam()
+        self.cmd("arm")
+        self.advance()
+        now = self.now
+
+        def grant_then_release():
+            self.cmd("queue-release", "L-meta-1", "other")
+            return reply(proof_receipt(5))
+
+        self.run_schedule(jumps=[now + desk.SPACING], ordinary_only=False, requests=[
+            (now, "next", self.ordinary_params(another=True), grant_then_release),
+            (now, "release", {"lease": receipt(1)["lease"]["id"], "reason": "other"},
+             reply({"released": "L-meta-1", "reason": "other"})),
+            (now + desk.SPACING, "next", self.ordinary_params(another=True), reply(proof_receipt(6))),
+        ])
+        self.gleam_state("reserved", True)
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+
+    def test_gleam_reserved_gap_and_identity_fail_closed_on_reoffer(self):
+        data = proof_receipt(1)
+        self.transfer_gleam(data)
+        self.scheduled_ordinary(reply(data), another=True)
+        same, = self.status()["pending"]
+        self.assertEqual(self.status()["active"], [])
+        self.gleam_state("reserved", True)
+        self.cmd("recover", same["id"], "--evidence", self.evidence(
+            same, outcome="inactive", affected_lease=data["lease"]["id"], affected_gap=data["gap"]["id"]))
+        other = proof_receipt(2) | {"gap": data["gap"]}
+        self.scheduled_ordinary(reply(other), another=True)
+        switched, = self.status()["pending"]
+        self.assertEqual(self.status()["active"], [])
+        self.gleam_state("reserved", True)
+        self.cmd("close-gleam-handoff", response=self.lease_readback(data, live=False))
+        self.cmd("recover", switched["id"])
+        self.assertEqual(self.status()["undispatched"], [data["gap"]["id"]])
+        self.gleam_state("ended")
 
 
 if __name__ == "__main__":

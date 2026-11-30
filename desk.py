@@ -1,6 +1,7 @@
 """Sole coordinator's desk client. All network calls are single-shot, including next (GET).
 
-Recovery is LOCAL ONLY. A request ID in status means the original call may have
+Recovery is local except for exact readback of a candidate Gleam handoff.
+A request ID in status means the original call may have
 changed desk state. Never clear the DB, resend the request, or infer loss from
 an expired clock. `recover REQUEST` consumes the saved HTTP reply, if complete.
 For a lost/invalid reply, obtain an original correlated response or an explicit
@@ -10,6 +11,10 @@ desk-side confirmation. Supply it via `recover REQUEST --evidence PRIVATE.json`:
    "gap":null,"lease":null,"source":"<where the desk evidence was obtained>",
    "observed_at":<Unix seconds>,"outcome":"reply","status":200,
    "body":<full original reply>,"retry_after":null}
+
+For a Gleam-bound recovery from external reply evidence, also include
+`body_raw` as the exact original UTF-8 response string, matching `body`.
+Without original bytes the reply can settle but cannot be transferred.
 
 For beat/release, gap and lease must be the originally addressed pair.
 For named next, gap must be the originally requested gap and lease is null.
@@ -52,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -74,6 +80,23 @@ SLOW_POLL_INTERVAL = 60
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
+_GLEAM_ID = re.compile(r"[0-9a-f]{32}")
+_GLEAM_HEADROOM = 120
+_INTAKE_LIMIT = 2 * 1024 * 1024
+_DESK_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
+_LEAN_IMPORT = re.compile(r"(?:PEqualNP|Mathlib)(?:\.[A-Za-z0-9_]+)*")
+_LEAN_BRACKETS = dict(zip("([{⟨⦃⟦‹", ")]}⟩⦄⟧›"))
+_LEAN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_'!?]*")
+_LEAN_FORBIDDEN = frozenset("""
+    by by_elab run_tac run_cmd run_elab run_meta native_decide native unsafe implemented_by extern
+    initialize builtin_initialize macro macro_rules syntax elab elab_rules notation notation3 infix
+    infixl infixr prefix postfix def theorem lemma example abbrev instance axiom opaque structure
+    class inductive attribute set_option open import namespace section end mutual deriving simproc
+    dsimproc termination_by decreasing_by Lean IO EIO BaseIO System reduceBool reduceNat ofReduceBool
+    ofReduceNat evalExpr unsafeIO unsafeBaseIO unsafeEIO unsafeCast
+""".split())
 STOP_REFRESH_INTERVAL = 60
 _STOP_TABLE = "CREATE TABLE IF NOT EXISTS upstream_stop (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL)"
 _STOPPED = "upstream STOP is latched; inspect status and explicitly arm after removal"
@@ -91,6 +114,10 @@ class DeskError(Exception):
 
 class _UncertainRequest(DeskError):
     """A send may have changed desk state; the pending row must survive."""
+
+
+class _GleamReadUnconfirmed(DeskError):
+    """Do not settle a transferable recovery without exact live readback."""
 
 
 class _ScheduleChanged(Exception):
@@ -181,6 +208,13 @@ CREATE TABLE IF NOT EXISTS intake_proof_target (
     id INTEGER PRIMARY KEY CHECK(id=1), gap TEXT NOT NULL, stage TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS intake_proof_request (
     request TEXT PRIMARY KEY REFERENCES request(id), stage TEXT NOT NULL);
+-- One row for the life of the installation. Ending the lease only frees capacity.
+CREATE TABLE IF NOT EXISTS gleam_handoff (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    transfer_id TEXT NOT NULL UNIQUE, registry_id TEXT NOT NULL,
+    request TEXT REFERENCES request(id), lease TEXT REFERENCES lease(id),
+    ended REAL, CHECK(lease IS NULL OR request IS NOT NULL),
+    CHECK(ended IS NULL OR lease IS NOT NULL));
 """ + _STOP_TABLE + ";" + heartbeat.SCHEMA
 
 
@@ -368,15 +402,61 @@ def _uses_slot(expiry, fence_action, now):
     return fence_action is None or (fence_action == "beat" and expiry > now)
 
 
+def _gleam_handoff(db):
+    # Read-only status also supports a ledger predating the migration.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='gleam_handoff'").fetchone():
+        return db.execute("SELECT * FROM gleam_handoff WHERE singleton=1").fetchone()
+    return None
+
+
+def _gleam_slot(handoff):
+    return handoff is not None and handoff["lease"] is not None and handoff["ended"] is None
+
+
+def _gleam_status(handoff):
+    reserved = _gleam_slot(handoff)
+    if handoff is None:
+        state = "unarmed"
+    elif handoff["ended"] is not None:
+        state = "ended"
+    elif reserved:
+        state = "reserved"
+    else:
+        state = "pending" if handoff["request"] is not None else "armed"
+    return {"state": state, "capacity_reserved": reserved}
+
+
+def _settle_gleam_request(db, request):
+    db.execute("UPDATE gleam_handoff SET request=NULL WHERE request=? AND lease IS NULL", (request,))
+
+
+def _arm_gleam_handoff(db, registry_id):
+    require(_GLEAM_ID.fullmatch(registry_id), "expected a 32-digit lowercase hexadecimal registry ID")
+    require(_gleam_handoff(db) is None, "Gleam handoff is already armed or consumed")
+    db.execute("INSERT INTO gleam_handoff(singleton,transfer_id,registry_id) VALUES(1,?,?)",
+               (secrets.token_hex(16), registry_id))
+
+
+def _require_unreserved_gap(db, handoff, gap):
+    if gap is not None and _gleam_slot(handoff):
+        reserved_gap = db.execute("SELECT gap FROM lease WHERE id=?", (handoff["lease"],)).fetchone()
+        require(reserved_gap is not None and _proof_path(reserved_gap["gap"]) != _proof_path(gap),
+                "gap conflicts with the reserved Gleam slot")
+
+
 def _occupied(state, now):
     return sum(_uses_slot(lease["expiry"],
                           "release" if lease.get("release_fenced") else "beat" if lease.get("beat_fenced") else None,
-                          now) for lease in state["active"])
+                          now) for lease in state["active"]) + state["gleam_handoff"]["capacity_reserved"]
 
 
 def _charged(lease, fences, now):
     fence = fences.get(lease["id"])
     return _uses_slot(lease["expiry"], fence["action"] if fence is not None else None, now)
+
+
+def _used_slots(active, fences, now, handoff):
+    return sum(_charged(lease, fences, now) for lease in active) + _gleam_slot(handoff)
 
 
 def _draining(db):
@@ -440,7 +520,8 @@ def _next_observation(row):
 def _next_delay(db, row, outcome, body, *, ordinary, fast_ordinary=True):
     hint = body.get("retry_after_s") if body is not None else None
     # The fast floor applies only to another ordinary request, not a hard companion.
-    refill = fast_ordinary and ordinary and hint is None and (outcome == "empty" or (outcome or "").startswith("grant "))
+    refill = (fast_ordinary and ordinary and hint is None
+              and (outcome in ("empty", "gleam_handoff") or (outcome or "").startswith("grant ")))
     fixed_empty = outcome == "empty" and hint == SLOW_SIGNAL
     if (row["gap"] is None and body is not None and (refill or fixed_empty)
             and db.execute("SELECT 1 FROM sqlite_master WHERE name='request_intake'").fetchone()
@@ -494,7 +575,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
         mode, floor = str(exc), 0
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
            "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None,
-           "intake_target": None}
+           "intake_target": None, "gleam_handoff": _gleam_status(None)}
     if _intake_detail:
         out["last_intake"] = None
     path = work / "desk" / "state.sqlite3"
@@ -502,6 +583,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
+            out["gleam_handoff"] = _gleam_status(_gleam_handoff(db))
             proof_tables = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone() is not None
             latest = None
@@ -594,7 +676,7 @@ def send(action, params):
         try:
             payload = subprocess.check_output(
                 ["curl", "-q", "--proto", "=https", "--silent", "--noproxy", "*",
-                 "--max-time", str(INTAKE_TIMEOUT), "--max-filesize", str(2 * 1024 * 1024),
+                 "--max-time", str(INTAKE_TIMEOUT), "--max-filesize", str(_INTAKE_LIMIT),
                  "--write-out", "\n%{response_code}", url],
                 timeout=INTAKE_TIMEOUT + 1, stderr=subprocess.DEVNULL,
                 env={"PATH": os.environ.get("PATH", "")})
@@ -714,10 +796,113 @@ def response_object(raw):
     return obj if isinstance(obj, dict) else None
 
 
-def apply_reply(db, req, reply, received, a, now):
+def _strict_object(raw, limit):
+    if not isinstance(raw, bytes) or len(raw) > limit:
+        return None
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate field")
+        return obj
+
+    def invalid_constant(_):
+        raise ValueError("non-JSON constant")
+
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _desk_timestamp(value):
+    if isinstance(value, str) and _DESK_TIMESTAMP.fullmatch(value):
+        try:
+            timestamp = datetime.fromisoformat(value).timestamp()
+            return timestamp if timestamp >= .001 else None
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _gleam_statement(statement):
+    # Preflight the receiving ordinary term shape. The receiver still owns
+    # its term guard and the actual proof check.
+    if (len(statement) > 20_000 or any(s in statement for s in ('#', '"', '`', '$', '«', '»', '--', '/-', '-/', '@['))
+            or any(m.group() in _LEAN_FORBIDDEN for m in _LEAN_WORD.finditer(statement))):
+        return False
+    stack = []
+    for i, char in enumerate(statement):
+        if char != "\n" and unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs"):
+            return False
+        if char in ("'", "%"):
+            previous = i > 0 and (statement[i - 1].isalnum() or statement[i - 1] in "_'!?")
+            if previous == (char == "%"):
+                return False
+        if char in _LEAN_BRACKETS:
+            stack.append(_LEAN_BRACKETS[char])
+        elif char in _LEAN_BRACKETS.values() and (not stack or char != stack.pop()):
+            return False
+    return not stack
+
+
+def _gleam_terms(body, expiry):
+    gap, lease = body["gap"], body["lease"]  # grant() already validated the binding
+    terms = lease.get("terms")
+    if (not isinstance(terms, dict) or terms.get("kind") != "prove"
+            or terms.get("level") not in ("warmup", "solid")
+            or type(terms.get("points")) is not int or terms["points"] < 0
+            or type(terms.get("reductions_open")) is not bool
+            or gap.get("kind", "prove") != "prove" or gap.get("level") in ("hard", "open")
+            or gap.get("shard_spec") or any(d.get(k) is not None for d in (body, lease) for k in ("shard", "shards"))
+            or any(d.get("handle", HANDLE) != HANDLE or d.get("live", True) is not True for d in (body, lease))
+            or not _gleam_statement(gap["statement"])
+            or not all(_LEAN_IMPORT.fullmatch(i) for i in gap["imports"])):
+        return None
+    issued = _desk_timestamp(terms.get("issued_at"))
+    return terms if (issued is not None and _desk_timestamp(lease["expires_at"]) is not None
+                     and math.floor(expiry * 1000) > math.floor(issued * 1000)) else None
+
+
+def _read_gleam_lease(clock, transport, token, gap, terms):
+    sent = clock()
+    try:
+        reply = transport("lease", {"id": token})
+    except (OSError, http.client.HTTPException):
+        raise _GleamReadUnconfirmed("Gleam lease readback unavailable; no change applied") from None
+    issued = _desk_timestamp(terms["issued_at"])
+    body = (_strict_object(reply.body, heartbeat.READ_LIMIT)
+            if heartbeat._fresh_read(reply, sent, clock()) is not None else None)
+    if (body is None or body.get("lease") != token or body.get("gap") != gap or body.get("handle") != HANDLE
+            or type(body.get("live")) is not bool or _desk_timestamp(body.get("issued_at")) != issued
+            or json.dumps(body.get("terms"), sort_keys=True) != json.dumps(terms, sort_keys=True)):
+        raise _GleamReadUnconfirmed("Gleam lease readback does not confirm the exact binding")
+    expiry = _desk_timestamp(body.get("expires_at"))
+    if ((body.get("expires_at") is not None or body["live"])
+            and (expiry is None or expiry <= issued)):
+        raise _GleamReadUnconfirmed("Gleam lease readback has no valid expiry")
+    return body["live"], expiry
+
+
+def _gleam_receipt(body, raw, identity, now, handoff, confirm):
+    gap, token, expiry = identity
+    if expiry < now + _GLEAM_HEADROOM:
+        return None
+    # A pathless value grant is valid Omp work but not a Gleam receipt.
+    terms = _gleam_terms(body, expiry)
+    if terms is None or len(_gleam_envelope(handoff, raw)) > _INTAKE_LIMIT:
+        return None
+    return "gleam_handoff" if confirm is None else confirm(gap, token, expiry, terms)
+
+
+def apply_reply(db, req, reply, received, a, now, *, confirm_gleam=None):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
-    body = response_object(reply.body)
+    handoff = _gleam_handoff(db) if action == "next" else None
+    bound = (handoff is not None and handoff["lease"] is None and handoff["request"] is not None
+             and "id" in req.keys() and req["id"] == handoff["request"])
+    body = _strict_object(reply.body, _INTAKE_LIMIT) if bound else response_object(reply.body)
     if action == "beat" and body is not None and body.get("withdrawn") is True:
         lease = body.get("lease")
         require(lease is None or isinstance(lease, dict) and lease.get("id") == req["lease"],
@@ -726,6 +911,10 @@ def apply_reply(db, req, reply, received, a, now):
         close_lease(db, req, "withdrawn")
         return "withdrawn", 1
     if reply.status == 429:
+        require(not bound or body is not None or not reply.body or reply.body.strip() == b"null",
+                "invalid Gleam-bound throttle response")
+        require(not bound or body is None or all(body.get(key) is None for key in ("grant", "lease", "gap")),
+                "Gleam-bound throttle response carries possible grant")
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
@@ -735,6 +924,7 @@ def apply_reply(db, req, reply, received, a, now):
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
+            require(not bound or body.get("grant") is None, "Gleam-bound empty reply carries possible grant")
             return "empty", 1
         gap, token, expiry = grant(body)
         requested = req["gap"] if "gap" in req.keys() else None
@@ -754,9 +944,15 @@ def apply_reply(db, req, reply, received, a, now):
         require(token not in a["retired"] and not db.execute(
             "SELECT id FROM lease WHERE id=? UNION ALL SELECT id FROM retired WHERE id=?", (token, token)).fetchone(),
             "duplicate or retired lease identity")
+        _require_unreserved_gap(db, handoff, gap)
         _, fences = _pending_admission(db)
         active = held(db)
-        require(sum(_charged(r, fences, now) for r in active) < CAPACITY,
+        closed = _gleam_receipt(body, reply.body, (gap, token, expiry), now, handoff, confirm_gleam) if bound else None
+        if closed == "inactive":
+            db.execute("INSERT INTO lease(id,gap,expiry,receipt,closed) VALUES(?,?,?,?,'inactive')",
+                       (token, gap, expiry, reply.body))
+            return "inactive", 1
+        require(_used_slots(active, fences, now, handoff) < CAPACITY,
                 "confirmed lease capacity exceeded")
         for old in active:
             if old["gap"].replace("-", "_") != gap.replace("-", "_"):
@@ -767,7 +963,8 @@ def apply_reply(db, req, reply, received, a, now):
             require(old["gap"] == gap and fence is not None and not _charged(old, fences, now) and expiry > now
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
-        db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
+        db.execute("INSERT INTO lease(id,gap,expiry,receipt,closed) VALUES(?,?,?,?,?)",
+                   (token, gap, expiry, reply.body, closed))
         db.execute("INSERT INTO lease_grant(lease,received) VALUES(?,?)", (token, received))
         db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone():
@@ -784,6 +981,11 @@ def apply_reply(db, req, reply, received, a, now):
                 # Ordinary intake may already be in flight when the local intent is queued.
                 db.execute("UPDATE opportunity_intent SET state='superseded' "
                            "WHERE gap=? AND state='queued'", (gap,))
+        if closed == "gleam_handoff":
+            changed = db.execute("UPDATE gleam_handoff SET lease=? WHERE request=? AND lease IS NULL",
+                                 (token, req["id"])).rowcount
+            require(changed == 1, "Gleam request lost its reservation")
+            return "gleam_handoff", 0
         return "grant " + gap, 0 if expiry > now else 1
     if action == "beat":
         token, expiry = lease_info(body)
@@ -801,7 +1003,7 @@ def apply_reply(db, req, reply, received, a, now):
     return "released", 0
 
 
-def finish(db, req, reply, received, a, now, evidence=None, *, scheduled=False):
+def finish(db, req, reply, received, a, now, evidence=None, *, scheduled=False, confirm_gleam=None):
     with db:
         fresh = req["action"] == "beat" and heartbeat.has_table(db) and db.execute(
             "SELECT 1 FROM beat_recovery WHERE fresh=?", (req["id"],)).fetchone()
@@ -809,11 +1011,12 @@ def finish(db, req, reply, received, a, now, evidence=None, *, scheduled=False):
             body = response_object(reply.body)
             require(body is None or body.get("gap") in (None, req["gap"]),
                     "fresh heartbeat names a different gap")
-        outcome, code = apply_reply(db, req, reply, received, a, now)
+        outcome, code = apply_reply(db, req, reply, received, a, now, confirm_gleam=confirm_gleam)
         if fresh and code == 0:
             db.execute("UPDATE beat_recovery SET renewed=1 WHERE fresh=?", (req["id"],))
         delay = SPACING
         if req["action"] == "next":
+            _settle_gleam_request(db, req["id"])
             delay = _next_delay(db, req, outcome, response_object(reply.body), ordinary=True, fast_ordinary=scheduled)
         floor = received + delay
         timing = "ordinary refill" if req["action"] == "next" and delay == SPACING else "poll"
@@ -835,7 +1038,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         proof_of = bool(gap and getattr(args, "proof_of", False))
         incidents, fences = _pending_admission(db)
         isolated = _isolated_ids(incidents) if scheduled else set()
-        require(sum(_charged(r, fences if scheduled else {}, now) for r in active) < CAPACITY,
+        handoff = _gleam_handoff(db)
+        require(_used_slots(active, fences if scheduled else {}, now, handoff) < CAPACITY,
                 "five confirmed leases already held")
         require(not _blocking_pending(incidents, isolated), "reconcile other pending requests first")
         if (isolated and args.hard) or (gap is not None and _ordinary_continuity(incidents)):
@@ -843,9 +1047,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         params = {"handle": HANDLE}
         if gap is None:
             params["value"] = "1"
-        if active or isolated:
+        if active or isolated or _gleam_slot(handoff):
             params["another"] = "1"
         if gap is not None:
+            _require_unreserved_gap(db, handoff, gap)
             params["gap"] = gap
         if proof_of:
             params["have"] = "proof"
@@ -903,6 +1108,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         if action == "next":
             intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
+            if scheduled and intake_mode == "ordinary":
+                db.execute("UPDATE gleam_handoff SET request=? WHERE request IS NULL AND lease IS NULL", (rid,))
             if gap is not None:
                 db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
                 if proof_of:
@@ -1039,13 +1246,14 @@ def _empty_board(path, after, now):
 def _recover_empty_holding(db, req, path, now):
     require(req["action"] == "next" and req["status"] == 500 and req["received"] is not None
             and req["body"] == _WORKER_1101, "board recovery requires a captured Worker 1101 next reply")
-    require(not held(db) and not db.execute(
+    require(not _gleam_slot(_gleam_handoff(db)) and not held(db) and not db.execute(
         "SELECT 1 FROM request WHERE outcome IS NULL AND id!=?", (req["id"],)
     ).fetchone(), "board recovery requires no open leases or other pending requests")
     evidence = _empty_board(path, req["received"], now)
     with db:
         db.execute("UPDATE request SET outcome='empty_holding',evidence=? WHERE id=?",
                    (json.dumps(evidence), req["id"]))
+        _settle_gleam_request(db, req["id"])
     return 0, "reconciled: empty_holding"
 
 
@@ -1057,7 +1265,8 @@ def _recover_expired_release_and_quarantine(db, args, now):
     require(release["action"] == "release" and release["status"] == 500 and release["received"] is not None
             and release["body"] == _WORKER_1101, "need the exact captured Worker 1101 release")
     leases = db.execute("SELECT id,gap,expiry FROM lease WHERE closed IS NULL").fetchall()
-    require(len(leases) == 1 and (leases[0]["id"], leases[0]["gap"]) == (release["lease"], release["gap"])
+    require(not _gleam_slot(_gleam_handoff(db))
+            and len(leases) == 1 and (leases[0]["id"], leases[0]["gap"]) == (release["lease"], release["gap"])
             and not _publication_busy(db, release["lease"]), "unexpected holding or publication in progress")
     raw = _private_bytes(args.headers)
     lines = raw.decode("latin-1").splitlines()
@@ -1083,15 +1292,34 @@ def _recover_expired_release_and_quarantine(db, args, now):
     db.execute("INSERT OR IGNORE INTO retired(id) VALUES(?)", (release["lease"],))
     db.execute("UPDATE request SET outcome='empty_holding',evidence=? WHERE id IN (?,?)",
                (json.dumps(evidence), args.request, args.release_request))
+    _settle_gleam_request(db, args.request)
     return 0, "reconciled both requests: empty_holding"
 
 
-def recover(db, args, a, now):
+def _recover_reply(db, req, reply, observed, a, clock, transport, evidence=None, *, exact=True):
+    def confirm(gap, token, expiry, terms):
+        if not exact:
+            return None  # Reconstructed JSON is not an exportable original.
+        live, observed_expiry = _read_gleam_lease(clock, transport, token, gap, terms)
+        if not live:
+            return "inactive"
+        if observed_expiry < expiry or observed_expiry <= clock():
+            raise _GleamReadUnconfirmed("Gleam lease readback does not confirm the captured live expiry")
+        return "gleam_handoff" if expiry >= clock() + _GLEAM_HEADROOM else None
+
+    return finish(db, req, reply, observed, a, clock(), evidence, confirm_gleam=confirm)
+
+
+def recover(db, args, a, clock, transport):
+    now = clock()
     req = db.execute("SELECT * FROM request WHERE id=? AND outcome IS NULL", (args.request,)).fetchone()
     require(req is not None, "unknown or already reconciled request")
     if req["status"] is not None:
         try:
-            return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now)
+            return _recover_reply(db, req, Reply(req["status"], None, req["body"]), req["received"],
+                                  a, clock, transport)
+        except _GleamReadUnconfirmed:
+            raise
         except DeskError:
             if args.evidence is None and args.board is None:
                 raise
@@ -1126,13 +1354,26 @@ def recover(db, args, a, now):
                     "response evidence conflicts with captured grant")
             gap, token, _ = grant(data["body"])
             match_original(token, gap)
-        reply = Reply(data["status"], data.get("retry_after"), json.dumps(data["body"], ensure_ascii=False).encode())
-        return finish(db, req, reply, data["observed_at"], a, now, evidence)
+        exact = "body_raw" in data
+        if exact:
+            require(isinstance(data["body_raw"], str), "invalid exact response evidence")
+            raw = data["body_raw"].encode("utf-8")
+            decoded = _strict_object(raw, _INTAKE_LIMIT)
+            require(decoded is not None and json.dumps(decoded, sort_keys=True) == json.dumps(data["body"], sort_keys=True),
+                    "exact response bytes do not match the evidence body")
+        else:
+            raw = json.dumps(data["body"], ensure_ascii=False).encode("utf-8")
+        return _recover_reply(db, req, Reply(data["status"], data.get("retry_after"), raw),
+                              data["observed_at"], a, clock, transport, evidence, exact=exact)
     require(disposition in ("not_applied", "inactive"), "unrecognized evidence disposition")
     named = req["action"] == "next" and req["gap"] is not None
     captured_identity = uuid_ok(known_token) or valid_gap(known_gap)
     require(not (named and captured_identity and disposition == "not_applied"),
             "captured named grant requires exact inactivity evidence")
+    handoff = _gleam_handoff(db)
+    handoff_bound = handoff is not None and handoff["request"] == req["id"]
+    require(not (handoff_bound and captured_identity and disposition == "not_applied"),
+            "captured Gleam-bound grant requires exact inactivity evidence")
     with db:
         if disposition == "inactive":
             token, gap = data.get("affected_lease"), data.get("affected_gap")
@@ -1150,6 +1391,7 @@ def recover(db, args, a, now):
             db.execute("DELETE FROM release_queue WHERE lease=?", (token,))
             db.execute("INSERT OR IGNORE INTO retired(id) VALUES(?)", (token,))
         db.execute("UPDATE request SET outcome=?,evidence=? WHERE id=?", (disposition, evidence, req["id"]))
+        _settle_gleam_request(db, req["id"])
     return 0, "reconciled: " + disposition
 
 
@@ -1166,6 +1408,92 @@ def export_receipt(db, work, gap):
     finally:
         tmp.unlink(missing_ok=True)
     return str(path)
+
+
+@contextmanager
+def _private_export_dir(path):
+    parts = path.absolute().parts
+    require(len(parts) >= 2 and ".." not in parts, "expected a private export path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", flags)
+    try:
+        for part in parts[1:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                "Gleam export requires an owner-private parent directory")
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _check_export_replay(directory, name, content):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600, "expected an owner-only mode 0600 Gleam export")
+        require(f.read(len(content) + 1) == content, "Gleam export already exists with different bytes")
+
+
+def _publish_gleam_export(path, content):
+    with _private_export_dir(path) as directory:
+        try:
+            _check_export_replay(directory, path.name, content)
+        except FileNotFoundError:
+            name = ".gleam-handoff-" + secrets.token_hex(16)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                except FileExistsError:
+                    _check_export_replay(directory, path.name, content)
+            finally:
+                os.unlink(name, dir_fd=directory)
+        os.fsync(directory)
+
+
+def _recorded_gleam_receipt(db):
+    handoff = _gleam_handoff(db)
+    require(handoff is not None and handoff["lease"] is not None, "no recorded Gleam handoff")
+    lease = db.execute("SELECT gap,receipt,expiry FROM lease WHERE id=? AND closed='gleam_handoff'",
+                       (handoff["lease"],)).fetchone()
+    require(lease is not None, "Gleam handoff is missing its fenced receipt")
+    return handoff, lease
+
+
+def _gleam_envelope(handoff, raw):
+    envelope = {"version": 1, "transfer_id": handoff["transfer_id"], "registry_id": handoff["registry_id"],
+                "handle": HANDLE, "receipt": raw.decode("utf-8"), "receipt_sha256": sha256(raw).hexdigest()}
+    return (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _export_gleam_handoff(db, path):
+    handoff, lease = _recorded_gleam_receipt(db)
+    _publish_gleam_export(path, _gleam_envelope(handoff, lease["receipt"]))
+
+
+def _close_gleam_handoff(db, clock, transport):
+    handoff, lease = _recorded_gleam_receipt(db)
+    if handoff["ended"] is not None:
+        return
+    body = _strict_object(lease["receipt"], _INTAKE_LIMIT)
+    require(body is not None, "Gleam handoff is missing its fenced receipt")
+    gap, token, expiry = grant(body)
+    require((token, gap, expiry) == (handoff["lease"], lease["gap"], lease["expiry"]),
+            "Gleam handoff receipt does not match the fenced lease")
+    terms = _gleam_terms(body, expiry)
+    require(terms is not None, "Gleam handoff is missing its receipt terms")
+    live, _ = _read_gleam_lease(clock, transport, token, gap, terms)
+    require(not live, "Gleam lease is still live; capacity stays reserved")
+    with db:
+        db.execute("UPDATE gleam_handoff SET ended=? WHERE singleton=1", (clock(),))
 
 
 def _native_phase(db, lease):
@@ -1351,7 +1679,8 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 except _ScheduleChanged:
                     continue
                 if args.command == "next":
-                    filled = message.startswith("grant ") and _occupied(state, now) == CAPACITY - 1
+                    granted = message.startswith("grant ") or message == "gleam_handoff"
+                    filled = granted and _occupied(state, now) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled and not args.ordinary_only and args.unit is None
             if args.command == "release":
                 message = f"release {message} {args.gap}"
@@ -1429,6 +1758,11 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
+    sub.add_parser("arm-gleam-handoff", help="reserve one future ordinary scheduled proof for Gleam").add_argument(
+        "registry_id", metavar="REGISTRY_ID")
+    sub.add_parser("export-gleam-handoff", help="write or identically replay the private Gleam receipt").add_argument(
+        "path", type=Path, metavar="PRIVATE_PATH")
+    sub.add_parser("close-gleam-handoff", help="free only the Gleam slot after exact desk-confirmed end")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")
     sub.add_parser("undrain", help="resume new grants after a Main handoff; does not arm")
@@ -1444,7 +1778,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
         if command in ("release", "queue-release"):
             p.add_argument("reason", choices=REASONS)
             p.add_argument("--program", help="SHA-256 for exhausted")
-    p = sub.add_parser("recover", help="reconcile a pending request locally", description=__doc__,
+    p = sub.add_parser("recover", help="reconcile a pending request without resending it", description=__doc__,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("request", help="request ID from status (not a lease UUID)")
     proof = p.add_mutually_exclusive_group()
@@ -1528,6 +1862,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     proof = stage is not None
                     require(current is None or tuple(current) == (args.gap, int(proof), str(stage) if proof else None),
                             "another exact request is already queued; cancel it first")
+                    _require_unreserved_gap(db, _gleam_handoff(db), args.gap)
                     require(not db.execute("SELECT 1 FROM lease WHERE gap=? AND closed IS NULL", (args.gap,)).fetchone(),
                             "gap already has an unclosed local lease")
                     require(not db.execute("SELECT 1 FROM request WHERE action='next' AND gap=? AND outcome IS NULL",
@@ -1567,7 +1902,20 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 if args.command == "receipt":
                     print(export_receipt(db, work, args.gap))
                     return 0
-                if args.command == "quarantine-next":
+                if args.command == "arm-gleam-handoff":
+                    authority(work)
+                    with db:
+                        _arm_gleam_handoff(db, args.registry_id)
+                    code, message = 0, "Gleam handoff armed"
+                elif args.command == "export-gleam-handoff":
+                    authority(work)
+                    _export_gleam_handoff(db, args.path)
+                    code, message = 0, "Gleam handoff exported"
+                elif args.command == "close-gleam-handoff":
+                    authority(work)
+                    _close_gleam_handoff(db, clock, transport)
+                    code, message = 0, "Gleam handoff ended"
+                elif args.command == "quarantine-next":
                     with db:
                         now = clock()
                         row = db.execute("SELECT sent FROM request WHERE id=?", (args.request,)).fetchone()
@@ -1576,7 +1924,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                                 "need an ended request recorded as unqualified ordinary next with no response")
                     code, message = 0, "isolated unanswered intake; request remains pending"
                 elif args.command == "recover":
-                    code, message = recover(db, args, a, clock())
+                    code, message = recover(db, args, authority(work), clock, transport)
                 elif args.command == "recover-empty-board":
                     with db:
                         db.execute("BEGIN IMMEDIATE")

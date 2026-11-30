@@ -220,6 +220,16 @@ A lease counts toward five until the desk confirms release or loss. Record `fini
 
 `queue-release` and `dispatched` commit locally without waiting for the HTTP lock. The scheduler sends eligible releases as soon as the transport is free, ahead of due beats and either kind of intake, at capacity or with intake disarmed. Release bypasses all timing floors, not transport serialization, owner standby or exact-generation fences. An in-flight or uncertain beat for the same lease prevents sending the release, not recording the decision; a confirmed loss clears it. `queued_releases` lists unsent decisions; `release released GAP` or `release gone GAP` confirms that the slot cleared. A release timeout moves the decision to `pending`; reconcile it rather than resending. On a confirmed throttle the lease remains held; inspect before requeuing. After restart, reconcile queued and pending items before dispatching or resuming a lead for that gap.
 
+### One-shot Gleam slot handoff
+
+Use only from the existing Proof Ops console, after the successor's provider, checker, scratch quota, desk transport, and STOP handling are qualified on the target host. Deploy the reviewed scheduler change with the normal scheduler-only swap. Keep Main, the dispatch/lifecycle services, and their existing leads running. This feature never transfers a lease already visible to those consumers.
+
+`python3 desk.py arm-gleam-handoff REGISTRY_ID` reserves one ordinary admission for the selected Gleam registry; it does not send a desk request or arm normal intake. The scheduler may allocate the next eligible `prove` lease to Gleam in the same journal transaction that registers the grant. Hard, named, and non-`prove` grants are not transferred. A pending take remains bound to its exact request; reconcile it with authoritative evidence, never by guessing or age alone.
+
+The transferred lease counts against five but is never active for Omp dispatch, beats, releases, or publishing. Use `python3 desk.py export-gleam-handoff PRIVATE_PATH` in a separate mode-0700 owner directory and import the exported envelope into that exact registry. Export is idempotent; the envelope includes the private lease receipt. A lost export or import reply does not return ownership to Omp or authorize another handoff. Never post the envelope to tmux transcripts, mail, logs, or GitHub.
+
+After Gleam confirms the exact scope has stopped, `python3 desk.py close-gleam-handoff` frees the capacity reservation only on fresh, exact HTTPS readback with `live:false`. The original lease remains permanently fenced from Omp and the one-shot remains consumed. A timeout, a stale expiry, or missing evidence leaves the capacity reserved; do not edit the ledger or cancel the owner fence. Inspect the redacted `gleam_handoff` projection in `desk.py status`.
+
 ### Completed run cleanup
 
 Keep one Main-owned run pruner: `pnp-ec2-prune.service` on EC2, or Omp `pnp-run-prune` running `exec python3 -u prune_runs.py watch`, ready on `^prune ready` with notifications limited to `^prune fault`. It checks immediately, then every five minutes, and removes at most 24 eligible trees per pass. Use `python3 prune_runs.py plan` to preview a batch or `apply` for immediate cleanup. These commands do not call the desk; their lock serializes automatic and manual cleanup.
