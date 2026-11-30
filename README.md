@@ -187,7 +187,7 @@ Every persistent peer can review agent-sent messages without consuming anyone el
 
 The reloadable maintainer charter owns the gap between supported upstream behavior and observed runtime behavior. It calls for bounded delegation, exact evidence, a tested rollout within standing authority, and verification on the first matching natural outcome. The charter is applied to the existing named agent on its next turn after a compatible reload; its mailbox and setup instructions are retained. It does not add engineering patch execution, release approval, live desk access, or publication capabilities.
 
-A local check, confirmed submission, upstream acceptance, and merge are different facts. For a reusable technique, the maintainer records the exact source/check level, intended grant and first changed premise, then can send it to the active lead directly. The lead decides whether to use it and never waits for it to submit. On an inconclusive closeout, the lead keeps the tested bounds and closest witness in `finish` evidence without claiming a verdict.
+A local check, confirmed submission, upstream acceptance, and merge are different facts. For a reusable technique, the maintainer records the exact source/check level, intended grant and first changed premise, then can send it to the active lead directly. The lead decides whether to use it and never waits for it to submit. On an inconclusive ordinary closeout, `finish.arg` is one exact desk reason such as `missing_lemma`, with no appended text. Keep available evidence in a separate scratch note or message to a known persistent peer; do not delay handback to collect more. Free-text research or standalone closeout reports keep their separate contract.
 
 ### Research trees
 
@@ -369,6 +369,7 @@ If Omp marks notification delivery **stopped**, restore it immediately: preserve
 
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
 Use `python3 tools/rehearse-intake.py --legacy-fences` for the exclusive successor case: first fresh request, same-gap handback, and rejection of a returned predecessor lease across restart.
+Run `python3 tools/rehearse-intake.py --closeout` to check exact managed `finished/reason` after a separate evidence message and rejection of a reason with appended text. This uses the loopback desk and no provider or Lean proof.
 
 ## Verification
 
