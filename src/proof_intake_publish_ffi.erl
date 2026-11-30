@@ -1,6 +1,6 @@
 -module(proof_intake_publish_ffi).
 -export([endpoints/2, session/4, checked_bytes/3, preflight_source/3,
-         with_prepared/10, push/4, get/2, post/3]).
+         with_prepared/10, push/4, push_repair/5, get/2, post/3]).
 -include_lib("kernel/include/file.hrl").
 
 -define(API, <<"https://api.github.com">>).
@@ -392,7 +392,17 @@ git_sha({ok, <<Sha:40/binary, "\n">>}) ->
     end;
 git_sha(_) -> error.
 
-push({_, GitOrigin, Ca, _, Token}, {Control, Temp, Env, Commit}, Owner, Branch) ->
+push(Session, Prepared, Owner, Branch) ->
+    push_leased(Session, Prepared, Owner, Branch, <<>>).
+
+push_repair(Session, Prepared, Owner, Branch, OldHead) ->
+    case git_sha({ok, <<OldHead/binary, "\n">>}) of
+        {ok, OldHead} when OldHead =/= <<"0000000000000000000000000000000000000000">> ->
+            push_leased(Session, Prepared, Owner, Branch, OldHead);
+        _ -> {error, <<"invalid exact fork lease for repair">>}
+    end.
+
+push_leased({_, GitOrigin, Ca, _, Token}, {Control, Temp, Env, Commit}, Owner, Branch, OldHead) ->
     Prefix = <<"Authorization: Basic ">>,
     Encoded = base64:encode(<<"x-access-token:", Token/binary>>),
     Header = <<Prefix/binary, Encoded/binary>>,
@@ -405,7 +415,7 @@ push({_, GitOrigin, Ca, _, Token}, {Control, Temp, Env, Commit}, Owner, Branch) 
     GitEnv = git_config(Config, 0, Env#{"GIT_CONFIG_COUNT" => integer_to_list(length(Config))}),
     case git(Control, Temp, GitEnv,
              ["-c", "credential.helper=", "push", "--porcelain", "--no-verify", "--no-follow-tags", "--signed=false",
-              <<"--force-with-lease=", Ref/binary, ":">>, "--", Destination,
+              <<"--force-with-lease=", Ref/binary, ":", OldHead/binary>>, "--", Destination,
               <<Commit/binary, ":", Ref/binary>>], 60) of
         {ok, _} -> {ok, nil};
         _ -> {error, <<"fork push acknowledgement was not confirmed">>}

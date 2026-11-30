@@ -312,6 +312,21 @@ Confirm the accepted refresher, provider, scratch, checker and publisher against
 
 `pnp-gleam-feedback.service` reads confirmed native publication receipts; it verifies the exact own PR/head/blob before enrolling it with the read-only PR observer. Discovery does not authorize checking, pushing or replaying a repair. Watch exact feedback and confirmed publication separately from public Discussion and policy signals. Preserve the pinned pre-Gleam checkout while any read-only feed or observer still references it. Do not pull the new `main` into the live checkout; use a separate worktree for builds and documentation.
 
+### Repair an exact rejected native PR
+
+Only an authoritative upstream **REJECTED** for the exact current head, added blob, assigned statement, and ordinary prove mode qualifies. A comment, generic failure, `FAULT`, changed/closed PR, accepted path, or withdrawn unit never qualifies. The original native grant is provenance; the repair changes no desk state and does not require taking or renewing a lease.
+
+Stage a candidate in a real owner-private `0700` directory with the original Lean basename. Review the candidate and queue it explicitly; neither the feedback observer nor a workflow agent may queue one automatically:
+
+```sh
+proof-runtime desk-owner STATE queue-repair PR CHECKER_RUN OLD_HEAD OLD_BLOB PRIVATE_DIR SHA256
+proof-runtime desk-owner STATE repair-status PR
+```
+
+The owner revalidates the authoritative checker evidence, freezes exactly the supplied SHA-256, and kernel-checks it at the original pin. Checking starts only when no lease scope needs service. The sole publication writer rechecks STOP, withdrawal, statement, current PR/head/blob and upstream settlement, then records the proposed commit and blob before a single expected-head Git push to the original branch. It never opens a new PR. After reservation, even a refused, interrupted, or unanswered push remains fenced until exact fork and PR readback; do not replay or manually update that branch. The observer follows the latest exact confirmed repair head.
+
+Configure the owner and operator command environment with `PNP_REPAIR_CONFIG` (absolute owner-private JSON) and `PNP_REPAIR_CONFIG_SHA256` (exact file hash). The JSON contains `inputs` (`pin`, `source`, `lean`, `lean_path`, `tools`, `checker`, using the existing registered production verifier), `evidence_tool`, and `evidence_sha256`. Install the reviewed `tools/repair-evidence.py` at mode `0500` in a private `0700` directory; its read-only `repair_inbox` imports come from the reviewed observer checkout. Use the trusted `PNP_BWRAP` binary for the owner verifier. Omission disables new repair processing but not readback of an outstanding repair. Do not change the verifier or roll back to an owner that does not know the repair fence until queued/checking/checked work is disposed of and every `push` is reconciled. Never restore an older journal.
+
 ### Rolling out proof-worker logic
 
 The five slots belong to the sole desk owner, not to individual worker generations. **Spillover** switches which generation receives new admission reservations on the same registry. It does not change capacity or desk timing, transfer lease or publication authority, or move existing scopes.
