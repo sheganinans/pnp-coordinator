@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only live Gleam status socket for Project Lead
+
+[Socket]
+ListenStream=/run/pnp-gleam-query.sock
+SocketUser=root
+SocketGroup=pnp-lead
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+TriggerLimitIntervalSec=0
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

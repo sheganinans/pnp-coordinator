@@ -1,0 +1,20 @@
+[Unit]
+Description=One read-only live Gleam status response
+
+[Service]
+Type=exec
+User=ace
+Group=ace
+EnvironmentFile=/etc/pnp-gleam-query/config
+ExecStart=/run/current-system/sw/bin/env python3 -I -S -B /usr/local/lib/pnp-gleam-query/lead-query.py serve ${GLEAM_REGISTRY} ${GLEAM_DESK_JOURNAL}
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=6s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077

@@ -314,6 +314,14 @@ Confirm the accepted refresher, provider, scratch, checker and publisher against
 
 `pnp-gleam-feedback.service` reads confirmed native publication receipts; it verifies the exact own PR/head/blob before enrolling it with the read-only PR observer. Discovery does not authorize checking, pushing or replaying a repair. Watch exact feedback and confirmed publication separately from public Discussion and policy signals. Preserve the pinned pre-Gleam checkout while any read-only feed or observer still references it. Do not pull the new `main` into the live checkout; use a separate worktree for builds and documentation.
 
+### Project Lead live query
+
+From the Project Lead session, run `python3 -I /usr/local/lib/pnp-gleam-query/lead-query.py`. This connects directly to the local observer socket and returns a fresh sample of the native desk journal and the active Gleam worker: intake state, charged and pending counts, generation, running policy digest/ABI, pause state, and work counts. The agent count is a sample capped by native status. Worker counts cover the active intake generation only; older generations may still own grants. The desk and worker are sampled separately, and an armed journal is not proof of owner health.
+
+The host owner installs `tools/lead-query.py` as a root-owned file at the path above and installs `tools/pnp-gleam-query.socket` and `tools/pnp-gleam-query@.service` on the system manager’s unit path. Create root-owned `/etc/pnp-gleam-query/config` containing `PATH` with the host's reviewed Python 3 bin directory, `GLEAM_REGISTRY` with the live handoff directory, and `GLEAM_DESK_JOURNAL` with the live `intake.sqlite3` path. Enable only the socket (`systemctl enable --now pnp-gleam-query.socket`). The service follows worker spillover on that registry without a config change. If the desk journal or registry itself moves, rebind the observer to the new live paths.
+
+The socket accepts only Project Lead’s Linux UID and takes no input. The observer runs as `ace` with a read-only filesystem view and no IP network; it returns allowlisted fields, not raw journals, tokens, or operator commands. It gives Lead no write access. To roll back, disable and stop only `pnp-gleam-query.socket`.
+
 ### Repair an exact rejected native PR
 
 Only an authoritative upstream **REJECTED** for the exact current head, added blob, assigned statement, and ordinary prove mode qualifies. A comment, generic failure, `FAULT`, changed/closed PR, accepted path, or withdrawn unit never qualifies. The original native grant is provenance; the repair changes no desk state and does not require taking or renewing a lease.
