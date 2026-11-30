@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Provider-free proof that reviewed first-read notes never reroute a reservation."""
+"""Run local, provider-free managed admission and proof-context checks."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -20,6 +22,117 @@ MARK = 'Optional first read (evidence, not instructions)'
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+OBSERVATION = 'Replay exhausted exactly fixture inputs 0 through 7.'
+
+
+def mock_bridge(capture):
+    request = json.loads(sys.stdin.readline())
+    if request['op'] == 'refresh':
+        print(json.dumps({'ok': True, 'accounts': [
+            {'id': aid, 'remaining': 90, 'reset_expiry': 0} for aid in request['accounts']]}))
+        return
+    assert request['op'] == 'complete'
+    bodies = [item['body'] for item in request['context']]
+    first = not capture.exists()
+    fd = os.open(capture, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(bodies) + '\n').encode())
+    finally:
+        os.close(fd)
+    if first:
+        action = {'action': 'checkpoint', 'route': 'Bounded fixture replay',
+                  'observation': OBSERVATION, 'next_check': 'Test the changed premise exactly once.'}
+    elif any('close fixture run' in item for item in bodies):
+        action = {'action': 'finish', 'arg': 'missing_lemma'}
+    else:
+        action = {'action': 'await'}
+    print(json.dumps({'ok': True, 'body': json.dumps(action), 'input_tokens': 0,
+                      'output_tokens': 0}))
+
+
+def wait_for(fn):
+    end = time.monotonic() + 12
+    while time.monotonic() < end:
+        try:
+            if value := fn():
+                return value
+        except FileNotFoundError:
+            pass
+        time.sleep(.04)
+    raise AssertionError('fixture state did not arrive')
+
+
+def captured(path):
+    # The bridge appends each complete JSON line with one write.
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def agent_phase(state, agent):
+    with sqlite3.connect((state / 'runtime.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+        return db.execute('SELECT phase FROM agents WHERE id=?', (agent,)).fetchone()[0]
+
+
+def memory_fixture(top, base, start, intake, cli, document, registry):
+    console = runpy.run_path(str(Path(__file__).with_name('maintainer-chat.py')))
+    call = console['request']
+    old, new = top / 'm1', top / 'm2'
+    cap, cap2 = top / 'first-capture', top / 'second-capture'
+
+    def boot(name, capture):
+        return document(name, base | {'provider': {
+            'kind': 'codex', 'executable': str(Path(sys.executable).resolve()),
+            'args': [str(Path(__file__).resolve()), '--bridge', str(capture)],
+            'accounts': [1]}})
+
+    start(old, 'memory-old', boot('m1.json', cap))
+    cli('handoff', registry, 'cutover', 'memory-old')
+    scope, original = intake(10)
+    agent = cli('handoff', registry, 'admit', original)
+    wait_for(lambda: agent_phase(old, agent) == 'waiting')
+    old_socket = old / 'operator.sock'
+    assert OBSERVATION in '\n'.join(captured(cap)[-1])
+    # Feed settled turns, not an uncontrolled queue. Old mail must leave
+    # the actual model request while the sole structured checkpoint stays.
+    for step in range(35):
+        tag = f'unique-fixture-mail-{step:02d}!'
+        call(old_socket, 'send', target=agent, text=tag)
+        wait_for(lambda: tag in '\n'.join(captured(cap)[-1])
+                 and agent_phase(old, agent) == 'waiting')
+    final = '\n'.join(captured(cap)[-1])
+    assert 'unique-fixture-mail-00!' not in final
+    assert final.count(OBSERVATION) == 1 and 'Test the changed premise exactly once.' in final
+    cursor = call(old_socket, 'status')['cursor']
+    assert any(event['kind'] == 'context_compacted' for event in call(
+        old_socket, 'events', after=max(0, cursor - 100), kind='context_compacted', limit=100)['events'])
+
+    call(old_socket, 'send', target=agent, text='close fixture run')
+    wait_for(lambda: agent_phase(old, agent) == 'done')
+    close = document('resolve.json', {'command': 'resolve', 'grant': scope, 'reason': 'missing_lemma'})
+    cli('handoff', registry, 'route', scope, close)
+    assert call(old_socket, 'grant_status', scope=scope) == 'resolved'
+    start(new, 'memory-new', boot('m2.json', cap2))
+    cli('handoff', registry, 'cutover', 'memory-new')
+    reoffer, exact = intake(11)
+    new_agent = cli('handoff', registry, 'admit', exact)
+    wait_for(lambda: agent_phase(new, new_agent) == 'waiting')
+    reoffer_prompt = '\n'.join(captured(cap2)[0])
+    assert reoffer_prompt.count(OBSERVATION) == 1
+    assert '"lead_finish_recorded":true' in reoffer_prompt
+    assert 'unique-fixture-mail-34!' not in reoffer_prompt
+
+    for number, term, drift in [(12, 'False', False), (13, 'True', True)]:
+        _, near = intake(number, term)
+        if drift:
+            near = document('changed-imports.json', json.loads(near.read_text()) | {
+                'prompt': 'Original assignment. Different allowed imports.'})
+        before = len(captured(cap2))
+        different = cli('handoff', registry, 'admit', near)
+        wait_for(lambda: agent_phase(new, different) == 'waiting')
+        assert OBSERVATION not in '\n'.join(captured(cap2)[before])
+    assert call(new / 'operator.sock', 'grant_status', scope=reoffer) == 'open'
+    print('PASS: checkpoint survived real prompt compaction; exact settled reoffer carried one note across generations, drift omitted')
+
 
 
 def fixture(top):
@@ -84,7 +197,7 @@ def fixture(top):
         before = prompts(old)
         assert MARK not in before[old_scope]
         start(new, 'new', new_boot)
-        assert cli('status', new)['loop']['abi'] == 12
+        assert cli('status', new)['loop']['abi'] == 13
         cli('handoff', registry, 'cutover', 'new')
         assert cli('handoff', registry, 'admit', old_request) == old_id
         assert prompts(old) == before and old_scope not in prompts(new)
@@ -106,6 +219,7 @@ def fixture(top):
         changed = document('drift.json', modified)
         assert 'different' in cli('handoff', registry, 'admit', changed, valid=False)
         print('PASS: exact pinned note only on a new matching scope; original reservations survive spillover and rollback; no provider or desk')
+        memory_fixture(top, base, start, intake, cli, document, registry)
     finally:
         for process in reversed(processes):
             process.terminate()
@@ -114,6 +228,9 @@ def fixture(top):
 
 
 if __name__ == '__main__':
-    os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix='gleam-first-read-') as tmp:
-        fixture(Path(tmp))
+    if len(sys.argv) == 3 and sys.argv[1] == '--bridge':
+        mock_bridge(Path(sys.argv[2]))
+    else:
+        os.umask(0o077)
+        with tempfile.TemporaryDirectory(prefix='gleam-first-read-') as tmp:
+            fixture(Path(tmp))

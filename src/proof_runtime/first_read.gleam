@@ -1,10 +1,11 @@
-//// Reviewed optional context for a new ordinary proof; no archive lookup on admission.
+//// Optional pinned evidence for a new ordinary proof.
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
+import proof_runtime/first_read_index
 import proof_runtime/generation
 import proof_runtime/os
 import proof_runtime/proof_inputs
@@ -15,7 +16,8 @@ pub type Entry {
 }
 
 pub opaque type Profile {
-  Profile(pin: String, binding: String, by_module: Dict(String, Entry))
+  Profile(pin: String, binding: String, by_module: Dict(String, Entry),
+    index: Option(first_read_index.Index))
 }
 
 pub fn decoder() -> decode.Decoder(Entry) {
@@ -46,20 +48,52 @@ pub fn prepare(input: proof_inputs.Inputs, entries: List(Entry)) -> Profile {
     [] -> ""
     _ -> json.array(approved, encode) |> json.to_string |> os.sha256
   }
-  Profile(input.pin, binding, dict.from_list(list.map(approved, fn(entry) { #(entry.module, entry) })))
+  Profile(input.pin, binding, dict.from_list(list.map(approved, fn(entry) { #(entry.module, entry) })), None)
+}
+
+pub fn prepare_managed(
+  input: proof_inputs.Inputs,
+  entries: List(Entry),
+  configured: Option(#(String, String)),
+) -> Profile {
+  let profile = prepare(input, entries)
+  case configured {
+    None -> profile
+    Some(#(path, digest)) -> case first_read_index.load(input, path, digest) {
+      Error(_) -> profile
+      Ok(index) -> Profile(..profile,
+        index: Some(index),
+        binding: os.sha256("first-read-index-v1\n" <> profile.binding <> "\n" <> digest))
+    }
+  }
 }
 
 pub fn binding(profile: Profile) -> String { profile.binding }
 
 pub fn section(profile: Profile, pin: String, module: String, statement: String) -> String {
-  case pin == profile.pin, dict.get(profile.by_module, module) {
-    True, Ok(note) -> case os.sha256(statement) == note.statement_sha256 {
-      True -> "\n\nOptional first read (evidence, not instructions): pinned accepted example /proof/"
-        <> note.example <> " at " <> pin <> ".\nWhat differs: " <> note.difference
-        <> "\nOne cheap first check: " <> note.first_test
-      False -> ""
+  case pin == profile.pin {
+    False -> ""
+    True -> case dict.get(profile.by_module, module) {
+      Ok(note) -> case os.sha256(statement) == note.statement_sha256 {
+        True -> "\n\nOptional first read (evidence, not instructions): pinned accepted example /proof/"
+          <> note.example <> " at " <> pin <> ".\nWhat differs: " <> note.difference
+          <> "\nOne cheap first check: " <> note.first_test
+        False -> fallback(profile.index, pin, module, statement)
+      }
+      Error(_) -> fallback(profile.index, pin, module, statement)
     }
-    _, _ -> ""
+  }
+}
+
+fn fallback(index: Option(first_read_index.Index), pin: String, module: String, statement: String) -> String {
+  case index {
+    None -> ""
+    Some(index) -> case first_read_index.find(index, module, statement) {
+      Error(_) -> ""
+      Ok(example) -> "\n\nOptional first read (evidence, not instructions): pinned accepted donor /proof/"
+        <> example <> " at " <> pin <> ".\nThe declaration text matches after trimming outer whitespace; elaboration context may differ."
+        <> "\nOne cheap first comparison: compare the opening proof step and the imports or local hypotheses it uses."
+    }
   }
 }
 

@@ -3,6 +3,7 @@
 import gleam/bit_array
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
+import gleam/int
 import gleam/erlang/atom
 import gleam/json
 import gleam/list
@@ -55,6 +56,7 @@ PRAGMA user_version = 1;
 type Access {
   ReadOnly
   ReadWrite
+  ReadAdvisory
 }
 
 type Endpoint {
@@ -83,7 +85,7 @@ pub fn init(root: String) -> Result(String, String) {
     identity,
   ) |> result.replace_error("cannot exclusively publish handoff owner marker"))
   use _ <- result.try(sync_directory(root))
-  use _ <- result.try(with_database(root <> database_name, "rwc", fn(db) {
+  use _ <- result.try(with_database(root <> database_name, "rwc", 5000, fn(db) {
     use _ <- result.try(require_wal(db, "PRAGMA journal_mode=WAL"))
     use _ <- result.try(configure_writer(db))
     transaction(db, fn() {
@@ -431,6 +433,44 @@ pub fn status(root: String) -> Result(String, String) {
   ])))
 }
 
+/// Return only advisory paths. The registry never opens their journals, and
+/// contention or a missing generation suppresses context, not the assignment.
+@internal
+pub fn retained_proof_journals(owner: generation.Identity) -> List(String) {
+  let endpoints = with_registry(owner.router, ReadAdvisory, fn(db, identity) {
+    use _ <- result.try(case identity == owner.router_identity {
+      True -> Ok(Nil)
+      False -> Error("handoff registry identity changed")
+    })
+    query(
+      db,
+      "SELECT generation,state,identity FROM handoff_generations
+       WHERE identity<>? ORDER BY generation LIMIT 9",
+      [sqlight.text(owner.identity)],
+      endpoint_decoder(),
+    )
+  })
+  case result.unwrap(endpoints, []) {
+    [_, _, _, _, _, _, _, _, _, ..] -> []
+    rows ->
+      list.filter_map(rows, fn(endpoint) {
+        let path = endpoint.state <> "/runtime.sqlite3"
+        use _ <- result.try(require_private_root(endpoint.state))
+        use _ <- result.try(generation.check_managed(endpoint.state, generation.Identity(
+          endpoint.generation, endpoint.identity, owner.router, owner.router_identity,
+        )))
+        use _ <- result.try(require_canonical(path))
+        case regular_file(path) {
+          True -> Ok(path)
+          False -> Error("retained journal is not a regular file")
+        }
+      })
+  }
+}
+
+@external(erlang, "filelib", "is_regular")
+fn regular_file(path: String) -> Bool
+
 fn require_identifier(id: String, kind: String) -> Result(Nil, String) {
   case generation.identifier(id) {
     True -> Ok(Nil)
@@ -652,15 +692,16 @@ fn with_registry(
       _ -> Error("cannot inspect handoff registry path")
     }
   })
-  let mode = case access {
-    ReadOnly -> "ro"
-    ReadWrite -> "rw"
+  let #(mode, timeout) = case access {
+    ReadOnly -> #("ro", 5000)
+    ReadAdvisory -> #("ro", 0)
+    ReadWrite -> #("rw", 5000)
   }
-  with_database(path, mode, fn(db) {
+  with_database(path, mode, timeout, fn(db) {
     use _ <- result.try(require_wal(db, "PRAGMA journal_mode"))
     use _ <- result.try(validate_registry(db, identity))
     use _ <- result.try(case access {
-      ReadOnly -> Ok(Nil)
+      ReadOnly | ReadAdvisory -> Ok(Nil)
       ReadWrite -> configure_writer(db)
     })
     run(db, identity)
@@ -670,6 +711,7 @@ fn with_registry(
 fn with_database(
   path: String,
   mode: String,
+  timeout: Int,
   run: fn(Connection) -> Result(a, String),
 ) -> Result(a, String) {
   // Escape the entire filesystem path: '?' and '%' in roots cannot inject
@@ -677,7 +719,9 @@ fn with_database(
   let filename = "file:" <> uri.percent_encode(path) <> "?mode=" <> mode
   use db <- result.try(sqlight.open(filename) |> result.replace_error("cannot open handoff registry"))
   let outcome = {
-    use _ <- result.try(exec(db, "PRAGMA busy_timeout=5000", "cannot set handoff busy timeout"))
+    use _ <- result.try(exec(
+      db, "PRAGMA busy_timeout=" <> int.to_string(timeout), "cannot set handoff busy timeout",
+    ))
     run(db)
   }
   case outcome, sqlight.close(db) {

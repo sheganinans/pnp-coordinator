@@ -55,7 +55,16 @@ fn start_config() {
   use github <- decode.optional_field("github", None, decode.optional(github_decoder()))
   use scratch <- decode.optional_field("scratch_volume", None, decode.optional(scratch_decoder()))
   use notes <- decode.optional_field("first_read", [], decode.list(first_read.decoder()))
-  decode.success(#(input, provider, github, reload_supervisor, scratch, notes))
+  use index <- decode.optional_field(
+    "first_read_index", None, decode.optional(first_read_index_decoder()),
+  )
+  decode.success(#(input, provider, github, reload_supervisor, scratch, notes, index))
+}
+
+fn first_read_index_decoder() {
+  use path <- decode.field("path", decode.string)
+  use digest <- decode.field("sha256", decode.string)
+  decode.success(#(path, digest))
 }
 
 fn scratch_decoder() {
@@ -281,11 +290,11 @@ fn run(args: List(String)) -> Result(String, String) {
 
 fn serve(state, file, managed) {
   use _ <- result.try(os.mkdir_private(state))
-  use #(input, provider, github, reload_supervisor, scratch, notes) <-
+  use #(input, provider, github, reload_supervisor, scratch, notes, index) <-
     result.try(read_json(file, start_config()))
   use _ <- result.try(proof_inputs.validate(input))
   let catalog = case managed {
-    Some(_) -> first_read.prepare(input, notes)
+    Some(_) -> first_read.prepare_managed(input, notes, index)
     None -> first_read.prepare(input, [])
   }
   let config = runtime.Config(state, input.pin, input.environment, provider, github, catalog)

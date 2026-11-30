@@ -1,4 +1,4 @@
-//// Replaceable coordinator and tool catalog. Only step_v12 crosses the live ABI.
+//// Replaceable coordinator and tool catalog. Only step_v13 crosses the live ABI.
 
 import gleam/dict
 import gleam/dynamic.{type Dynamic}
@@ -16,6 +16,7 @@ import proof_runtime/first_read
 import proof_runtime/github
 import proof_runtime/github_journal as discussions
 import proof_runtime/github_ops
+import proof_runtime/handoff
 import proof_runtime/mail_journal as mail
 import proof_runtime/message_history
 import proof_runtime/model
@@ -23,6 +24,7 @@ import proof_runtime/journal
 import proof_runtime/os
 import proof_runtime/protocol
 import proof_runtime/proof_directory
+import proof_runtime/proof_memory
 import proof_runtime/provider
 import proof_runtime/runtime.{
   type Effect, type EffectResult, type Event, type Turn, Command, Freeze,
@@ -156,7 +158,7 @@ fn control(state: State, command: Control) -> #(State, String) {
         Error(reason) -> protocol.error(reason)
       },
     )
-    Start(id, prompt, mod, term, file, pin) -> {
+    Start(id, prompt, mod, term, file, pin, live) -> {
       let pin = option.unwrap(pin, state.config.pin)
       let reply = case
         identifier(id)
@@ -167,26 +169,18 @@ fn control(state: State, command: Control) -> #(State, String) {
         && present(prompt, 20_000)
       {
         True -> {
-          let note = case store.ordinary_scope(id) && mod == "PEqualNP.Outside." <> string.drop_end(file, 5) {
-            True -> first_read.section(state.config.first_read, pin, mod, term)
-            False -> ""
+          let spec = store.Grant(mod, term, file)
+          let rendered = prompt <> "\nExact theorem: " <> mod <> " : " <> term
+            <> "\nCandidate filename: " <> file <> "\nProof pin: " <> pin
+          case runtime.admission_generation(state.host),
+            store.ordinary_scope(id) && mod == "PEqualNP.Outside." <> string.drop_end(file, 5) {
+            Some(identity), True ->
+              as_id(store.start_ordinary(
+                db, id, spec, rendered <> first_read.section(state.config.first_read, pin, mod, term),
+                pin, proof_memory.Binding(prompt, live), handoff.retained_proof_journals(identity),
+              ))
+            _, _ -> as_id(store.start(db, id, spec, rendered, pin))
           }
-          as_id(store.start(
-            db,
-            id,
-            store.Grant(mod, term, file),
-            prompt
-              <> "\nExact theorem: "
-              <> mod
-              <> " : "
-              <> term
-              <> "\nCandidate filename: "
-              <> file
-              <> "\nProof pin: "
-              <> pin
-              <> note,
-            pin,
-          ))
         }
         False -> protocol.error("invalid archived grant specification")
       }
@@ -444,7 +438,7 @@ fn observe_limit(state: State, observed: EffectResult) -> State {
 }
 
 @internal
-pub fn step_v12(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
+pub fn step_v13(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
   let db = runtime.database(host)
   let config = runtime.config(host)
   let state = case stored_usage(memory, memory_schema), event {
@@ -650,7 +644,7 @@ fn plan_model(state: State, claim: store.Claim, profile: model.Profile) -> Plan 
     claim.account,
     provider.Prompt(
       instruction(a) <> upstream_instructions(state.config.github, a),
-      session, [brief, ..claim.context], profile,
+      session, [brief, ..list.append(claim.context, store.proof_context(state.db, a))], profile,
     ),
   ))
 }
@@ -783,6 +777,13 @@ fn tool(a: store.Agent) -> decode.Decoder(Result(Plan, String)) {
     }
     "await", _, _ -> decode.success(Ok(Local(store.Park)))
     "submit", _, "lead" -> text_tool(100, fn(file) { Ok(Run(Freeze(file))) })
+    "checkpoint", _, "lead" ->
+      case store.ordinary_lead(a) {
+        False -> decode.success(Error("checkpoint is only available to an ordinary proof lead"))
+        True -> decode.map(proof_memory.checkpoint_decoder(), fn(checkpoint) {
+          result.map(checkpoint, fn(value) { Local(store.Checkpoint(value)) })
+        })
+      }
     "finish", _, "lead" -> {
       text_tool(8000, fn(text) {
         case store.ordinary_lead(a) && !store.valid_ordinary_finish(text) {
@@ -946,7 +947,9 @@ fn instruction(agent: store.Agent) -> String {
       <> tools
       <> "You own this exact grant. Start with the nearest applicable accepted proof and test the first changed premise cheaply. Delegate a bounded question only if the answer could change your route. Submit (exact candidate basename in arg) to freeze and verify; do not delay a complete candidate for advisory review. A local check is not upstream acceptance. "
       <> case store.ordinary_lead(agent) {
-        True -> "When no concrete route remains, finish promptly with exactly one listed desk reason in arg, for example missing_lemma. Do not add any other text. Keep evidence already obtained in a separate scratch note or a message to a known persistent peer; do not delay finish to gather more. "
+        True ->
+          "When a decisive check changes the route, optionally save a checkpoint with route, observation, and next_check as short single-line JSON fields. Include exact bounds and distinguish observation from inference. This survives history compaction and is never required to submit or finish. "
+          <> "When no concrete route remains, finish promptly with exactly one listed desk reason in arg, for example missing_lemma. Do not add any other text. Keep evidence already obtained in a separate scratch note or a message to a known persistent peer; do not delay finish to gather more. "
         False -> "When no concrete route remains, finish (short reason and evidence in arg) to request closure promptly. "
       }
       <> "Retain the closest witness, search bounds, what was ruled out, and a replay reference and next discriminating check if already known. An inconclusive search or near miss is not a verdict. On a reoffer, do not retry the same search unchanged."
@@ -1025,6 +1028,7 @@ fn interpret(agent: store.Agent, observed: EffectResult) -> store.Transition {
 
 fn model_action(agent: store.Agent, body: String) -> store.Transition {
   case parse_tool(agent, body) {
+    Ok(Local(store.Checkpoint(_))) -> store.QueueCheckpoint(body)
     Ok(next) -> store.Ready(plan_lane(next), body)
     Error(reason) -> store.Reply(reason)
   }
@@ -2082,7 +2086,7 @@ fn upstream_instructions(config, agent) {
 // View names and argument schemas below are replaceable policy, not variants
 // in the host's request envelope.
 type Control {
-  Start(String, String, String, String, String, Option(String))
+  Start(String, String, String, String, String, Option(String), Bool)
   Resolve(String, String)
   ResolveResearch(Int, String)
   Persistent(String, Option(String))
@@ -2170,7 +2174,8 @@ fn control_decoder(name: String) -> decode.Decoder(Control) {
       use statement <- decode.field("statement", decode.string)
       use file <- decode.field("file", decode.string)
       use pin <- decode.optional_field("proof_pin", None, decode.map(decode.string, Some))
-      decode.success(Start(id, brief, module_name, statement, file, pin))
+      use live <- decode.optional_field("live_handoff", False, decode.bool)
+      decode.success(Start(id, brief, module_name, statement, file, pin, live))
     }
     "resolve" -> {
       use id <- decode.field("grant", decode.string)
