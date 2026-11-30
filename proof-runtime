@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+shipment=$root/build/erlang-shipment/entrypoint.sh
+
+if [[ ${1:-} == build && $# -eq 1 ]]; then
+  cd -- "$root"
+  out=$root/.workdir/bin
+  mkdir -p -- "$out"
+  cc -std=c11 -O2 -Wall -Wextra -Werror tools/freeze_candidate.c -o "$out/freeze-candidate"
+  cc -std=c11 -O2 -Wall -Wextra -Werror tools/proof_sandbox_driver.c -o "$out/proof-sandbox-driver"
+  exec gleam export erlang-shipment
+fi
+
+[[ $# -ge 2 && -x "$shipment" ]] || { echo 'Run ./proof-runtime build first.' >&2; exit 1; }
+action=$1
+state=$2
+shift 2
+case $action in serve|serve-managed|handoff) mkdir -p -- "$state";; esac
+if [[ ( $action == ordinary || $action == desk-owner ) && ${1:-} == init ]]; then mkdir -p -- "$state"; fi
+[[ ! -L "$state" && -d "$state" ]] || { echo 'Expected real state directory.' >&2; exit 1; }
+state=$(realpath -e -- "$state")
+[[ $(stat -c '%u:%a' -- "$state") == "$(id -u):700" ]] || { echo 'State must be owner-held and mode 0700.' >&2; exit 1; }
+if [[ $action == serve-managed ]]; then
+  [[ $# == 3 ]] || { echo 'Expected GENERATION HANDOFF_ROOT CONFIG.' >&2; exit 1; }
+  router=$2
+  mkdir -p -- "$router"
+  [[ ! -L "$router" ]] || { echo 'Expected real handoff directory.' >&2; exit 1; }
+  router=$(realpath -e -- "$router")
+  [[ $router != "$state" && $(stat -c '%u:%a' -- "$router") == "$(id -u):700" ]] ||
+    { echo 'Handoff root must be distinct, owner-held, and mode 0700.' >&2; exit 1; }
+  set -- "$1" "$router" "$3"
+fi
+if [[ $action == ordinary ]]; then
+  lock=$state/ordinary.lock
+  [[ ! -L "$lock" ]] || exit 1
+  exec 9>>"$lock"
+  flock -n 9 || { echo 'Another command owns the ordinary slot.' >&2; exit 1; }
+  unset PNP_ORDINARY_BINDING_LOCK
+  if [[ ( ${1:-} == init && $# == 4 ) || ( ${1:-} == retire && $# == 2 ) ]]; then
+    [[ ! -L "$2" && -d "$2" ]] || { echo 'Expected real handoff directory.' >&2; exit 1; }
+    router=$(realpath -e -- "$2")
+    [[ $router != "$state" && $(stat -c '%u:%a' -- "$router") == "$(id -u):700" ]] ||
+      { echo 'Handoff root must be distinct, owner-held, and mode 0700.' >&2; exit 1; }
+    # Serialize the retirement fence with init in other ordinary state roots.
+    # Desk-owner init still races only on the exclusive active marker.
+    exec 6<"$router"
+    flock -n 6 || { echo 'Another command is updating the ordinary registry binding.' >&2; exit 1; }
+    export PNP_ORDINARY_BINDING_LOCK="$router"
+    if [[ $1 == retire ]]; then
+      for journal in "$state/ordinary.sqlite3"{,-wal,-shm}; do
+        if [[ $journal == "$state/ordinary.sqlite3" || -e $journal || -L $journal ]]; then
+          [[ -f $journal && ! -L $journal && $(stat -c '%u:%a' -- "$journal") == "$(id -u):600" ]] ||
+            { echo 'Expected the original owner-private ordinary journal.' >&2; exit 1; }
+        fi
+      done
+    fi
+    subcommand=$1
+    shift 2
+    set -- "$subcommand" "$router" "$@"
+  fi
+  # The production FFI accepts desk calls only from a launcher that holds
+  # the outgoing scheduler's exact lock. Do not hold it for local STOP.
+  unset PNP_ORDINARY_DESK_SERIALIZED
+  case ${1:-} in
+    import|renew|release|reconcile|observe)
+      if [[ -n ${PNP_ORDINARY_DESK_LOCK:-} ]]; then
+        desk_lock=$PNP_ORDINARY_DESK_LOCK
+        [[ $desk_lock == /* && ! -L $desk_lock && -f $desk_lock &&
+           $(stat -c '%u:%a' -- "$desk_lock") == "$(id -u):600" ]] ||
+          { echo 'Expected the existing owner-private Proof Ops desk lock.' >&2; exit 1; }
+        exec 7<"$desk_lock"
+        flock -n 7 || { echo 'Proof Ops owns the desk transport; nothing sent.' >&2; exit 1; }
+        export PNP_ORDINARY_DESK_SERIALIZED=1
+        case $1 in
+          renew|release)
+            desk_post=${PNP_ORDINARY_DESK_POST:-}
+            [[ $desk_post == /* && -f $desk_post && -x $desk_post ]] ||
+              { echo 'Production desk writes require the reviewed Proof Ops pacing wrapper; nothing sent.' >&2; exit 1; }
+            desk_work=$(dirname -- "$(dirname -- "$desk_lock")")
+            post=release
+            if [[ $1 == renew ]]; then post=beat; fi
+            exec "$desk_post" "$desk_work" 7 "$post" -- "$shipment" run "$action" "$state" "$@"
+            ;;
+        esac
+        exec timeout -k 1s 10s "$shipment" run "$action" "$state" "$@"
+      fi
+      ;;
+  esac
+fi
+unset PNP_NATIVE_INTAKE_OWNER
+if [[ $action == desk-owner ]]; then
+  case ${1:-} in
+    init|serve|clear-stop|repace-empty)
+      lock=$state/intake.lock
+      [[ ! -L "$lock" ]] || { echo 'Native intake lock is not a real file.' >&2; exit 1; }
+      exec 9<>"$lock"
+      flock -n 9 || { echo 'Another native desk owner holds this journal.' >&2; exit 1; }
+      export PNP_NATIVE_INTAKE_OWNER="$state"
+      ;;
+  esac
+fi
+if [[ $action == serve || $action == serve-managed ]]; then
+  lock=$state/daemon.lock
+  [[ ! -L "$lock" ]] || exit 1
+  exec 9>"$lock"
+  flock -n 9 || { echo 'Another daemon owns this state.' >&2; exit 1; }
+  socket=$state/operator.sock
+  [[ ! -L "$socket" ]] || exit 1
+  if [[ -S "$socket" ]]; then rm -- "$socket"; fi
+fi
+if [[ $action == watch-reports ]]; then
+  lock=$state/console-alerts.lock
+  [[ ! -L "$lock" ]] || exit 1
+  exec 8>>"$lock"
+  flock -n 8 || { echo 'Another operator console is watching reports for this state.' >&2; exit 1; }
+fi
+export PROOF_FREEZE_BIN=${PROOF_FREEZE_BIN:-$root/.workdir/bin/freeze-candidate}
+export PNP_SANDBOX_DRIVER=${PNP_SANDBOX_DRIVER:-$root/.workdir/bin/proof-sandbox-driver}
+exec "$shipment" run "$action" "$state" "$@"
