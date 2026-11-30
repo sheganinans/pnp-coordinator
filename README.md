@@ -189,6 +189,26 @@ The reloadable maintainer charter owns the gap between supported upstream behavi
 
 A local check, confirmed submission, upstream acceptance, and merge are different facts. For a reusable technique, the maintainer records the exact source/check level, intended grant and first changed premise, then can send it to the active lead directly. The lead decides whether to use it and never waits for it to submit. On an inconclusive ordinary closeout, `finish.arg` is one exact desk reason such as `missing_lemma`, with no appended text. Keep available evidence in a separate scratch note or message to a known persistent peer; do not delay handback to collect more. Free-text research or standalone closeout reports keep their separate contract.
 
+### Proof Ops and maintainer coordination
+
+Use the state of the one generation that owns `persistent:maintainer`. Keep its `watch-reports` listener attached in Proof Ops. This is separate from both direct operator chat and the Project Lead mailbox; worker spillover does not move it.
+
+For a material incident, Proof Ops sends an exact `maintenance.review` event: case ID, observation and pin or UTC window, impact on reliability or accepted proof PRs per hour, and one bounded question. Use one stable `event_id` per changed premise; if the reply was lost, retry only the identical event. Do not forward private receipts, credentials, raw logs, or every upstream alert. The maintainer responds via `report` with the same case ID, evidence and limits, and the smallest next action and owner. Proof Ops reads the actual report, records its disposition, and routes material findings to Lead or the affected worker. A report does not authorize deployment or a desk write.
+
+Keep one weekly mail timer on `maintainer`. Each tick permits one review of available evidence and at most one bounded read-only check; if nothing material changed, the maintainer waits silently. Send urgent incidents immediately rather than waiting for the timer. No spawned work, new access, code activation, or interference with leased proofs.
+
+Use `./proof-runtime rpc "$WORKER_STATE" FILE` with a private regular JSON file carrying `{"command":"mail_config","step":{…}}`. On resume read back these two IDs; adopt them if present instead of resetting the timer's due time. Verify that an incident reaches one mailbox and follow the durable proof-ops report cursor for the response.
+
+| Purpose | `step` fields |
+|---|---|
+| Exact incident route | `action: mail_route`, `id: proof-ops-maintainer-v1`, `source: operator`, `topic: maintenance.review`, `target: maintainer` |
+| Weekly check-in | `action: mail_timer`, `id: proof-ops-weekly-v1`, `owner: maintainer`, `handler: mail`, `delay_ms: 604800000`, `period_ms: 604800000`, `text`: the bounded review instruction above |
+| Send changed evidence | `action: mail_emit`, `topic: maintenance.review`, `event_id`: exact case revision, `text`: bounded handoff |
+| Inspect | `action: mail_routes` or `action: mail_timers` |
+| Pause weekly reviews only | `action: mail_cancel`, `owner: maintainer`, `id: proof-ops-weekly-v1` |
+
+To also disable routed incidents, use `mail_unroute` with `id: proof-ops-maintainer-v1`. Neither action affects direct chat, active work, or desk authority.
+
 ### Research trees
 
 A persistent peer starts a tree with `{"action":"start_research","arg":"bounded research question"}`. The start receipt names the unique `research:…` scope and numeric lead ID. The lead and recursive specialists use the same scheduler, pinned toolbox, and private scratch as proof agents. Specialists use `report` to deliver evidence to their parent. Research cannot acquire or resolve a proof grant, submit a candidate, publish upstream, or activate runtime code. For a quick one-level review, peers can still use `spawn`.
