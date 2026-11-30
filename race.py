@@ -13,17 +13,23 @@ SHA = re.compile(r'[0-9a-f]{40}')
 
 def preflight(args):
     filename = getattr(args, 'value_filename', None)
-    gap, _ = receipt_fields(args.receipt, value_filename=filename, confirm_refute=True)
-    mode = gap.get('kind', 'check')
-    value = mode == 'value' or filename is not None
-    if mode == 'value' and args.ready is not None:
-        raise ValueError('value readiness requires its canonical candidate basename')
-    path = gap['file_form'] if mode == 'value' else gap['file']
+    cut_receipt_sha256 = None
     if args.cut is not None:
-        if value or mode != 'check' or gap.get('reductions') is not True:
-            raise ValueError('receipt does not authorize a reduction')
-        path = path.replace('/L_', '/R_').removesuffix('.lean') + f'_{args.cut}.lean'
-        mode = 'reduce'
+        if filename is not None:
+            raise ValueError('reductions do not take a value candidate')
+        import cut_grant
+
+        raw = args.receipt.read_bytes()
+        gap = cut_grant.bind(raw)
+        path, mode, value = cut_grant.path(gap, args.cut), 'reduce', False
+        cut_receipt_sha256 = digest(raw)
+    else:
+        gap, _ = receipt_fields(args.receipt, value_filename=filename, confirm_refute=True)
+        mode = gap.get('kind', 'check')
+        value = mode == 'value' or filename is not None
+        if mode == 'value' and args.ready is not None:
+            raise ValueError('value readiness requires its canonical candidate basename')
+        path = gap['file_form'] if mode == 'value' else gap['file']
     ref = args.ref
     if not SHA.fullmatch(ref) or subprocess.run(
         ['git', '-C', BASE, 'merge-base', '--is-ancestor', ref, 'refs/remotes/upstream/main'],
@@ -44,7 +50,9 @@ def preflight(args):
         record = json.loads(args.ready.read_bytes())
         if (record['gap'], record['path'], record['mode'], record['statement_sha256']) != (
             gap['id'], path, mode, digest(gap['statement'].encode())
-        ) or not SHA.fullmatch(record['git_blob']):
+        ) or not SHA.fullmatch(record['git_blob']) or (
+            cut_receipt_sha256 is not None and record.get('cut_receipt_sha256') != cut_receipt_sha256
+        ):
             raise ValueError('readiness record is not for this exact assignment and mode')
         subprocess.run(['bash', ROOT / 'proof.sh', 'compatible', record['base'], ref], check=True)
         if git(BASE, 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=DMT', record['base'], ref,

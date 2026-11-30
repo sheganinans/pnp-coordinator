@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS lead_refute (
 ) WITHOUT ROWID
 """
 
+STREAM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_stream (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease),
+    kind TEXT NOT NULL CHECK(kind IN ('search','cut')), receipt_sha TEXT NOT NULL, row_sha TEXT NOT NULL
+) WITHOUT ROWID
+"""
+
 TIMING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_timing (
     lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
@@ -254,7 +261,33 @@ def bound_refute(db, lease, receipt):
     return {"mode": saved["mode"], "row_sha": saved["row_sha"]}
 
 
-def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
+def stream_binding(kind, receipt, row):
+    if isinstance(row, dict):
+        row = hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=False).encode()).hexdigest()
+    desk.require(kind in ("search", "cut") and isinstance(row, str) and SOURCE_SHA.fullmatch(row),
+                 "expected an exact authoritative stream row")
+    return kind, hashlib.sha256(receipt).hexdigest(), row
+
+
+def _bound_stream(db, lease, receipt):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_stream'").fetchone():
+        return None
+    row = db.execute("SELECT kind,receipt_sha,row_sha FROM lead_stream WHERE lease=?", (lease,)).fetchone()
+    if row is None:
+        return None
+    desk.require(row["receipt_sha"] == hashlib.sha256(receipt).hexdigest(),
+                 "stream binding no longer matches the exact lease receipt")
+    return tuple(row)
+
+
+def _is_search(receipt):
+    gap = receipt["gap"]
+    return (gap.get("kind") == "search" or bool(gap.get("shard_spec"))
+            or receipt.get("shard") is not None or receipt.get("shards") is not None)
+
+
+def issue(work, gap, lease, run, base, now=None, *, refute_binding=None, stream=None):
     """Bind a prepared, undispatched generation; keep its secret operator-only."""
     desk.require(desk.valid_gap(gap) and desk.uuid_ok(lease), "expected an exact prepared lease identity")
     desk.require(isinstance(base, str) and BASE_SHA.fullmatch(base), "expected a full accepted base SHA")
@@ -287,7 +320,23 @@ def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
             """, (lease, gap, _now(now))).fetchone()
         if row is None or lease in retired:
             raise desk.DeskError("expected a live undispatched prepared lease")
-        posted = _posted(row)["gap"]
+        receipt = _posted(row)
+        posted = receipt["gap"]
+        selector = desk.grant_selector(db, gap, lease)
+        if stream is not None:
+            desk.require(not desk._latched_stop(db), desk._STOPPED)
+            desk.require(stream == stream_binding(stream[0], row["receipt"], stream[2])
+                         and (selector is None or selector == stream[0]),
+                         "stream observation is not for this exact grant")
+            if stream[0] == "search":
+                from brief import _receipt_fields
+                assignment, _ = _receipt_fields(receipt)
+                desk.require("search_assignment" in assignment, "expected an exact issued shard")
+            else:
+                import cut_grant
+                desk.require(cut_grant.allowed(receipt), "expected an exact cut-authorized lease")
+        elif selector is not None or posted.get("kind") in ("cut", "search"):
+            raise desk.DeskError("explicit stream grant requires its own authoritative binding")
         desk.require((posted.get("kind") == "refute") == (refute_binding is not None),
                      "a refute-tagged grant requires its exact authoritative mode binding")
         if refute_binding is not None:
@@ -313,6 +362,8 @@ def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
                     desk.require(bound_refute(db, lease, row["receipt"]) ==
                                  {"mode": refute_binding.mode, "row_sha": refute_binding.row_sha},
                                  "reprepare the run for the exact authoritative binding")
+                desk.require(_bound_stream(db, lease, row["receipt"]) == stream,
+                             "reprepare the run for the exact stream binding")
                 return _read_token(directory, prepared.name, previous["cap_hash"])
             capability = secrets.token_urlsafe(32)
             _write_token(directory, prepared.name, capability)
@@ -327,6 +378,9 @@ def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
                               VALUES(?,?,?,?,?,?,?,?)""",
                            (lease, refute_binding.mode, refute_binding.receipt_sha, refute_binding.row_sha,
                             f"{desk.upstream.REFUTE_ROW_URL}?gap={gap}", refute_binding.observed_at, base, guard_blob))
+            if stream is not None:
+                db.execute(STREAM_SCHEMA)
+                db.execute("INSERT OR REPLACE INTO lead_stream VALUES(?,?,?,?)", (lease, *stream))
     if previous_run is not None:
         # Once the replacement is committed this name has no binding. Old
         # secrets are unusable even if a crash interrupts removal.
@@ -471,13 +525,21 @@ def _candidate_row(work, db, cap_hash, filename, digest, now):
     receipt = _posted(row)
     gap = receipt["gap"]
     kind = receipt_mode(gap)
+    stream = _bound_stream(db, row["lease"], row["receipt"])
+    if _is_search(receipt):
+        desk.require(not desk._latched_stop(db), desk._STOPPED)
+        desk.require(stream is not None and stream[0] == "search",
+                     "search witness requires its exact prepared shard binding")
+        desk.require(filename == gap["file"].rsplit("/", 1)[-1],
+                     "search witness must use its exact canonical Lean basename")
+        kind = "check"
+    elif stream is not None:
+        raise desk.DeskError("cut candidates use the full manual reduction handoff, not ordinary submit")
     if kind == "refute":
         binding = bound_refute(db, row["lease"], row["receipt"])
         desk.require(binding is not None, "refute-tagged receipt has no authoritative mode binding")
         kind = binding["mode"]
-    desk.require(kind in ("check", "value") and not gap.get("shard_spec")
-                 and receipt.get("shard") is None and receipt.get("shards") is None,
-                 "candidate submission requires a non-search check, refute or value grant")
+    desk.require(kind in ("check", "value"), "candidate submission requires a supported proof mode")
     value = kind == "value"
     if value:
         value_grant.instantiate(gap, filename)
@@ -640,6 +702,8 @@ def jobs(work, now=None):
                         job["value_filename"] = saved["filename"]
                 if has_refutes and (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
                     job["refute_binding"] = binding
+                if (binding := _bound_stream(db, row["lease"], row["receipt"])) is not None:
+                    job["stream"] = binding
                 result.append(job)
         return result
 
@@ -667,6 +731,8 @@ def prior_publications(work, job):
                 old["value_filename"] = saved["filename"]
             if (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
                 old["refute_binding"] = binding
+            if (binding := _bound_stream(db, row["lease"], row["receipt"])) is not None:
+                old["stream"] = binding
             result.append(old)
         return result
 

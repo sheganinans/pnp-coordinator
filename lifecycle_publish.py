@@ -121,7 +121,22 @@ def _gap(job):
     gap = job['gap']
     _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
     try:
-        original = json.loads(job['receipt'])['gap']
+        receipt = json.loads(job['receipt'])
+        original = receipt['gap']
+        stream = job.get('stream')
+        if stream is not None:
+            from brief import _receipt_fields
+
+            mode, receipt_sha, row_sha = stream
+            _require(mode == 'search' and receipt_sha == hashlib.sha256(job['receipt']).hexdigest()
+                     and isinstance(row_sha, str) and re.fullmatch(r'[0-9a-f]{64}', row_sha),
+                     'invalid exact search witness binding')
+            assigned, _ = _receipt_fields(receipt)
+            _require('search_assignment' in assigned, 'search witness is missing its exact shard')
+            original = assigned
+        else:
+            _require(not original.get('shard_spec') and receipt.get('shard') is None
+                     and receipt.get('shards') is None, 'sharded witness is missing its exact binding')
         binding = job.get('refute_binding')
         if binding is not None:
             _require(original.get('kind') == 'refute' and binding.get('mode') == 'check',

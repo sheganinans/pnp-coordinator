@@ -94,6 +94,8 @@ def receipt_fields(path, *, value_filename=None, confirm_refute=False):
     raw = path.read_bytes()
     receipt = json.loads(raw)
     gap, secret = _receipt_fields(receipt, value_filename=value_filename)
+    if receipt["gap"].get("kind") == "search":
+        raise BriefError("explicit search requires the coordinator's exact witness binding")
     return (_as_written(raw, gap) if confirm_refute else gap), secret
 
 
@@ -138,15 +140,21 @@ def _receipt_fields(receipt, *, value_filename=None):
     if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
         raise BriefError("gap ID does not match its theorem")
     kind = receipt_mode(gap)
-    if kind not in ("check", "refute"):
+    shard, count, spec = receipt.get("shard"), receipt.get("shards"), gap.get("shard_spec")
+    search = kind == "search" or shard is not None or count is not None or bool(spec)
+    if search:
+        if (kind not in ("check", "search") or type(shard) is not int or type(count) is not int
+                or count <= 0 or not 0 <= shard <= count or not isinstance(spec, str) or not spec.strip()
+                or len(spec) > 8192 or "\0" in spec):
+            raise BriefError("incomplete or unsupported search assignment; reconcile before dispatch")
+        if secret in spec:
+            raise BriefError("search assignment contains private receipt data")
+        gap = {**gap, "kind": "check", "search_assignment": {
+            "shard": shard, "shards": count, "specification": spec}}
+    elif kind not in ("check", "refute"):
         raise BriefError("unrecognized checker mode")
-    if gap.get("kind") == "prove":
+    elif gap.get("kind") == "prove":
         gap = {**gap, "kind": kind}
-    shard, count = receipt.get("shard"), receipt.get("shards")
-    if shard is not None or count is not None or gap.get("shard_spec"):
-        if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):
-            raise BriefError("incomplete search assignment; reconcile before dispatch")
-        gap = {**gap, "search_assignment": {"shard": shard, "shards": count, "specification": gap["shard_spec"]}}
     if not isinstance(gap.get("statement"), str) or not gap["statement"].strip():
         raise BriefError("missing posted Lean statement")
     imports = gap.get("imports")
@@ -545,7 +553,7 @@ def _value_target(gap, commit, statement_sha, *, present):
     return sections
 
 
-def brief(args):
+def brief(args, *, cut=False, search=False):
     # The sandboxed checker imports receipt_fields, not the renderer.
     import pair_promise
 
@@ -553,19 +561,23 @@ def brief(args):
     receipt = json.loads(raw)
     gap, secret = _receipt_fields(receipt)
     gap = _as_written(raw, gap)
+    if cut and (gap.get("reductions") is not True or gap.get("kind") != "check" or "search_assignment" in gap):
+        raise BriefError("cut brief requires an exact prepared reduction parent")
+    if search and (cut or "search_assignment" not in gap):
+        raise BriefError("search witness brief requires an exact prepared shard")
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
     is_value = gap.get("kind") == "value"
     statement = gap["template"] if is_value else gap["statement"]
-    note_ids = () if is_value else tuple(dict.fromkeys(args.frontier_note))
+    note_ids = () if is_value or cut else tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
-    automatic = len(note_ids) < 3 and _allows_automatic_cards(gap)
+    automatic = not cut and len(note_ids) < 3 and _allows_automatic_cards(gap)
     notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
                                      if note_ids or automatic else ({}, (), None))
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
     replay = (pair_promise.match_statement(statement)
-              if gap.get("kind", "check") == "check" and "search_assignment" not in gap
+              if not cut and gap.get("kind", "check") == "check" and "search_assignment" not in gap
               and "PEqualNP.Defs" in gap["imports"] else None)
     if replay is not None:
         note_paths.update(pair_promise.ANCHORS)
@@ -581,15 +593,23 @@ def brief(args):
         sections.extend(["## Posted statement (verbatim)", fence(statement, "lean"),
                          "Statement SHA-256 (UTF-8): `" + statement_sha + "`."])
     if "search_assignment" in gap:
-        sections.append("Search only the assigned range below. A witness needs a complete Lean candidate. "
-                        "If the range was fully exhausted, return the program and its SHA-256 to Main; "
-                        "a timeout or UNKNOWN is not exhaustion.\n" +
-                        fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
+        witness = ("Submit a witness as the complete canonical Lean proof with the scoped tool. " if search else
+                   "A witness needs a complete Lean candidate; return it to Main for the existing manual handoff. ")
+        sections.append("Search only the exact assigned range below; follow its stated numbering convention. " +
+                        witness + "For full exhaustion, return the program, SHA-256 and range-completeness "
+                        "evidence to Main; do not record exhaustion yourself. A timeout or UNKNOWN is not "
+                        "exhaustion.\n" + fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
+    if cut:
+        sections.append("## Reduction assignment\n"
+                        "Return a proof-bearing split of this exact parent into two to four independent named "
+                        "child statements. Put the canonical `R_` file in scratch and give Main its number, "
+                        "basename and SHA-256 for the existing full cut check and publication procedure. "
+                        "Do not use ordinary submit or claim that the parent is proved.")
     if present:
         sections.append("**Stop: a canonical assignment path already exists at this commit. "
                         "Return to the coordinator for reconciliation.**" if is_value else
                         "**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
-    elif not is_value:
+    elif not is_value and not cut:
         if work := getattr(args, "reoffer_work", None):
             from draft_salvage import current_hint
 
@@ -620,7 +640,7 @@ def brief(args):
             module = gap["module"]
             sections.append(f"Put helpers inside `namespace {module}` … `end {module}`. "
                             f"After closing it, put `theorem {module}` last at top level.")
-    if (not present and not is_value and receipt_mode(receipt["gap"]) == "check"
+    if (not present and not is_value and not cut and receipt_mode(receipt["gap"]) == "check"
             and "search_assignment" not in gap and only_core_imports(gap["imports"])
             and "PEqualNP.MetaComplexity.HasCircuitSize" in statement):
         from table_orbit import brief_advice
@@ -714,10 +734,14 @@ def brief(args):
             "pending. Leave the lifecycle checker running; reason or inspect sources instead.",
         ])
     sections.extend(["## Return condition",
-                     "Submit a complete eligible candidate promptly with the exact-run completion tool. Own routine "
-                     "repairs; local preflight is not upstream acceptance. Never pass the tool to a specialist. "
-                     "Without it, return the candidate and actual check result, or the supported unresolved reason "
-                     "and blocker, to Main. No raw desk or GitHub actions.",
+                     ("Return a complete cut to Main for exact full verification and publication. "
+                      "Do not use ordinary submit or release it as reduced yourself." if cut else
+                      "Return a complete witness to Main; the scoped tool does not accept a legacy shard witness."
+                      if "search_assignment" in gap and not search else
+                      "Submit a complete eligible candidate promptly with the exact-run completion tool. Own routine "
+                      "repairs; local preflight is not upstream acceptance. Never pass the tool to a specialist. "
+                      "Without it, return the candidate and actual check result, or the supported unresolved reason "
+                      "and blocker, to Main.") + " No raw desk or GitHub actions.",
                      "Follow pinned `CONTRIBUTING.md`. Use the least work that solves the task: go direct or reuse "
                      "sufficient evidence. Rewrite for a concrete saving in whole-check time or memory. Substitute "
                      "a short diagnostic of the same bottleneck for a likely stalled run only if cheaper and "
@@ -730,7 +754,7 @@ def brief(args):
                      "or hand off the stalled proof. Stop on lease loss or confirmed settlement. Retain checked "
                      "components and the first unclosed obligation in `work.md`; draft salvage is optional and only "
                      "for artifacts already in hand."])
-    if getattr(args, "reoffer_work", None) and not present and "search_assignment" not in gap:
+    if getattr(args, "reoffer_work", None) and not present and not cut and "search_assignment" not in gap:
         sections.append(
             "For unresolved ordinary work, flag an already-retained complete unchecked draft in `work.md` only "
             "if its diagnostic log and a successful component log for an incorporated part already exist in scratch. "
@@ -752,12 +776,15 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="local proof repository (not coordinator state)")
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
+    parser.add_argument("--cut-brief", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--search-witness-brief", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
     parser.add_argument("--reoffer-work", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
     add_frontier_note_argument(parser)
     try:
-        result = brief(parser.parse_args()).encode("utf-8")
+        args = parser.parse_args()
+        result = brief(args, cut=args.cut_brief, search=args.search_witness_brief).encode("utf-8")
     except BriefError as exc:
         parser.exit(2, f"brief: {exc}\n")
     except (ValueError, OSError, RecursionError):

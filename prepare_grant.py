@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 
+import cut_grant
 import desk
 import lifecycle
 import named_intent
@@ -69,7 +70,7 @@ def _current_receipt(work, gap, expected_lease, clock):
             raise Ineligible('expected the same live, undispatched lease with no queued or pending action')
         if desk._has_lead_jobs(db) and db.execute('SELECT 1 FROM lead_job WHERE lease=?', (row['id'],)).fetchone():
             raise Ineligible('this lease already has a prepared binding; reconcile and reuse it')
-        return row['id'], row['receipt']
+        return row['id'], row['receipt'], desk.grant_selector(db, gap, row['id'])
 
 
 def _checkout(base, tree, ref, gap, remaining):
@@ -92,7 +93,7 @@ def _checkout(base, tree, ref, gap, remaining):
     return 'sparse' if sparse else 'full'
 
 
-def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, observation):
+def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, observation, cut=False, search=False):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
@@ -133,7 +134,11 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, observa
                    '--declaration-cache', work / 'brief-declarations.sqlite3', '--reoffer-work', work]
         if evidence is not None:
             command.extend(['--evidence', evidence])
-        if posted.get('kind') != 'value':
+        if cut:
+            command.append('--cut-brief')
+        elif search:
+            command.append('--search-witness-brief')
+        elif posted.get('kind') != 'value':
             for note_id in frontier_notes:
                 command.extend(['--frontier-note', str(note_id)])
         with (run / 'brief.md').open('wb') as out:
@@ -162,17 +167,35 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
     """Prepare under the caller's ownership lock; watcher calls require armed intake."""
     if not desk.valid_gap(gap):
         raise ValueError('invalid gap ID')
-    token, receipt_data = _current_receipt(work, gap, expected_lease, clock)
+    token, receipt_data, selector = _current_receipt(work, gap, expected_lease, clock)
     runs = work / 'runs'
     runs.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(clock())}-', dir=runs))
     try:
         raw = json.loads(receipt_data)
+        cut = selector == 'cut' or cut_grant.is_cut(raw)
+        search = selector == 'search' or raw['gap'].get('kind') == 'search'
+        stream = None
+        if cut:
+            canonical = cut_grant.bind(receipt_data)
+            if selector == 'search':
+                raise ValueError('search selector returned a cut assignment')
+            stream = lifecycle.stream_binding('cut', receipt_data, canonical)
+            raw['gap'] = canonical
         posted, receipt_token = _receipt_fields(raw)
         if posted['id'] != gap or receipt_token != token:
             raise ValueError('receipt does not match the admitted generation')
         refute_binding = None
         prepared_data = receipt_data
+        if cut:
+            prepared_data = json.dumps(raw).encode()
+        elif search:
+            if 'search_assignment' not in posted:
+                raise ValueError('search selector returned no exact shard assignment')
+            row_digest = desk.upstream.observe_search(posted)
+            stream = lifecycle.stream_binding('search', receipt_data, row_digest)
+            raw['gap']['kind'] = 'check'
+            prepared_data = json.dumps(raw).encode()
         if raw['gap'].get('kind') == 'refute':
             refute_binding = desk.upstream.observe_refute(receipt_data)
             if refute_binding.mode != 'check':
@@ -193,12 +216,12 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             observation = prune_headroom.Observation(work, 'prepare', 'before_files')
             try:
                 ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes,
-                                              observation=observation)
+                                              observation=observation, cut=cut, search=search)
             finally:
                 observation.sample('files_exit')
                 observation.record()
-        current_token, current_data = _current_receipt(work, gap, expected_lease, clock)
-        if current_token != token or current_data != receipt_data:
+        current_token, current_data, current_selector = _current_receipt(work, gap, expected_lease, clock)
+        if (current_token, current_data, current_selector) != (token, receipt_data, selector):
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
         note.write_text(f'# {gap}\n\nPosted level: {level}. Accepted pin: `{ref}`. '
                         '[Race preflight](race-dispatch.json).\n\n' + (
@@ -209,9 +232,9 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             _guard_stop(work)
             # In production, let issue sample wall time under its write transaction.
             lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock(),
-                            refute_binding=refute_binding)
+                            refute_binding=refute_binding, stream=stream)
             result['completion'] = True
-            if posted.get('kind') != 'value':
+            if posted.get('kind') != 'value' and stream is None:
                 try:
                     prepare_frontier_grant(work / 'frontier', posted, ref, token)
                 except (OSError, ValueError):

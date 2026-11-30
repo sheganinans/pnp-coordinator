@@ -170,6 +170,11 @@ CREATE TABLE IF NOT EXISTS request (
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
+-- Alternate selectors have their own reservation, never an ordinary quarantine mode.
+CREATE TABLE IF NOT EXISTS request_selector (
+    request TEXT PRIMARY KEY REFERENCES request(id),
+    selector TEXT NOT NULL CHECK(selector IN ('search','cut')),
+    granted_lease TEXT UNIQUE REFERENCES lease(id));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -424,6 +429,82 @@ def _poll_delay(body, *, named_empty=False):
 def _latest_next(db):
     return db.execute("SELECT id,gap,sent,received,status,body,evidence,outcome,floor FROM request "
                       "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
+
+
+def _unique_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _intake_policy(work):
+    """Optional local policy; missing, unsafe or malformed files disable only alternates."""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(work / "intake-policy.json", flags), "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return ()
+            raw = f.read(1025)
+        if len(raw) > 1024:
+            return ()
+        data = json.loads(raw, object_pairs_hook=_unique_json_object)
+        if not isinstance(data, dict) or data.keys() != {"fallback"}:
+            return ()
+        kinds = data["fallback"]
+        if (isinstance(kinds, list) and len(kinds) <= 2
+                and all(kind in ("search", "cut") for kind in kinds)
+                and len(set(kinds)) == len(kinds)):
+            return tuple(kinds)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return ()
+
+
+def _direct_ordinary_empty(db, row):
+    if (row is None or row["outcome"] != "empty" or row["gap"] is not None
+            or row["evidence"] is not None or row["received"] is None
+            or row["status"] is None or not 200 <= row["status"] < 300 or row["body"] is None):
+        return False
+    try:
+        body = json.loads(row["body"], object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(body, dict) and "gap" in body and body["gap"] is None
+            and body.get("lease") is None and body.get("grant") is None
+            and db.execute("SELECT 1 FROM request_intake WHERE request=? AND mode='ordinary'",
+                           (row["id"],)).fetchone() is not None)
+
+
+def _companion_selector(db, work, parent):
+    if parent is None:
+        return None
+    kinds = _intake_policy(work)
+    if not kinds:
+        return None
+    row = _latest_next(db)
+    if row is None or row["id"] != parent or not _direct_ordinary_empty(db, row):
+        return None
+    if len(kinds) == 1:
+        return kinds[0]
+    previous = db.execute("SELECT selector FROM request_selector ORDER BY rowid DESC LIMIT 1").fetchone()
+    return kinds[1] if previous and previous[0] == kinds[0] else kinds[0]
+
+
+def grant_selector(db, gap, token):
+    """Return the reserved selector for this exact original grant, if recorded."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='request_selector'").fetchone():
+        return None
+    row = db.execute("""
+        SELECT s.selector FROM request_selector s
+        JOIN lease l ON l.id=s.granted_lease
+        JOIN request r ON r.id=s.request
+        WHERE l.id=? AND l.gap=? AND r.action='next' AND r.outcome='grant ' || l.gap
+    """, (token, gap)).fetchone()
+    return row[0] if row else None
 
 
 def _next_observation(row):
@@ -718,6 +799,14 @@ def apply_reply(db, req, reply, received, a, now):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
     body = response_object(reply.body)
+    selected = (action == "next" and "id" in req.keys()
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='request_selector'").fetchone()
+                and db.execute("SELECT 1 FROM request_selector WHERE request=?", (req["id"],)).fetchone())
+    if selected and body is not None:
+        try:
+            body = json.loads(reply.body, object_pairs_hook=_unique_json_object)
+        except (ValueError, RecursionError):
+            raise DeskError("ambiguous selector reply") from None
     if action == "beat" and body is not None and body.get("withdrawn") is True:
         lease = body.get("lease")
         require(lease is None or isinstance(lease, dict) and lease.get("id") == req["lease"],
@@ -727,6 +816,7 @@ def apply_reply(db, req, reply, received, a, now):
         return "withdrawn", 1
     if reply.status == 429:
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
+        require(not selected or not body or body.get("grant") is None, "throttle response carries possible grant")
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
         close_lease(db, req, "gone")
@@ -735,6 +825,7 @@ def apply_reply(db, req, reply, received, a, now):
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
+            require(not selected or body.get("grant") is None, "empty response carries possible grant")
             return "empty", 1
         gap, token, expiry = grant(body)
         requested = req["gap"] if "gap" in req.keys() else None
@@ -769,6 +860,8 @@ def apply_reply(db, req, reply, received, a, now):
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         db.execute("INSERT INTO lease_grant(lease,received) VALUES(?,?)", (token, received))
+        if selected:
+            db.execute("UPDATE request_selector SET granted_lease=? WHERE request=?", (token, req["id"]))
         db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake_proof_target'").fetchone():
             db.execute("DELETE FROM intake_proof_target WHERE gap=?", (gap,))
@@ -873,6 +966,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             floor = max(floor, _poll_at(db, ordinary=gap is None and not args.hard))
         require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
+    selector = None
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == "release":
@@ -898,11 +992,20 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             if (plan.action is None or plan.action.command != "next" or plan.action.unit != gap
                     or plan.action.proof_of != proof_of or (args.hard and plan.action.ordinary_only)):
                 raise _ScheduleChanged
+            # Reuse the hard companion's admission and timing; never add a turn.
+            if args.hard and gap is None and not incidents["pending"]:
+                selector = _companion_selector(db, schedule_work, getattr(args, "empty_parent", None))
+                if selector is not None:
+                    params.pop("hard")
+                    params["kind"] = selector
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
         if action == "next":
-            intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
-            db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
+            if selector is not None:
+                db.execute("INSERT INTO request_selector(request,selector) VALUES (?,?)", (rid, selector))
+            else:
+                intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
+                db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
             if gap is not None:
                 db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
                 if proof_of:
@@ -924,7 +1027,7 @@ def _send_reserved(db, req, params, a, clock, transport, *, scheduled=False):
     try:
         reply = transport(action, params)
     except (OSError, http.client.HTTPException):
-        if scheduled and action == "next" and req["gap"] is None and "hard" not in params:
+        if scheduled and action == "next" and req["gap"] is None and not {"hard", "kind"} & params.keys():
             with db:
                 _quarantine_next(db, rid, clock())
         raise _UncertainRequest(f"request {rid} uncertain; obtain desk evidence before recovery") from None
@@ -1269,6 +1372,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
         gate = "new grants draining" if draining else "intake armed" if armed else "intake disarmed"
         print(f"scheduler ready ({gate}; {mode})", flush=True)
         hard_next = False
+        empty_parent = None
         reported = {}
         stop_reported = None
         refresh_at = -math.inf
@@ -1286,6 +1390,8 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 stopped = _observe_stop(work) or stopped
                 print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
                 hard_next = False
+            if stopped or state["pending"] or not state["intake_armed"] or state["intake_draining"]:
+                empty_parent = None
             stop_reported = stopped
             alerts = {}
             for lease in state["active"]:
@@ -1337,22 +1443,30 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                         elif args.proof_of and not checked_pool.validate_queued(work, db, now, args.unit):
                             continue  # A stale, positively unsent selection was retired.
                         args.hard = hard_next and not args.ordinary_only and args.unit is None
+                        args.empty_parent = empty_parent if not state["pending"] else None
                     if args.command == "recover-beat":
                         code, message = _recover_beat(db, args.original, work, clock, transport)
                     else:
                         code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
                     hard_next = False
+                    empty_parent = None
                     print(exc, file=sys.stderr, flush=True)
                     continue  # The pending row fences this request, not unrelated leases.
                 except _UpstreamStopped:
                     hard_next = False
+                    empty_parent = None
                     continue
                 except _ScheduleChanged:
                     continue
                 if args.command == "next":
                     filled = message.startswith("grant ") and _occupied(state, now) == CAPACITY - 1
                     hard_next = with_hard and not args.hard and not filled and not args.ordinary_only and args.unit is None
+                    empty_parent = None
+                    if hard_next and not state["pending"] and message.startswith("empty "):
+                        # This capability is intentionally not reconstructed after restart or recovery.
+                        if row := _latest_next(db):
+                            empty_parent = row["id"]
             if args.command == "release":
                 message = f"release {message} {args.gap}"
             elif message in ("gone", "withdrawn", "renewal_expired"):
@@ -1427,7 +1541,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     check_step.add_argument("gap")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
     schedule.add_argument("--ordinary-only", action="store_true",
-                          help="skip the usual hard request after each eligible ordinary request")
+                          help="skip the hard companion and any configured search/cut fallback")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")

@@ -198,6 +198,30 @@ def _fetch_refute_row(gap):
     return body
 
 
+def observe_search(expected):
+    """Check a prepared shard's exact canonical witness assignment against the checker row."""
+    gap = expected['id']
+    if not isinstance(gap, str) or len(gap) > 160 or not GAP_ID.fullmatch(gap):
+        raise ValueError('invalid search assignment')
+    try:
+        data = _row_json(_fetch_refute_row(gap))
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        raise ValueError('authoritative search row unavailable or malformed') from None
+    rows = data.get('gaps') if isinstance(data, dict) else None
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or data.get('checked', []) != [] or data.get('withdrawn', []) not in ([], {})
+            or any(data.get(key, False) is not False for key in ('halt', 'halted', 'stop', 'stopped', 'error'))):
+        raise ValueError('authoritative search row is not uniquely open')
+    row = rows[0]
+    if (row.get('kind', 'check') != 'check'
+            or any(row.get(key) != expected[key] for key in ROW_FIELDS)
+            or ('shard_spec' in row and row['shard_spec'] != expected['shard_spec'])):
+        raise ValueError('authoritative checker row conflicts with the search witness assignment')
+    material = json.dumps({key: row[key] for key in ROW_FIELDS} | {'kind': 'check'},
+                          sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return sha256(material).hexdigest()
+
+
 def observe_refute(receipt: bytes) -> RefuteBinding:
     """Bind an exact refute intake receipt to the authoritative checker's open desk row."""
     try:

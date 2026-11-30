@@ -59,21 +59,25 @@ def verify(args, lock):
     tree = args.tree.resolve(strict=True)
     if not tree.is_relative_to(WORK) or tree == BASE or Path(os.fsdecode(git(tree, 'rev-parse', '--show-toplevel')).rstrip()) != tree:
         raise ValueError('use a separate proof worktree under .workdir, never the checker checkout')
-    g, _ = receipt_fields(args.receipt, value_filename=args.value_filename, confirm_refute=True)
-    guard_gap = g
-    if g.get('kind') == 'value':
-        raise ValueError('value verification requires its canonical candidate basename')
-    if args.value_filename is not None:
-        guard_gap = {key: g[key] for key in value_grant.FIELDS}
-        guard_gap['kind'] = 'value'
-    path, kind = g['file'], g.get('kind', 'check')
+    cut_receipt_sha256 = None
     if args.cut is not None:
-        if args.build_only:
-            raise ValueError('reductions require the full checker')
-        if args.value_filename is not None or kind != 'check' or g.get('reductions') is not True:
-            raise ValueError('receipt does not authorize a reduction')
-        path = path.replace('/L_', '/R_').removesuffix('.lean') + f'_{args.cut}.lean'
-        kind = 'reduce'
+        if args.build_only or args.value_filename is not None:
+            raise ValueError('reductions require the full checker and no value candidate')
+        import cut_grant
+
+        raw = args.receipt.read_bytes()
+        g = guard_gap = cut_grant.bind(raw)
+        path, kind = cut_grant.path(g, args.cut), 'reduce'
+        cut_receipt_sha256 = hashlib.sha256(raw).hexdigest()
+    else:
+        g, _ = receipt_fields(args.receipt, value_filename=args.value_filename, confirm_refute=True)
+        guard_gap = g
+        if g.get('kind') == 'value':
+            raise ValueError('value verification requires its canonical candidate basename')
+        if args.value_filename is not None:
+            guard_gap = {key: g[key] for key in value_grant.FIELDS}
+            guard_gap['kind'] = 'value'
+        path, kind = g['file'], g.get('kind', 'check')
     source = tree / path
     if source.resolve(strict=True) != source or not stat.S_ISREG(source.stat().st_mode) or source.stat().st_mode & 0o111 or source.stat().st_size > 512 * 1024:
         raise ValueError('expected a non-executable regular proof file of at most 512 KiB')
@@ -111,6 +115,8 @@ def verify(args, lock):
     ready = {'ready_at': dt.datetime.now(dt.UTC).isoformat(), 'base': rev, 'gap': g['id'], 'mode': kind,
              'verifier': verifier, 'path': path, 'git_blob': hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(),
              'statement_sha256': hashlib.sha256(g['statement'].encode()).hexdigest()}
+    if cut_receipt_sha256 is not None:
+        ready['cut_receipt_sha256'] = cut_receipt_sha256
     if args.build_only:
         ready['validation'] = 'pinned-build'
     print(json.dumps(ready))

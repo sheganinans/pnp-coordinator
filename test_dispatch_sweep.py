@@ -66,7 +66,7 @@ class DispatchSweep(unittest.TestCase):
         db.execute('INSERT INTO request(id,action,gap,lease,sent,floor) VALUES (?,?,?,?,?,?)',
                    ('request-' + lease, action, gap, lease, NOW, NOW))
 
-    def external_files(self, work, run, ref, receipt, evidence, notes):
+    def external_files(self, work, run, ref, receipt, evidence, notes, *, observation, cut=False, search=False):
         self.assertEqual(work, self.work)
         self.assertEqual((ref, evidence, notes), (None, None, self.expected_notes))
         receipt.seek(0)
