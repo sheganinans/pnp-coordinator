@@ -64,7 +64,7 @@ class PublicationBoundaries(unittest.TestCase):
 
     def test_isolated_checker_rejects_verifier_as_candidate_tree(self):
         root = self.work()
-        for name in ('check.py', 'brief.py', 'proof.sh'):
+        for name in ('check.py', 'brief.py', 'proof.sh', 'value_grant.py'):
             shutil.copy2(race.ROOT / name, root / name)
         verifier = root / '.workdir' / 'proofs'
         verifier.mkdir(parents=True)

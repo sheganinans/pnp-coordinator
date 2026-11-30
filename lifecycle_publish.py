@@ -17,6 +17,7 @@ import time
 import unicodedata
 
 import desk
+import value_grant
 from brief import only_core_imports, receipt_fields
 from desk import uuid_ok
 from verdict import REPO
@@ -93,11 +94,10 @@ def _stage(work, stage, *, create=False):
     return stage
 
 
-def _candidate(job):
-    gap = job['gap']
-    _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
-    module = 'PEqualNP.Outside.' + gap.replace('-', '_')
-    path = 'lean/' + module.replace('.', '/') + '.lean'
+def _candidate(job, assignment=None):
+    if assignment is None:
+        assignment = _gap(job)
+    gap, path = assignment['id'], assignment['file']
     source = job['source']
     _require(isinstance(source, bytes) and len(source) <= SOURCE_LIMIT, 'invalid frozen candidate bytes')
     _require(hashlib.sha256(source).hexdigest() == job['source_sha'], 'frozen candidate digest differs')
@@ -106,21 +106,29 @@ def _candidate(job):
 
 
 def _gap(job):
-    gap, path, _ = _candidate(job)
+    gap = job['gap']
+    _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
     try:
         original = json.loads(job['receipt'])['gap']
+        if original.get('kind') == 'value':
+            _require(original['id'] == gap, 'receipt is not for this value assignment')
+            value_grant.validate(original)
+            raw = {key: original[key] for key in value_grant.FIELDS}
+            return value_grant.instantiate(raw, job.get('value_filename'))
         data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
         data['kind'] = original.get('kind', 'check')
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PublishError('invalid frozen publication receipt') from None
-    _require(data['id'] == gap and data['file'] == path and data['kind'] in ('check', 'refute')
+    path = 'lean/PEqualNP/Outside/' + gap.replace('-', '_') + '.lean'
+    _require(job.get('value_filename') is None and data['id'] == gap and data['file'] == path
+             and data['kind'] in ('check', 'refute')
              and isinstance(data['statement'], str), 'receipt is not for this ordinary assigned path')
     return data
 
 
 def _ready(job, ready, verifier=None):
-    gap, path, blob = _candidate(job)
     data = _gap(job)
+    gap, path, blob = _candidate(job, data)
     _require(isinstance(ready, dict) and
              (ready.get('base'), ready.get('gap'), ready.get('path'), ready.get('mode'), ready.get('git_blob'),
               ready.get('statement_sha256')) ==
@@ -327,7 +335,10 @@ def _prepare(work, attempt, job, gap, runtime):
     _git(tree, 'update-ref', UPSTREAM_REF, accepted)
     _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
-    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
+    filename = job.get('value_filename')
+    settled = (value_grant.accepted_path(gap, tree, accepted, executable=_tool('git'), env=_git_env())
+               if filename is not None else _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']))
+    if settled:
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
@@ -362,18 +373,22 @@ def _prepare(work, attempt, job, gap, runtime):
     shutil.copyfile(base / '.git/index', meta / 'index')
 
     receipt = attempt / 'checker-receipt.json'
-    _save_json(receipt, {'gap': gap, 'lease': {'id': '00000000-0000-0000-0000-000000000000'}})
+    checker_gap = gap
+    if filename is not None:
+        checker_gap = {key: gap[key] for key in value_grant.FIELDS}
+        checker_gap['kind'] = 'value'
+    _save_json(receipt, {'gap': checker_gap, 'lease': {'id': '00000000-0000-0000-0000-000000000000'}})
     # Apply the normal receipt parser before invoking the isolated checker, but never put the real
     # lease, receipt, run or worker tree into the namespace.
     try:
-        receipt_fields(receipt)
+        receipt_fields(receipt, value_filename=filename)
     except (TypeError, ValueError):
-        raise PublishError('unsupported ordinary assignment metadata') from None
+        raise PublishError('unsupported checker assignment metadata') from None
     receipt.chmod(0o400)
     return verifier, tree, meta, receipt
 
 
-def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
+def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing, *, value_filename=None):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
@@ -394,7 +409,7 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
     argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
-    for name in ('check.py', 'brief.py', 'proof.sh'):
+    for name in ('check.py', 'brief.py', 'proof.sh', 'value_grant.py'):
         file = work.parent / name
         argv += ['--ro-bind', file, file]
     for name, file in tools.items():
@@ -406,7 +421,12 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
         argv += ['--setenv', key, value]
     # This is the sandbox PID namespace's /proc, not the host's. No host home, sockets or env.
     return [*argv, '--remount-ro', '/', '--chdir', work.parent, '--', python,
-            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only']
+            work.parent / 'check.py', '--tree', judge, '--receipt', synthetic, '--build-only',
+            *_value_arguments(value_filename)]
+
+
+def _value_arguments(filename):
+    return ['--value-filename', filename] if filename is not None else []
 
 
 def _safe_log(raw, work):
@@ -451,8 +471,10 @@ def verify(work, job, stage):
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
                 try:
-                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
+                    command = _sandbox(work, bwrap, runtime, tree, meta, receipt, backing,
+                                       value_filename=job.get('value_filename'))
+                    result = _exec(command, 'isolated checker', {}, deadline=CHECK_TIMEOUT,
+                                   output_limit=8192, cwd=attempt, timeout_code=None)
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
@@ -509,10 +531,11 @@ def preflight(work, job, ready, stage):
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
-    # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
+    # race.py --ready checks accepted Git only, with no GitHub credentials.
     label = 'upstream compatibility preflight'
     result = _exec([sys.executable, work.parent / 'race.py', '--receipt', attempt / 'checker-receipt.json',
-                    '--ref', current, '--ready', ready_path], label, env, deadline=45, cwd=work.parent)
+                    '--ref', current, '--ready', ready_path, *_value_arguments(job.get('value_filename'))],
+                   label, env, deadline=45, cwd=work.parent)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
     report = _json(_ok(result, label), label)
@@ -592,8 +615,10 @@ def make_commit(work, job, ready, stage):
 
 
 def _branch(job):
-    gap, _, _ = _candidate(job)
-    return f"{gap}-{job['source_sha'][:16]}"
+    assignment = _gap(job)
+    gap, _, _ = _candidate(job, assignment)
+    value = f"-k{assignment['value']}" if 'value' in assignment else ''
+    return f"{gap}{value}-{job['source_sha'][:16]}"
 
 
 def _ssh_git(work, *args, deadline):

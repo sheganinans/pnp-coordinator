@@ -25,6 +25,15 @@ def receipt(n):
                       "renew": f"/desk/beat?lease={UUID(int=n)}"}, "shard": 1, "shards": 3}
 
 
+def value_receipt(n):
+    return {
+        "gap": {"id": f"L-meta-{n}", "kind": "value", "imports": [],
+                "template": "@@VALUE@@ = 0", "value_holes": 1, "value_max": 9,
+                "file_form": f"lean/PEqualNP/Outside/V_meta_{n}__k<k>.lean"},
+        "lease": receipt(n)["lease"],
+    }
+
+
 def reply(data=None, status=200, retry=None):
     return desk.Reply(status, retry, json.dumps(data).encode())
 
@@ -133,8 +142,10 @@ class DeskCommands(unittest.TestCase):
             observed = (self.now, action, params)
             expected = next(requests, None)
             self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
-            self.assertEqual(observed, expected[:3])
-            response = expected[3]
+            when, expected_action, expected_params, response = expected
+            if expected_action == "next":
+                expected_params = expected_params | {"value": "1"}
+            self.assertEqual(observed, (when, expected_action, expected_params))
             self.calls.append((action, params.copy()))
             if isinstance(response, BaseException):
                 raise response
@@ -417,7 +428,7 @@ class DeskCommands(unittest.TestCase):
         for n in range(1, 6):
             self.acquire(n, "--hard")
             action, params = self.calls[-1]
-            self.assertEqual((action, params), ("next", {"handle": desk.HANDLE, "hard": "1"} |
+            self.assertEqual((action, params), ("next", {"handle": desk.HANDLE, "hard": "1", "value": "1"} |
                                                 ({"another": "1"} if n > 1 else {})))
         self.advance()
         self.cmd("next", code=2)
@@ -490,6 +501,28 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
         self.assert_timing(self.now + 5, self.now + 15)
         self.cmd("next", code=2)
+
+    def test_pathless_value_grant_is_held_and_pinned(self):
+        gap = "L-meta-1"
+        data = value_receipt(1)
+        granted = reply(data)
+        self.assertEqual(self.cmd("next", response=granted), "grant " + gap)
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "value": "1"})])
+        self.assertEqual(Path(self.cmd("receipt", gap)).read_bytes(), granted.body)
+        self.assertFalse(self.status()["queued_releases"])
+        self.advance()
+        self.assertEqual(self.cmd("next", response=granted, code=1), "already_held")
+        self.advance()
+        changed = data | {"gap": data["gap"] | {"value_max": 10}}
+        self.cmd("next", response=reply(changed), code=2)
+        self.assertTrue(self.status()["pending"])
+        self.assertEqual(Path(self.cmd("receipt", gap)).read_bytes(), granted.body)
+
+    def test_value_grant_cannot_carry_a_shard(self):
+        data = value_receipt(1) | {"shard": 1, "shards": 3}
+        self.cmd("next", response=reply(data), code=2)
+        self.assertFalse(self.status()["active"])
+        self.assertTrue(self.status()["pending"])
 
     def test_http_headers_do_not_extend_transport_or_next_floors(self):
         start = self.now
@@ -1044,7 +1077,7 @@ class DeskCommands(unittest.TestCase):
         expired = [i for i, line in enumerate(lines) if line.startswith("lease expired L-meta-1;")]
         self.assertEqual((len(risk), len(expired)), (1, 1))
         self.assertLess(risk[0], expired[0])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "value": "1"})])
         self.assertEqual(self.status()["intake"], {
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
@@ -1300,13 +1333,13 @@ class DeskCommands(unittest.TestCase):
         self.cmd("schedule", sleep=park, code=2)
         self.cmd("release", gap, "other", code=2)
         self.assertEqual(self.status()["queued_releases"], [{"gap": gap, "reason": "other"}])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "value": "1"})])
 
     def test_next_preserves_expired_grant_without_retrying(self):
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
         self.assertEqual(self.cmd("next", response=reply(data), code=1), "grant L-meta-1")
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "value": "1"})])
         state = self.status()
         self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
         self.assertEqual(state["undispatched"], ["L-meta-1"])

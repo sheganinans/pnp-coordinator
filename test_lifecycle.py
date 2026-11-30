@@ -3,7 +3,7 @@ from argparse import Namespace
 from base64 import urlsafe_b64decode
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import sha1, sha256
 from io import StringIO
 import json
 import os
@@ -50,6 +50,12 @@ class Lifecycle(unittest.TestCase):
         receipt = {"gap": {"id": gap, "file": f"lean/PEqualNP/Outside/{stem}.lean", "kind": kind,
                            "module": f"PEqualNP.Outside.{stem}", "statement": "True", "imports": [],
                            "level": level}, "lease": {"id": lease, "expires_at": expiry}}
+        if kind == "value":
+            receipt["gap"] = {
+                "id": gap, "kind": kind, "level": level, "imports": [],
+                "file_form": f"lean/PEqualNP/Outside/V_{stem[2:]}__k<k>.lean",
+                "template": "(@@VALUE@@ : Nat) = (@@VALUE@@ : Nat)", "value_holes": 2, "value_max": 8,
+            }
         if search:
             receipt["gap"]["shard_spec"] = "bounded enumeration"
             receipt.update(shard=0, shards=2)
@@ -134,6 +140,34 @@ class Lifecycle(unittest.TestCase):
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
         return runner, calls, lease, cap
+
+    def test_value_candidate_freezes_name_with_bytes_and_binds_readiness(self):
+        _, _, run, cap = self.issue(kind="value")
+        name = "V_meta_42__k3.lean"
+        source = b"theorem PEqualNP.Outside.V_meta_42__k3 : (3 : Nat) = (3 : Nat) := rfl\n"
+        for wrong in ("V_meta_42__k03.lean", "V_meta_42__k9.lean", "V_meta_43__k3.lean"):
+            self.write_candidate(run, source, wrong)
+            with self.assertRaises(ValueError):
+                self.submit(cap, wrong, source)
+        path = self.write_candidate(run, source, name)
+        self.assertEqual(self.submit(cap, name, source)["revision"], 1)
+        path.unlink()
+        self.assertEqual(self.submit(cap, name, source)["revision"], 1)
+        with self.assertRaisesRegex(desk.DeskError, "not accepting a new candidate"):
+            self.submit(cap, "V_meta_42__k4.lean", source)
+        job = self.job()
+        statement = "(3 : Nat) = (3 : Nat)"
+        git_blob = sha1(b"blob %d\0" % len(source) + source).hexdigest()
+        ready = {
+            "ready_at": "2026-11-26T01:02:03+00:00", "base": BASE, "verifier": BASE,
+            "gap": GAP, "mode": "check", "path": f"lean/PEqualNP/Outside/{name}",
+            "git_blob": git_blob, "statement_sha256": sha256(statement.encode()).hexdigest(),
+        }
+        self.assertEqual(job["source"], source)
+        self.assertEqual(publisher._gap(job)["statement"], statement)
+        publisher._ready(job, ready)
+        with self.assertRaises(publisher.PublishError):
+            publisher._ready(job, {**ready, "path": ready["path"].replace("__k3", "__k4")})
 
     def test_two_queued_checks_overlap_and_leave_publication_free(self):
         caps = {}
@@ -768,7 +802,7 @@ class Lifecycle(unittest.TestCase):
     def test_search_is_not_eligible_for_candidate_pipeline(self):
         _, _, run, cap = self.issue(search=True)
         self.write_candidate(run)
-        with self.assertRaisesRegex(desk.DeskError, "ordinary check/refute"):
+        with self.assertRaises(desk.DeskError):
             self.submit(cap)
         self.assertEqual(self.finish(cap)["release"], "queued")
 

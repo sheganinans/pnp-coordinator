@@ -79,10 +79,14 @@ def _checkout(base, tree, ref, gap, remaining):
     subprocess.run([*args, tree, ref], timeout=remaining(), **quiet)
     if sparse:
         git = ['git', '-C', tree]
-        patterns = f"/*\n!/lean/PEqualNP/Outside/*\n/{gap['file']}\n"
+        patterns = "/*\n!/lean/PEqualNP/Outside/*\n"
+        if 'file' in gap:
+            patterns += f"/{gap['file']}\n"
         subprocess.run([*git, 'sparse-checkout', 'set', '--no-cone', '--stdin'],
                        input=patterns.encode(), timeout=remaining(), **quiet)
         subprocess.run([*git, 'read-tree', '-m', '-u', ref], timeout=remaining(), **quiet)
+    if gap.get('kind') == 'value':
+        (tree / 'lean/PEqualNP/Outside').mkdir(parents=True, exist_ok=True)
     return 'sparse' if sparse else 'full'
 
 
@@ -126,8 +130,9 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
                    '--declaration-cache', work / 'brief-declarations.sqlite3']
         if evidence is not None:
             command.extend(['--evidence', evidence])
-        for note_id in frontier_notes:
-            command.extend(['--frontier-note', str(note_id)])
+        if posted.get('kind') != 'value':
+            for note_id in frontier_notes:
+                command.extend(['--frontier-note', str(note_id)])
         with (run / 'brief.md').open('wb') as out:
             timed('brief', subprocess.run, command, stdout=out, stderr=quiet, pass_fds=(receipt_fd,),
                   check=True, timeout=remaining())
@@ -172,10 +177,11 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             # In production, let issue sample wall time under its write transaction.
             lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock())
             result['completion'] = True
-            try:
-                prepare_frontier_grant(work / 'frontier', posted, ref, token)
-            except (OSError, ValueError):
-                pass  # Optional; neither lease nor readiness state.
+            if posted.get('kind') != 'value':
+                try:
+                    prepare_frontier_grant(work / 'frontier', posted, ref, token)
+                except (OSError, ValueError):
+                    pass  # Optional; neither lease nor readiness state.
     except Ineligible:
         raise
     except (OSError, ValueError, desk.DeskError, sqlite3.Error, subprocess.SubprocessError, KeyError) as exc:

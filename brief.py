@@ -83,11 +83,11 @@ def fence(text, language=""):
     return ticks + language + "\n" + text + ("" if text.endswith("\n") else "\n") + ticks
 
 
-def receipt_fields(path):
-    return _receipt_fields(json.loads(path.read_bytes()))
+def receipt_fields(path, *, value_filename=None):
+    return _receipt_fields(json.loads(path.read_bytes()), value_filename=value_filename)
 
 
-def _receipt_fields(receipt):
+def _receipt_fields(receipt, *, value_filename=None):
     if not isinstance(receipt, dict) or not isinstance(receipt.get("lease"), dict):
         raise BriefError("expected a private {gap, lease} receipt")
     secret = receipt["lease"].get("id")
@@ -96,6 +96,20 @@ def _receipt_fields(receipt):
         raise BriefError("missing lease ID or gap in receipt")
     if not isinstance(gap.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", gap["id"]):
         raise BriefError("invalid gap ID")
+    if gap.get("kind") == "value":
+        import value_grant
+
+        if receipt.get("shard") is not None or receipt.get("shards") is not None or gap.get("shard_spec"):
+            raise BriefError("value grants do not support search shards")
+        try:
+            value_grant.validate(gap)
+            if value_filename is not None:
+                gap = value_grant.instantiate(gap, value_filename)
+        except ValueError as exc:
+            raise BriefError(str(exc)) from None
+        return gap, secret
+    if value_filename is not None:
+        raise BriefError("candidate value basename requires a value receipt")
     module = gap.get("module")
     if not isinstance(module, str) or not re.fullmatch(r"PEqualNP\.Outside\." + STEM, module):
         raise BriefError("missing or invalid posted theorem module")
@@ -206,8 +220,14 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                  "cannot resolve --ref to a local commit in --checkout").decode("ascii").strip()
     tree = run(["ls-tree", "-rz", "--full-tree", commit, "--", OUTSIDE],
                "cannot read pinned proof tree locally")
-    posted = " ".join(gap["statement"].split())
-    already_present = False
+    if gap.get("kind") == "value":
+        import value_grant
+
+        already_present = value_grant.accepted_path(gap, checkout, commit, env=env) is not None
+        posted = " ".join(gap["template"].split())
+    else:
+        already_present = False
+        posted = " ".join(gap["statement"].split())
     examples = []
     note_blobs = {}
     # Reviewed replay semantics can depend on definitions outside the corpus.
@@ -234,7 +254,7 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                 mode, kind, oid = meta.split()
                 if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
                     note_blobs[path] = oid.decode("ascii")
-                if path == gap["file"]:
+                if path == gap.get("file"):
                     already_present = True
                     continue
                 if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
@@ -448,6 +468,41 @@ def _frontier_section(ids, notes, blobs):
     return sections
 
 
+def _value_target(gap, commit, statement_sha, *, present):
+    basename_form = gap["file_form"].rsplit("/", 1)[1]
+    module_form = "PEqualNP.Outside." + basename_form.removesuffix(".lean")
+    sections = [
+        f"Canonical file form: `{gap['file_form']}` (no file assigned until k is chosen).",
+        f"Module and theorem form: `{module_form}`.",
+        "## Posted template (verbatim)",
+        fence(gap["template"], "lean"),
+        "Template SHA-256 (UTF-8): `" + statement_sha + "`.",
+        f"Replace all {gap['value_holes']} occurrences of `@@VALUE@@` with the same plain decimal k "
+        f"from 0 through {gap['value_max']} inclusive (no leading zero except `0`). "
+        "Do not otherwise change the statement. The upstream goal is the least k for which the "
+        "statement holds. The range is only a bound, not evidence of optimality; a proof at one k "
+        "does not rule out smaller values.",
+    ]
+    if not present:
+        sections.extend([
+            "## Value proof and submission",
+            f"Replace `<k>` in `{basename_form}` by the same numeral. Put the complete Lean proof "
+            f"in that file in scratch, with helpers inside `namespace {module_form}` … `end {module_form}` "
+            f"after substitution, and put the fully qualified `theorem {module_form}` last at top level.",
+            f"For a diagnostic, copy that candidate to its canonical path under the assigned `tree/` "
+            f"at `{commit}`. Use the handoff's `proof.sh` with `PNP_TREE=\"$RUN/tree\"` and `build +MODULE`, "
+            "replacing `MODULE` with the derived module. This is not submission verification.",
+            "Call the scoped `submit` with `filename` equal to the canonical scratch basename (no directories) "
+            "and `sha256` equal to the hash of that file's exact bytes. Submit one file, not a set of alternatives.",
+        ])
+    for key, label in (("value_max_why", "Posted bound rationale"), ("size_in_words", "Posted size convention"),
+                       ("unlocks", "Posted motivation")):
+        if text := gap.get(key):
+            text = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False, sort_keys=True)
+            sections.append(label + " (advisory):\n" + fence(clip(text, 900)))
+    return sections
+
+
 def brief(args):
     # The sandboxed checker imports receipt_fields, not the renderer.
     import pair_promise
@@ -457,8 +512,9 @@ def brief(args):
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
-    statement = gap["statement"]
-    note_ids = tuple(dict.fromkeys(args.frontier_note))
+    is_value = gap.get("kind") == "value"
+    statement = gap["template"] if is_value else gap["statement"]
+    note_ids = () if is_value else tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
     automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
                  and "search_assignment" not in gap and only_core_imports(gap["imports"]))
@@ -472,12 +528,15 @@ def brief(args):
         note_paths.update(pair_promise.ANCHORS)
     commit, present, examples, note_blobs = snapshot(
         args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
-    sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
-                f"Proof repository snapshot: `{commit}`",
+    sections = [f"# Proof assignment: {gap['id']}", f"Proof repository snapshot: `{commit}`",
                 f"Leased points: {points_display}.",
-                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + ".",
-                "## Posted statement (verbatim)", fence(statement, "lean"),
-                "Statement SHA-256 (UTF-8): `" + statement_sha + "`."]
+                "Permitted imports: `Mathlib`, `Mathlib.*`" + "".join(f", `{item}`" for item in gap["imports"]) + "."]
+    if is_value:
+        sections.extend(_value_target(gap, commit, statement_sha, present=present))
+    else:
+        sections.insert(1, f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`")
+        sections.extend(["## Posted statement (verbatim)", fence(statement, "lean"),
+                         "Statement SHA-256 (UTF-8): `" + statement_sha + "`."])
     if gap.get("kind") == "refute":
         sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
     if "search_assignment" in gap:
@@ -486,8 +545,10 @@ def brief(args):
                         "a timeout or UNKNOWN is not exhaustion.\n" +
                         fence(json.dumps(gap["search_assignment"], ensure_ascii=False)))
     if present:
-        sections.append("**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
-    else:
+        sections.append("**Stop: a canonical assignment path already exists at this commit. "
+                        "Return to the coordinator for reconciliation.**" if is_value else
+                        "**Stop: the assigned path already exists at this commit. Return to the coordinator for reconciliation.**")
+    elif not is_value:
         sections.extend([
             "## Submission goal",
             "Close the exact posted statement and mode with a complete one-file Lean candidate. "
@@ -545,11 +606,14 @@ def brief(args):
             "find a witness meeting a bound, or rule out a specific route. Give the exact hypotheses, mode, pin, "
             "writable scratch and stop condition; ask for evidence and what it establishes. "
             "Keep tightly coupled work with the lead. Do not pass completion tools.",
-            "## Optional frontier lookup",
-            f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
-            "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
-            "Pass relevant excerpts and their limits to specialists, not the tool.",
         ])
+        if not is_value:
+            sections.extend([
+                "## Optional frontier lookup",
+                f"If mounted, use `frontier_lookup` with the exact proof pin `{commit}` for `structure`, `catalog`, "
+                "and `commits`. An unindexed pin or miss does not establish absence; proceed without waiting. "
+                "Pass relevant excerpts and their limits to specialists, not the tool.",
+            ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
         solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
         proof_bin = search_tools / "nix-21a67dc47014" / "bin"

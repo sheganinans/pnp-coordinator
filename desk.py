@@ -56,6 +56,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import _upstream_controls as upstream
+import value_grant
 
 
 HANDLE = "sheganinans"
@@ -501,6 +502,15 @@ def lease_info(data):
 def grant(data):
     gap = data.get("gap")
     require(isinstance(gap, dict) and valid_gap(gap.get("id")), "invalid grant gap")
+    if gap.get("kind") == "value":
+        try:
+            value_grant.validate(gap)
+        except ValueError:
+            raise DeskError("invalid pathless value grant") from None
+        require(all(data.get(k) is None for k in ("shard", "shards"))
+                and gap.get("shard_spec") is None, "value grant carries a shard assignment")
+        token, expiry = lease_info(data)
+        return gap["id"], token, expiry
     name = gap["id"].replace("-", "_")
     require(gap.get("file") == _proof_path(gap["id"]) and
             gap.get("module") == f"PEqualNP.Outside.{name}", "grant gap, path and module do not match")
@@ -588,12 +598,16 @@ def apply_reply(db, req, reply, received, a, now):
             return "empty", 1
         gap, token, expiry = grant(body)
         requested = req["gap"] if "gap" in req.keys() else None
+        require(requested is None or body["gap"].get("kind") != "value",
+                "named next received a pathless value grant")
         require(requested is None or gap == requested, "named next granted a different gap")
         existing = db.execute("SELECT receipt FROM lease WHERE id=? AND gap=? AND closed IS NULL",
                               (token, gap)).fetchone()
         if existing:
             old = json.loads(existing[0])
             assigned = ("file", "module", "statement", "imports", "kind", "shard_spec")
+            if body["gap"].get("kind") == "value":
+                assigned += ("template", "file_form", "value_holes", "value_max")
             if (all(old["gap"].get(k) == body["gap"].get(k) for k in assigned)
                     and all(old.get(k) == body.get(k) for k in ("shard", "shards"))):
                 return "already_held", 1
@@ -661,7 +675,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
                 "five confirmed leases already held")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
         require(not isolated or not args.hard, "only ordinary intake while a request is isolated")
-        params = {"handle": HANDLE}
+        params = {"handle": HANDLE, "value": "1"}
         if active or isolated:
             params["another"] = "1"
         if args.hard:

@@ -6,7 +6,8 @@ import sqlite3 as _lead_sqlite
 import desk as _lead_desk
 import lifecycle as _lead_jobs
 
-_mounted_leads = {}
+if '_mounted_leads' not in globals():
+    _mounted_leads = {}
 
 
 def mount_lead(run, *, work=_lead_desk.WORK):
@@ -20,7 +21,8 @@ def mount_lead(run, *, work=_lead_desk.WORK):
 
     def complete(action: str, reason: str = '', evidence: str = '', filename: str = '', sha256: str = '') -> dict:
         """One dispatched grant only. status: no arguments. finish: reason + evidence.
-        submit: scratch basename + SHA-256 of an ordinary one-file Lean candidate.
+        submit: scratch basename + SHA-256 of the one-file Lean candidate.
+        For a value grant, use the canonical basename for the selected k.
         Work/repair and then call again with corrected bytes. Queued is not confirmed.
         Never include credentials or private receipt content in evidence.
         """

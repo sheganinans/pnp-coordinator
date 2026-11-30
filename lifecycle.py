@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import desk
+import value_grant
 
 
 MAX_SOURCE = 512 * 1024
@@ -34,6 +35,12 @@ CREATE TABLE IF NOT EXISTS lead_job (
     revision INTEGER NOT NULL DEFAULT 0, reason TEXT, evidence TEXT,
     submitted_at REAL, source BLOB, source_sha TEXT, ready TEXT,
     commit_sha TEXT, pr INTEGER, message TEXT)
+"""
+
+VALUE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_value (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease), filename TEXT NOT NULL
+) WITHOUT ROWID
 """
 
 TIMING_SCHEMA = """
@@ -364,17 +371,27 @@ def finish(work, capability, reason, evidence, now=None):
         return _status(_known(db, cap_hash), now)
 
 
-def _candidate_row(work, db, cap_hash, digest, now):
+def _value_candidate(db, lease):
+    return db.execute("SELECT filename FROM lead_value WHERE lease=?", (lease,)).fetchone()
+
+
+def _candidate_row(work, db, cap_hash, filename, digest, now):
     row = _known(db, cap_hash)
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
     gap = receipt["gap"]
-    desk.require(gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
+    desk.require(gap.get("kind", "check") in ("check", "refute", "value") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
-                 "candidate submission is only for ordinary check/refute grants")
+                 "candidate submission requires a non-search check, refute or value grant")
+    value = gap.get("kind") == "value"
+    if value:
+        value_grant.instantiate(gap, filename)
     accepted = row["source_sha"] == digest and row["phase"] != "release"
+    if accepted and value:
+        saved = _value_candidate(db, row["lease"])
+        accepted = saved is not None and saved["filename"] == filename
     desk.require(accepted or row["phase"] in LEAD_PHASES, "completion is not accepting a new candidate revision")
-    return row, accepted
+    return row, accepted, value
 
 
 def _snapshot(work, run, filename):
@@ -400,7 +417,7 @@ def submit(work, capability, filename, sha256, now=None):
     digest = sha256.lower()
     with _reader(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted, _ = _candidate_row(work, db, cap_hash, filename, digest, current)
         if accepted:
             return _status(row, current)
     # No write transaction across filesystem reads. Recheck capability,
@@ -409,8 +426,14 @@ def submit(work, capability, filename, sha256, now=None):
     desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
     with desk._local_writer(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted, value = _candidate_row(work, db, cap_hash, filename, digest, current)
         if not accepted:
+            if value:
+                db.execute(VALUE_SCHEMA)
+                db.execute("""
+                    INSERT INTO lead_value(lease,filename) VALUES(?,?)
+                    ON CONFLICT(lease) DO UPDATE SET filename=excluded.filename
+                    """, (row["lease"], filename))
             db.execute("""
                 UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
                     ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?
@@ -479,12 +502,17 @@ def jobs(work, now=None):
                           + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
                             " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
         result = []
+        has_values = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_value'").fetchone() is not None
         for row in rows:
             if _live_worker(row, now, retired):
                 job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
                                                  "reason", "evidence", "submitted_at", "source", "source_sha",
                                                  "commit_sha", "pr", "message")}
                 job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
+                if has_values:
+                    saved = _value_candidate(db, row["lease"])
+                    if saved is not None:
+                        job["value_filename"] = saved["filename"]
                 result.append(job)
         return result
 
