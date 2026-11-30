@@ -11,6 +11,7 @@ import time
 
 import desk
 import lifecycle
+import prune_headroom
 from brief import add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
@@ -86,7 +87,7 @@ def _checkout(base, tree, ref, gap, remaining):
     return 'sparse' if sparse else 'full'
 
 
-def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
+def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, observation):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
@@ -105,6 +106,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
             return fn(*args, **kwargs)
         finally:
             phases[name] = round(time.monotonic() - start, 3)
+            observation.sample(name)
 
     if ref is None:
         ref = timed('fetch', subprocess.check_output, ['bash', ROOT / 'proof.sh', 'fetch'],
@@ -158,7 +160,13 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                 level = 'not posted'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
-            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
+            observation = prune_headroom.Observation(work, 'prepare', 'before_files')
+            try:
+                ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes,
+                                              observation=observation)
+            finally:
+                observation.sample('files_exit')
+                observation.record()
         current_token, _ = _current_receipt(work, gap, expected_lease, clock)
         if current_token != token:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')

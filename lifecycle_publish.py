@@ -17,6 +17,7 @@ import time
 import unicodedata
 
 import desk
+import prune_headroom
 from brief import only_core_imports, receipt_fields
 from desk import uuid_ok
 from verdict import REPO
@@ -435,6 +436,7 @@ def verify(work, job, stage):
     stage = _stage(work, stage, create=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
+    observation = prune_headroom.Observation(work, 'check', 'verify_entry')
     try:
         bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
@@ -445,18 +447,22 @@ def verify(work, job, stage):
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
             start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
+            observation.sample('staging_complete')
             desk._guard_stop(work)
             with tempfile.TemporaryDirectory(prefix='defs.', dir=attempt) as tmp:
                 backing = Path(tmp)
                 _defs_backing(_base(work), backing)
+                observation.sample('before_sandbox')
                 staged = time.monotonic()
                 try:
                     result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
                                    deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
                 finally:
+                    sandbox_s = round(time.monotonic() - staged, 3)
+                    observation.sample('sandbox_exit')
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
-                        'sandbox_s': round(time.monotonic() - staged, 3),
+                        'sandbox_s': sandbox_s,
                     })
         code, output, stderr = result
         log = _safe_log(stderr, work)
@@ -473,8 +479,10 @@ def verify(work, job, stage):
         _require(ready.get('validation') == 'pinned-build', 'isolated preflight did not identify its validation')
         _require((tree / gap['file']).read_bytes() == job['source'], 'the frozen staged candidate moved during verification')
         _save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': ready})
+        observation.sample('verify_return')
         return ready
     except (OSError, PublishError) as exc:
+        observation.sample('verify_error_before_cleanup')
         if not log_path.exists():
             msg = str(exc) if isinstance(exc, PublishError) else 'could not prepare the isolated checker'
             line = (msg + '\n').encode()
@@ -486,6 +494,8 @@ def verify(work, job, stage):
         if isinstance(exc, OSError):
             raise PublishError('could not prepare or preserve isolated verification; see check.log') from None
         raise
+    finally:
+        observation.record()
 
 
 def preflight(work, job, ready, stage):

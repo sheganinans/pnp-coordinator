@@ -1,6 +1,7 @@
 """Prune rebuildable source copies after confirmed terminal disposition."""
 import argparse
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ import time
 
 import desk
 import prune_backlog
+import prune_headroom
 import prune_recovery
 
 
@@ -203,6 +205,7 @@ def _watch(work, limit, recovery_only, *, routine_only=False):
     print('prune ready (historical backlog held)' if routine_only else 'prune ready', flush=True)
     while True:
         deadline = time.monotonic() + INTERVAL
+        observation = prune_headroom.Observation(work, 'pruner', 'before_routine')
         try:
             now = time.time()
             boundary = _initialize(work, now)
@@ -212,12 +215,14 @@ def _watch(work, limit, recovery_only, *, routine_only=False):
                 time.sleep(min(prune_backlog.CHUNK_SECONDS, max(0, deadline - time.monotonic())))
         except FAULTS as exc:
             print(f'prune fault: {type(exc).__name__}', flush=True)
+        finally:
+            observation.record()
         time.sleep(max(0, deadline - time.monotonic()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', nargs='?', default='plan', choices=('plan', 'apply', 'watch'))
+    parser.add_argument('mode', nargs='?', default='plan', choices=('plan', 'apply', 'watch', 'status'))
     parser.add_argument('--limit', type=int, default=BATCH, choices=range(1, 101), metavar='1..100')
     parser.add_argument('--recovery-only', action='store_true', help='skip leased proof worktrees')
     parser.add_argument('--routine-only', action='store_true', help='run watch without draining historical work')
@@ -229,8 +234,11 @@ def main():
     if args.recovery_after and (not prune_recovery.ID.fullmatch(args.recovery_after) or args.mode != 'plan'):
         parser.error('--recovery-after requires plan and an exact Recovery attempt ID')
     if args.recovery_attempt and (not prune_recovery.ID.fullmatch(args.recovery_attempt)
-                                  or args.recovery_after or args.mode == 'watch'):
+                                  or args.recovery_after or args.mode not in ('plan', 'apply')):
         parser.error('--recovery-attempt requires one exact ID, plan or apply, and no --recovery-after')
+    if args.mode == 'status':
+        print(json.dumps(prune_headroom.status(desk.WORK)))
+        return
     work = desk.WORK.resolve(strict=True)
     if args.mode == 'watch':
         _watch(work, args.limit, args.recovery_only, routine_only=args.routine_only)

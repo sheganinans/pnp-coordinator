@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import call, patch
 
 import lifecycle_publish as publish
+import prune_headroom
 import race
 
 GAP = 'L-meta-999999999'
@@ -91,10 +92,16 @@ class PublicationBoundaries(unittest.TestCase):
         (work / 'proofs/.git').mkdir(parents=True)
         stage = work / 'verify' / 'deadline'
         sandbox = [sys.executable, '-c', 'import time; time.sleep(60)']
+        measurements = enumerate((100, 90, 80, 20, 60, 110, 100, 90, 50, 80), start=1)
+
+        def measure(_work):
+            at, available = next(measurements)
+            return 'fixture', available, 900, at
+
         with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
               patch.object(publish, '_prepare', return_value=(PIN, None, None, None)),
               patch.object(publish, '_sandbox', return_value=sandbox) as command,
-              patch.object(publish, 'CHECK_TIMEOUT', 1)):
+              patch.object(publish, 'CHECK_TIMEOUT', 1), patch.object(prune_headroom, '_space', side_effect=measure)):
             with self.assertRaisesRegex(publish.CheckTimedOut, 'no verdict'):
                 publish.verify(work, candidate(), stage)
             self.assertIn('timed out after 1s', (stage / 'check.log').read_text())
@@ -104,6 +111,11 @@ class PublicationBoundaries(unittest.TestCase):
                 with self.assertRaisesRegex(publish.PublishError, r'exit 124') as result:
                     publish.verify(work, candidate(), stage)
             self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
+        with patch.object(prune_headroom, '_space', return_value=('fixture', 110, 900, 11)):
+            observed = prune_headroom.status(work)['history']['check']
+        self.assertEqual(observed['samples'], 10)
+        self.assertEqual(observed['comparisons'], 8)
+        self.assertEqual(observed['largest_net_drop'], {'bytes': 80, 'stage': 'sandbox_exit', 'observed_at': 4})
 
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):
