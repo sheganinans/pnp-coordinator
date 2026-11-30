@@ -5,10 +5,12 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
 import proof_runtime/generation
 import proof_runtime/journal
 import proof_runtime/model
 import proof_runtime/os
+import proof_runtime/proof_memory
 import sqlight
 
 pub type Db =
@@ -121,6 +123,21 @@ CREATE TABLE IF NOT EXISTS model_bindings(
 CREATE TABLE IF NOT EXISTS agent_model_profiles(
   agent INTEGER PRIMARY KEY REFERENCES agents(id),
   model TEXT NOT NULL, reasoning TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS ordinary_proof_memory(
+  scope TEXT NOT NULL PRIMARY KEY REFERENCES scopes(id),
+  lead INTEGER NOT NULL UNIQUE REFERENCES agents(id),
+  native_prompt TEXT NOT NULL,
+  live INTEGER NOT NULL CHECK(live IN (0,1)),
+  checkpoint TEXT CHECK(length(CAST(checkpoint AS BLOB))<=3200),
+  reoffer TEXT CHECK(length(CAST(reoffer AS BLOB))<=4096),
+  settled_at INTEGER,
+  settled_seq INTEGER,
+  lead_finished INTEGER NOT NULL DEFAULT 0,
+  local_check TEXT NOT NULL DEFAULT 'no_recorded_result'
+) STRICT;
+CREATE INDEX IF NOT EXISTS ordinary_proof_settled
+  ON ordinary_proof_memory(native_prompt,live,settled_at DESC,settled_seq DESC)
+  WHERE settled_at IS NOT NULL;
 "
 
 pub fn open(path: String) -> Result(Db, String) {
@@ -592,6 +609,31 @@ pub fn start(
   prompt: String,
   pin: String,
 ) -> Result(Int, String) {
+  start_grant(db, id, spec, prompt, pin, None)
+}
+
+/// Only the authorized native start passes an exact, undecorated binding.
+/// Missing or ambiguous retained evidence never rejects the grant.
+@internal
+pub fn start_ordinary(
+  db: Db,
+  id: String,
+  spec: Grant,
+  prompt: String,
+  pin: String,
+  binding: proof_memory.Binding,
+  retained_journals: List(String),
+) -> Result(Int, String) {
+  let memory = case ordinary_scope(id)
+    && string.byte_size(binding.native_prompt) > 0
+    && string.byte_size(binding.native_prompt) <= 20_000 {
+    True -> Some(#(binding, retained_journals))
+    False -> None
+  }
+  start_grant(db, id, spec, prompt, pin, memory)
+}
+
+fn start_grant(db, id, spec: Grant, prompt, pin, memory) {
   journal.transaction(db, fn() {
     case
       query(
@@ -608,11 +650,124 @@ pub fn start(
     {
       [_] -> {
         use _ <- result.try(bind_scope_pin(db, id, pin))
-        Ok(insert_agent(db, id, 0, "lead", prompt, "ready"))
+        let lead = insert_agent(db, id, 0, "lead", prompt, "ready")
+        case memory {
+          Some(#(binding, retained)) ->
+            initialize_ordinary_memory(db, id, lead, spec, pin, binding, retained)
+          None -> Nil
+        }
+        Ok(lead)
       }
       _ -> Error("grant generation already exists")
     }
   })
+}
+
+fn initialize_ordinary_memory(db, id, lead, spec: Grant, pin, binding: proof_memory.Binding, retained) {
+  let matching = [
+    sqlight.text(binding.native_prompt),
+    sqlight.bool(binding.live),
+    sqlight.text(spec.module_name),
+    sqlight.text(spec.statement),
+    sqlight.text(spec.file),
+    sqlight.text(id),
+    sqlight.text(pin),
+  ]
+  let prior = {
+    use local <- result.try(latest_settled(db, matching))
+    // Deduplicate defensively; paths come from the validated managed registry,
+    // never from the desk or a model. Keep lookup independent of handoff writes.
+    use others <- result.try(list.try_map(
+      list.unique(list.take(retained, 8)),
+      fn(path) { retained_settled(path, matching) },
+    ))
+    Ok(latest_unambiguous([local, ..others]))
+  } |> result.unwrap(None)
+  let rendered = case prior {
+    Some(summary) -> sqlight.text(proof_memory.reoffer_section(summary))
+    None -> sqlight.null()
+  }
+  let _ = journal.query(
+    "INSERT INTO ordinary_proof_memory(scope,lead,native_prompt,live,reoffer)
+     VALUES(?,?,?,?,?)",
+    db,
+    [sqlight.text(id), sqlight.int(lead), sqlight.text(binding.native_prompt),
+      sqlight.bool(binding.live), rendered],
+    decode.dynamic,
+  )
+  Nil
+}
+
+fn latest_settled(db, matching) {
+  use rows <- result.try(journal.query(
+    "SELECT m.settled_at,m.lead_finished,m.local_check,i.pin=?7,
+       CASE WHEN length(CAST(m.checkpoint AS BLOB))<=?8 THEN m.checkpoint END
+     FROM ordinary_proof_memory AS m
+     JOIN scopes AS s ON s.id=m.scope
+     JOIN scope_inputs AS i ON i.scope=m.scope
+     WHERE m.native_prompt=?1 COLLATE BINARY AND m.live=?2
+       AND s.module=?3 COLLATE BINARY AND s.statement=?4 COLLATE BINARY
+       AND s.file=?5 COLLATE BINARY AND m.scope<>?6
+       AND m.settled_at IS NOT NULL AND s.kind='grant' AND s.phase='resolved'
+     ORDER BY m.settled_at DESC,m.settled_seq DESC LIMIT 1",
+    db,
+    list.append(matching, [sqlight.int(proof_memory.checkpoint_storage_limit)]),
+    {
+      use at <- decode.field(0, decode.int)
+      use finished <- decode.field(1, sqlight.decode_bool())
+      use verifier <- decode.field(2, decode.string)
+      use same_pin <- decode.field(3, sqlight.decode_bool())
+      use body <- decode.field(4, decode.optional(decode.string))
+      let checkpoint = option.then(body, fn(body) {
+        proof_memory.decode_checkpoint(body) |> result.map(Some) |> result.unwrap(None)
+      })
+      let verdict = case verifier {
+        "kernel_checked" | "rejected" | "infrastructure_fault" | "uncertain" ->
+          verifier
+        _ -> "no_recorded_result"
+      }
+      decode.success(proof_memory.Reoffer(at, finished, verdict, same_pin, checkpoint))
+    },
+  ))
+  case rows {
+    [summary] -> Ok(Some(summary))
+    _ -> Ok(None)
+  }
+}
+
+fn retained_settled(path: String, matching) {
+  let filename = "file:" <> uri.percent_encode(path) <> "?mode=ro"
+  use db <- result.try(sqlight.open(filename))
+  let lookup = {
+    use _ <- result.try(journal.exec("PRAGMA busy_timeout=0; PRAGMA query_only=ON;", db))
+    use tables <- result.try(journal.query(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordinary_proof_memory'",
+      db,
+      [],
+      row_int(),
+    ))
+    case tables {
+      [1] -> latest_settled(db, matching)
+      // An older runtime which never recorded memory cannot contribute a row.
+      _ -> Ok(None)
+    }
+  }
+  case sqlight.close(db) {
+    Ok(_) -> lookup
+    Error(error) -> Error(error)
+  }
+}
+
+fn latest_unambiguous(summaries: List(Option(proof_memory.Reoffer))) {
+  let #(_, winner) = list.fold(summaries, #(-1, None), fn(best, next) {
+    case next {
+      Some(summary) if summary.settled_at > best.0 -> #(summary.settled_at, next)
+      Some(summary) if summary.settled_at == best.0 -> #(best.0, None)
+      _ -> best
+    }
+  })
+  // Journal sequence numbers do not order closures across generations.
+  winner
 }
 
 fn bind_scope_pin(db, scope, pin) {
@@ -767,6 +922,43 @@ fn prompt_item_decoder() {
   use assistant <- decode.field(0, decode.int)
   use body <- decode.field(1, decode.string)
   decode.success(PromptItem(assistant == 1, body))
+}
+
+/// Read the suffix separately from trimmed history. The reoffer is frozen
+/// at start; a checkpoint only changes when this grant's lead records one.
+@internal
+pub fn proof_context(db: Db, lead: Agent) -> List(PromptItem) {
+  case ordinary_lead(lead) {
+    False -> []
+    True -> {
+      let rows = journal.query(
+        "SELECT m.reoffer,m.checkpoint FROM ordinary_proof_memory AS m
+         JOIN scopes AS s ON s.id=m.scope
+         WHERE m.scope=? AND m.lead=? AND m.settled_at IS NULL
+           AND s.kind='grant' AND s.phase='open'",
+        db,
+        [sqlight.text(lead.scope), sqlight.int(lead.id)],
+        {
+          use reoffer <- decode.field(0, decode.optional(decode.string))
+          use checkpoint <- decode.field(1, decode.optional(decode.string))
+          decode.success(#(reoffer, checkpoint))
+        },
+      )
+      case rows {
+        Ok([#(reoffer, checkpoint)]) -> {
+          let latest = case checkpoint {
+            Some(body) -> [PromptItem(False, proof_memory.checkpoint_section(body))]
+            None -> []
+          }
+          case reoffer {
+            Some(body) -> [PromptItem(False, body), ..latest]
+            None -> latest
+          }
+        }
+        _ -> []
+      }
+    }
+  }
 }
 
 fn admit_inbox(db, a: Agent, attempt, now) {
@@ -951,6 +1143,8 @@ fn claim_agent(db, a: Agent, account: Option(Int), now: Int) -> Claim {
 
 pub type Transition {
   Ready(lane: String, action: String)
+  QueueCheckpoint(action: String)
+  Checkpoint(value: proof_memory.Checkpoint)
   Reply(body: String)
   LoopActivation(Result(String, String))
   Park
@@ -1204,6 +1398,36 @@ fn park_agent(db, a: Agent) -> String {
   phase
 }
 
+fn write_checkpoint(db, a: Agent, attempt, value) {
+  case ordinary_lead(a) && a.lane == "control" {
+    False -> False
+    True -> {
+      let written = journal.query(
+        "UPDATE ordinary_proof_memory SET checkpoint=?1
+         WHERE scope=?2 AND lead=?3 AND settled_at IS NULL
+           AND EXISTS(
+             SELECT 1 FROM agents AS a
+             JOIN scopes AS s ON s.id=a.scope
+             JOIN attempts AS t ON t.agent=a.id
+             WHERE t.id=?4 AND t.lane='control' AND t.phase='finished'
+               AND a.id=?3 AND a.scope=?2 AND a.parent=0 AND a.role='lead'
+               AND a.phase='running' AND a.lane='control'
+               AND s.kind='grant' AND s.phase='open')
+         RETURNING 1",
+        db,
+        [
+          sqlight.text(proof_memory.encode_checkpoint(value)),
+          sqlight.text(a.scope),
+          sqlight.int(a.id),
+          sqlight.int(attempt),
+        ],
+        row_int(),
+      )
+      written == Ok([1])
+    }
+  }
+}
+
 fn apply_transition(db, a: Agent, attempt, transition) {
   case transition {
     Ready(lane, action) -> {
@@ -1213,6 +1437,24 @@ fn apply_transition(db, a: Agent, attempt, transition) {
       }
       set_agent(db, a, "ready", lane, action)
       Ok("queued " <> lane)
+    }
+    QueueCheckpoint(action) -> {
+      // The action is only pending in the ordinary control lane, never part
+      // of the transcript. On completion only the validated latest row stays.
+      set_agent(db, a, "ready", "control", action)
+      Ok("queued checkpoint")
+    }
+    Checkpoint(value) -> {
+      case write_checkpoint(db, a, attempt, value) {
+        True -> {
+          set_agent(db, a, "ready", "model", "")
+          Ok("checkpoint stored")
+        }
+        False -> {
+          reflect(db, a, "Checkpoint unavailable: requires the lead of an open, bound native ordinary grant")
+          Ok("checkpoint not stored")
+        }
+      }
     }
     Reply(body) -> {
       reflect(db, a, body)
@@ -1419,8 +1661,41 @@ pub fn resolve(db: Db, scope: String, reason: String) -> Result(Nil, String) {
       [sqlight.text(scope)],
     )
     event(db, scope, 0, "grant_resolved", reason)
+    case ordinary_scope(scope) {
+      True -> settle_ordinary_memory(db, scope)
+      False -> Nil
+    }
     Ok(Nil)
   })
+}
+
+fn settle_ordinary_memory(db, scope) {
+  let _ = journal.query(
+    "UPDATE ordinary_proof_memory AS m SET
+       (settled_at,settled_seq) = (
+         SELECT at,seq FROM events WHERE seq=last_insert_rowid()
+           AND scope=m.scope AND agent=0 AND kind='grant_resolved'),
+       reoffer=NULL,
+       lead_finished=EXISTS(
+         SELECT 1 FROM agents AS a
+         JOIN events AS e ON e.scope=a.scope AND e.agent=a.id
+         JOIN attempts AS t ON t.id=e.attempt AND t.agent=a.id
+         WHERE a.id=m.lead AND a.phase='done'
+           AND t.lane='control' AND t.phase='finished'
+           AND e.kind='finished' AND e.detail='done'),
+       local_check=coalesce((
+         SELECT e.detail FROM events AS e
+         JOIN attempts AS t ON t.id=e.attempt AND t.agent=e.agent
+         WHERE e.scope=m.scope AND e.agent=m.lead AND e.kind='finished'
+           AND t.lane='verify' AND t.phase='finished'
+           AND e.detail IN ('kernel_checked','rejected','infrastructure_fault','uncertain')
+         ORDER BY e.seq DESC LIMIT 1),'no_recorded_result')
+     WHERE scope=? AND settled_at IS NULL",
+    db,
+    [sqlight.text(scope)],
+    decode.dynamic,
+  )
+  Nil
 }
 
 /// Commit research resolution, the requester's completion, and the owner's

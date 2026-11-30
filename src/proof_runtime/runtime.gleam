@@ -150,6 +150,7 @@ pub opaque type Turn {
   Turn(
     config: Config,
     db: store.Db,
+    admission_generation: Option(generation.Identity),
     boot_sha: String,
     active_sha: String,
     started_at: Int,
@@ -864,14 +865,15 @@ fn attempt_policy(
     dict.insert(lanes, lane, result.unwrap(dict.get(lanes, lane), 0) + 1)
   })
   let turn = Turn(
-    host.config, host.db, host.boot_sha, host.active_sha, host.started_at,
+    host.config, host.db, case admission { Some(_) -> host.generation None -> None },
+    host.boot_sha, host.active_sha, host.started_at,
     lanes, dict.keys(host.background), [], None,
   )
   // The guarded process requests SQL from this owner. All accepted SQL has
   // finished before guard_step returns, even if we had to kill the policy.
   let assert Ok(Nil) = journal.begin_event(host.db)
   let outcome = guard_step(fn() {
-    let #(turn, policy) = step_v12(turn, event, policy)
+    let #(turn, policy) = step_v13(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
@@ -1118,8 +1120,8 @@ fn load_approved(state: String, digest: String) -> Result(String, String)
 
 // Deliberately a qualified BEAM call, not a stored fun from the loaded module.
 // The Gleam FFI also lets the loop import its host's stable types without a cycle.
-@external(erlang, "proof_runtime@loop", "step_v12")
-fn step_v12(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+@external(erlang, "proof_runtime@loop", "step_v13")
+fn step_v13(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
 
 @external(erlang, "proof_reload_ffi", "loop_abi")
 fn loop_abi() -> Int
@@ -1526,6 +1528,11 @@ pub fn database(turn: Turn) -> store.Db { turn.db }
 
 @internal
 pub fn config(turn: Turn) -> Config { turn.config }
+
+@internal
+pub fn admission_generation(turn: Turn) -> Option(generation.Identity) {
+  turn.admission_generation
+}
 
 @internal
 pub fn tick(turn: Turn) -> Turn { defer(turn, Pump) }
