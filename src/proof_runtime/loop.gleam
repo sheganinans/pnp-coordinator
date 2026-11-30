@@ -1,4 +1,4 @@
-//// Replaceable coordinator and tool catalog. Only step_v11 crosses the live ABI.
+//// Replaceable coordinator and tool catalog. Only step_v12 crosses the live ABI.
 
 import gleam/dict
 import gleam/dynamic.{type Dynamic}
@@ -12,6 +12,7 @@ import gleam/result
 import gleam/string
 import gleam/string_tree.{type StringTree}
 import proof_runtime/console_facts as facts
+import proof_runtime/first_read
 import proof_runtime/github
 import proof_runtime/github_journal as discussions
 import proof_runtime/github_ops
@@ -165,7 +166,11 @@ fn control(state: State, command: Control) -> #(State, String) {
         && lean_file(file)
         && present(prompt, 20_000)
       {
-        True ->
+        True -> {
+          let note = case store.ordinary_scope(id) && mod == "PEqualNP.Outside." <> string.drop_end(file, 5) {
+            True -> first_read.section(state.config.first_read, pin, mod, term)
+            False -> ""
+          }
           as_id(store.start(
             db,
             id,
@@ -178,9 +183,11 @@ fn control(state: State, command: Control) -> #(State, String) {
               <> "\nCandidate filename: "
               <> file
               <> "\nProof pin: "
-              <> pin,
+              <> pin
+              <> note,
             pin,
           ))
+        }
         False -> protocol.error("invalid archived grant specification")
       }
       #(state, reply)
@@ -437,7 +444,7 @@ fn observe_limit(state: State, observed: EffectResult) -> State {
 }
 
 @internal
-pub fn step_v11(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
+pub fn step_v12(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
   let db = runtime.database(host)
   let config = runtime.config(host)
   let state = case stored_usage(memory, memory_schema), event {
