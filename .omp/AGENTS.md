@@ -1,6 +1,16 @@
 # Gleam proof runtime
 
-Standalone coordinator successor. This repository owns portable Gleam runtime code and its tests; the frozen PNP coordinator is a read-only evidence and toolchain donor, not a runtime dependency. See [README](../README.md) for setup, domain boundaries and verification. No Linear binding. No live credentials, live desk or GitHub mutation, authority transfer, or production cutover without separate explicit authorization.
+This is `sheganinans/pnp-coordinator`: the native Gleam runtime is on `main`; the previous Omp tree remains in Git history. Read the [operating runbook](../README.md#production-operations-on-ec2) before touching live services. No Linear binding. A new checkout or session does not authorize intake, a second writer, credential changes, or a production restart.
+
+## Proof Ops
+
+Proof Ops owns the live desk, lease incidents, native worker supervision and publication. Project Lead owns research priorities; a Proof Worker owns one granted assignment. Native Gleam is the sole live desk and proof-PR writer. The retained Omp checkout serves read-only evidence and observer helpers; never restore its scheduler, publication, or dispatch authority on resume.
+
+Before changing coordinator code, fetch private `origin`, compare `origin/main` and the destination ref, and branch from the fresh tip in a separate worktree. Push reviewed changes to a private topic and verify its exact remote SHA. A push is not a rollout. Never reset, pull, or rebase a checkout referenced by a running service.
+
+Adopt existing native health, occupancy, publication, upstream Discussion and policy listeners; reconcile their durable unread records. Check exact state on alerts, never replay an uncertain desk or GitHub write, and retain the current release and state for reconciliation. Treat Discussions as evidence or guidance, not desk authority. Review every verified upstream project change for its effect on **accepted proof PRs per hour**: cite the pin, affected stage, expected effect, and the evidence or smallest check that would change the decision. Keep unrelated proof work moving.
+
+## State and credentials
 
 | Storage root | Owner and retention |
 |---|---|

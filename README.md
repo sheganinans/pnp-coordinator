@@ -304,6 +304,16 @@ In production the separate trusted accepted-main refresher owns `stop_source`; k
 
 Confirm the accepted refresher, provider, scratch, checker and publisher against the exact candidate shipment before arming. Supervise the native owner itself: an absent process cannot renew or halt work. Rollback requires pausing new takes and reconciling all effects under the owner that made them before restoring any other writer. A switch of managed worker generation is not a transfer of desk authority.
 
+### Production operations on EC2
+
+`pnp-gleam-desk-owner.service` owns intake, renewal, release, scoped stops and proof publication. `pnp-gleam-managed-candidate.service` runs the admitted generations. On resume inspect both units, the accepted STOP feed and timer, and `proof-runtime desk-owner STATE status` **using the running unit's launcher and bound state**. Compare slot counts, pending effects and active scopes. An enabled boot target, an armed journal, or a running worker alone does not prove that the owner is servicing leases.
+
+`pnp-gleam-production.target` is enabled for boot. It uses the existing private publisher configuration, the systemd broker credential, mounted state/scratch, and a fresh accepted STOP observation. A unit can show as transient until its next boot; do not restart a healthy owner just to change that display. Keep immutable release paths and the last known-good shipment. Change paths in private service configuration, not in Git; credentials remain outside source, artifacts, and worker mounts.
+
+`pnp-gleam-feedback.service` reads confirmed native publication receipts; it verifies the exact own PR/head/blob before enrolling it with the read-only PR observer. Discovery does not authorize checking, pushing or replaying a repair. Watch exact feedback and confirmed publication separately from public Discussion and policy signals. Preserve the pinned pre-Gleam checkout while any read-only feed or observer still references it. Do not pull the new `main` into the live checkout; use a separate worktree for builds and documentation.
+
+### Isolated verification
+
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
 Use `python3 tools/rehearse-intake.py --legacy-fences` for the exclusive successor case: first fresh request, same-gap handback, and rejection of a returned predecessor lease across restart.
 
