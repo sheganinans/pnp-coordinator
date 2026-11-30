@@ -31,8 +31,8 @@
 
 | Term | Meaning |
 |---|---|
-| **Desk / gap / grant / lease / assignment** | The desk offers a grant for an exact posted gap. The lease authorizes that generation; a reoffer uses a different lease. The assignment is the work under that lease. |
-| **Run / pin** | The private workspace and record for one lease generation; its pin is the exact accepted Git commit used to prepare or verify it. |
+| **Desk / gap / grant / lease / assignment** | The desk offers a grant for an exact posted gap. The lease authorizes that exact grant; a reoffer receives a new lease. The assignment is the work under it. A managed Worker generation names the runtime, not the lease. |
+| **Run / pin** | The private workspace and record for one exact lease; its pin is the accepted Git commit used to prepare or verify it. |
 | **Assignment prepared** | Historical wording for a prepared workspace at its recorded pin; not liveness or admission. |
 | **Reserved** | The registry committed the generation binding and exact admission fingerprint, before socket delivery. A reservation is not an admitted or running agent. |
 | **Admitted** | The managing generation committed the exact admission receipt and lead identity. This is not evidence of the first model input. |
