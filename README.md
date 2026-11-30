@@ -93,7 +93,7 @@ Build a trusted revision in a **separate checkout** with `gleam build`. Keep the
 ./proof-runtime reload .workdir/run '/absolute/staged/build/dev/erlang/proof_runtime/ebin/proof_runtime@loop.beam'
 ```
 
-The reply includes the installed artifact's SHA-256. The coordinator loads only `proof_runtime@loop` exporting `step_v11/3`, at an event boundary. The callback receives a turn projection, a typed event, and tagged private policy memory. The host keeps worker references, cancellation, effect permissions, concrete proof bindings, and named wakeups. Policy still decides scheduling, account selection, prompts, console views, watches, and mailbox routing. In-flight workers never hold policy closures.
+The reply includes the installed artifact's SHA-256. The current host loads only `proof_runtime@loop` exporting `step_v12/3`, at an event boundary. The callback receives a turn projection, a typed event, and tagged private policy memory. The host keeps worker references, cancellation, effect permissions, concrete proof bindings, and named wakeups. Policy still decides scheduling, account selection, prompts, console views, watches, and mailbox routing. In-flight workers never hold policy closures.
 
 Each policy event runs in a monitored process. The host owns the SQLite savepoint and commits it before applying worker launches, cancellations, alarm changes, reload requests, or replies. A policy crash or a 1.5-second policy deadline discards the turn, restores the last working replacement or boot image retained in memory, and retries the same event once. Worker PIDs, pinned inputs, and pending external receipts stay with the host. The host settles a Discussion response once; replay sees the same settled observation. The deadline is checked between local journal operations; it cannot interrupt a stalled SQLite or OS call.
 
@@ -137,7 +137,7 @@ The local rehearsal used two managed daemons from the same shipment with differe
 
 To allow the maintainer to activate already approved code, set `"reload_supervisor": "maintainer"` in the startup config and create the maintainer as described below. This setting is optional; adding it to a running service requires restarting the host. Neither the name nor the designation gives the agent the owner socket, shell access to the host, or approval authority.
 
-Before asking the supervisor to switch, the operator or trusted release process stages the reviewed `step_v11` replacement under `STATE/approved-loops/<sha256>.beam`. Also retain a known-good artifact for manual recovery. Use a real directory owned by the state owner at mode `0700` and owner-only regular files (`0400` recommended); publish each file atomically. Do not mount this directory into any worker sandbox or give an agent write access to it. The lowercase digest names the exact approved file bytes. A file in an agent's scratch space is not approved. An older ABI must use a separate managed generation, not an in-place reload.
+Before asking the supervisor to switch, the operator or trusted release process stages the reviewed `step_v12` replacement under `STATE/approved-loops/<sha256>.beam`. Use the deployed host's actual ABI, not the current source version, when qualifying an older host. Also retain a known-good artifact for manual recovery. Use a real directory owned by the state owner at mode `0700` and owner-only regular files (`0400` recommended); publish each file atomically. Do not mount this directory into any worker sandbox or give an agent write access to it. The lowercase digest names the exact approved file bytes. A file in an agent's scratch space is not approved.
 
 The supervisor's action is `{"action":"reload_loop","arg":"<sha256>"}`. The stable host checks the configured identity, hashes the staged bytes, and invokes the same event-boundary loader used by the owner console. `trace STATE persistent:maintainer` records the request and result; the finished attempt and the agent's inbox carry the loaded digest or refusal. No Omp session is involved. Automatic rollback does not depend on the staged files. Use an owner reload if policy pauses.
 
@@ -348,6 +348,12 @@ For a worker-only spillover:
 
 Optional workflows may report evidence or advise an exact Proof Worker. They do not take leases, publish, or block proof submission. Give them bounded work within the approved budget, with proof work taking priority. Agent-triggered reload is optional and can only load operator-approved artifacts; it is not a prerequisite for an owner reload.
 
+### Optional first-read notes
+
+Set `first_read` in an immutable managed boot profile to a list of at most 64 reviewed entries. Each entry has `module` (exact assigned Lean module), `statement_sha256` (UTF-8 exact posted statement), `example` (another accepted `PEqualNP/Outside/L_….lean` relative to the boot pin's Lean source), `example_sha256`, `difference` (one line, at most 400 bytes), and `first_test` (one cheap check, at most 240 bytes).
+
+The worker validates example bytes once against its pinned source at boot. An absent, ambiguous, mismatched, or ineligible entry gives no note. A matching new ordinary proof gets the exact pinned source reference and the two reviewed lines as optional evidence. The runtime copies no upstream prose and does no archive search or network lookups on admission. It retains the resulting prompt under the original scope and binds the effective note profile to the generation's state. Changing the profile requires [spillover to a fresh generation](#rolling-out-proof-worker-logic); it never rewrites reservation bytes or existing prompts. Do not populate a live profile with a guessed match.
+
 ### Attach alerts to an Omp session
 
 Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one job for each row if already running. These commands tail existing systemd and SQLite sources or wait for durable mail; they never start a second poller, touch the desk, or launch proof work.
@@ -370,6 +376,7 @@ If Omp marks notification delivery **stopped**, restore it immediately: preserve
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
 Use `python3 tools/rehearse-intake.py --legacy-fences` for the exclusive successor case: first fresh request, same-gap handback, and rejection of a returned predecessor lease across restart.
 Run `python3 tools/rehearse-intake.py --closeout` to check exact managed `finished/reason` after a separate evidence message and rejection of a reason with appended text. This uses the loopback desk and no provider or Lean proof.
+Run `python3 tools/rehearse-first-read.py` for matching and omitted notes, an original reservation retry after spillover, and a new reservation retry after rollback. The fixture uses no provider or desk.
 
 ## Verification
 

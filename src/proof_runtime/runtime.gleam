@@ -14,6 +14,7 @@ import gleam/result
 import gleam/string
 import proof_runtime/build_scratch
 import proof_runtime/console_facts
+import proof_runtime/first_read
 import proof_runtime/generation
 import proof_runtime/github
 import proof_runtime/github_journal
@@ -36,6 +37,7 @@ pub type Config {
     sandbox: sandbox.Config,
     provider: Option(provider.Config),
     github: Option(github.Config),
+    first_read: first_read.Profile,
   )
 }
 
@@ -869,7 +871,7 @@ fn attempt_policy(
   // finished before guard_step returns, even if we had to kill the policy.
   let assert Ok(Nil) = journal.begin_event(host.db)
   let outcome = guard_step(fn() {
-    let #(turn, policy) = step_v11(turn, event, policy)
+    let #(turn, policy) = step_v12(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
@@ -1116,8 +1118,11 @@ fn load_approved(state: String, digest: String) -> Result(String, String)
 
 // Deliberately a qualified BEAM call, not a stored fun from the loaded module.
 // The Gleam FFI also lets the loop import its host's stable types without a cycle.
-@external(erlang, "proof_runtime@loop", "step_v11")
-fn step_v11(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+@external(erlang, "proof_runtime@loop", "step_v12")
+fn step_v12(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+
+@external(erlang, "proof_reload_ffi", "loop_abi")
+fn loop_abi() -> Int
 
 @external(erlang, "proof_reload_ffi", "load_loop")
 fn load_loop(path: String) -> Result(String, String)
@@ -1508,7 +1513,7 @@ pub fn loop_info(turn: Turn) -> json.Json {
 
 fn describe_loop(boot: String, active: String, at: Int, paused: Bool) -> json.Json {
   json.object([
-    #("abi", json.int(10)),
+    #("abi", json.int(loop_abi())),
     #("started_at", json.int(at)),
     #("boot_sha256", json.string(boot)),
     #("active_sha256", json.string(active)),

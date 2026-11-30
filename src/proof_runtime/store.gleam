@@ -528,8 +528,13 @@ pub fn valid_ordinary_finish(reason: String) -> Bool {
 
 @internal
 pub fn ordinary_lead(agent: Agent) -> Bool {
-  agent.role == "lead" && agent.parent == 0 && string.starts_with(agent.scope, "lease-")
-    && generation.valid_fingerprint(string.drop_start(agent.scope, 6))
+  agent.role == "lead" && agent.parent == 0 && ordinary_scope(agent.scope)
+}
+
+@internal
+pub fn ordinary_scope(scope: String) -> Bool {
+  string.starts_with(scope, "lease-")
+    && generation.valid_fingerprint(string.drop_start(scope, 6))
 }
 
 fn event(db, scope, id, kind, detail) {

@@ -7,6 +7,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import proof_runtime/first_read
 import proof_runtime/generation
 import proof_runtime/github
 import proof_runtime/handoff
@@ -39,7 +40,7 @@ fn read_json(path, decoder) {
   |> result.map_error(fn(_) { "invalid JSON file: " <> path })
 }
 
-fn start_config(state) {
+fn start_config() {
   use input <- decode.then(proof_inputs.decoder())
   use provider <- decode.optional_field(
     "provider",
@@ -53,17 +54,8 @@ fn start_config(state) {
   )
   use github <- decode.optional_field("github", None, decode.optional(github_decoder()))
   use scratch <- decode.optional_field("scratch_volume", None, decode.optional(scratch_decoder()))
-  decode.success(#(
-    runtime.Config(
-      state,
-      input.pin,
-      input.environment,
-      provider,
-      github,
-    ),
-    reload_supervisor,
-    scratch,
-  ))
+  use notes <- decode.optional_field("first_read", [], decode.list(first_read.decoder()))
+  decode.success(#(input, provider, github, reload_supervisor, scratch, notes))
 }
 
 fn scratch_decoder() {
@@ -150,12 +142,17 @@ fn running_context(config: runtime.Config, identity: Option(generation.Identity)
     None -> "standalone"
     Some(identity) -> identity.router_identity <> ":" <> identity.identity
   }
+  let notes = first_read.binding(config.first_read)
   let versioned = "runtime-state-v1\n" <> owner <> "\n" <> inputs
+    <> case notes {
+      "" -> ""
+      _ -> "\nfirst-read-v1\n" <> notes
+    }
   case os.read(path), exists(db), exists(path) {
     Ok(before), True, _ if before == versioned -> Ok(Nil)
     Ok(before), False, _ if before == versioned ->
       Error("runtime journal is missing; restore the original state")
-    Ok(_), _, _ -> Error("state root has a different format, owner, bootstrap pin, or toolbox; use a fresh root")
+    Ok(_), _, _ -> Error("state root has a different format, owner, bootstrap inputs, or first-read profile; use a fresh root")
     Error(_), True, _ ->
       Error("existing SQLite file has no readable proof pin binding")
     Error(reason), _, True -> Error(reason)
@@ -284,12 +281,18 @@ fn run(args: List(String)) -> Result(String, String) {
 
 fn serve(state, file, managed) {
   use _ <- result.try(os.mkdir_private(state))
-  use #(config, reload_supervisor, scratch) <- result.try(read_json(file, start_config(state)))
+  use #(input, provider, github, reload_supervisor, scratch, notes) <-
+    result.try(read_json(file, start_config()))
+  use _ <- result.try(proof_inputs.validate(input))
+  let catalog = case managed {
+    Some(_) -> first_read.prepare(input, notes)
+    None -> first_read.prepare(input, [])
+  }
+  let config = runtime.Config(state, input.pin, input.environment, provider, github, catalog)
   use _ <- result.try(case managed, config.github {
     Some(_), Some(_) -> Error("managed generations cannot own GitHub Discussions")
     _, _ -> Ok(Nil)
   })
-  use _ <- result.try(proof_inputs.validate(proof_inputs.Inputs(config.pin, config.sandbox)))
   // Claim managed state before running_context could create its first pin
   // marker. Standalone startup cannot reuse that state.
   use machine <- result.try(case managed {

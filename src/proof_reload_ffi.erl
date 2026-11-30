@@ -1,16 +1,20 @@
 -module(proof_reload_ffi).
 -export([load_loop/1, load_approved/2, boot_loop_digest/0, active_loop_digest/1,
          pack_policy/2, policy_value/2, guard_step/2, on_owner/1,
-         rollback_loop/0, note_policy_success/0, forget_policy_success/0]).
+         rollback_loop/0, note_policy_success/0, forget_policy_success/0, loop_abi/0]).
 -include_lib("kernel/include/file.hrl").
 
 -define(LOOP, 'proof_runtime@loop').
+-define(LOOP_STEP, step_v12).
+-define(LOOP_ABI, 12).
 -define(MAX_BEAM, (1024 * 1024)).
 -define(POLICY, {?MODULE, policy_artifacts}).
 -define(OWNER, {?MODULE, policy_owner}).
 
 -record(artifact, {path, beam, digest}).
 -record(policy, {boot_digest = undefined, active = none, active_good = false, fallback = none}).
+
+loop_abi() -> ?LOOP_ABI.
 
 %% A dirty NIF can outlive the process that called it. Run SQL on the
 %% dispatcher, never in the guarded child, so DOWN fences all policy writes.
@@ -243,13 +247,13 @@ read_beam(Path, Approval) ->
 prepare(Path, Beam) ->
     case beam_lib:chunks(Beam, [exports]) of
         {ok, {?LOOP, [{exports, Exports}]}} ->
-            case lists:member({step_v11, 3}, Exports) of
+            case lists:member({?LOOP_STEP, 3}, Exports) of
                 true ->
                     case code:prepare_loading([{?LOOP, Path, Beam}]) of
                         {ok, _} = Prepared -> Prepared;
                         {error, _} -> {error, <<"loop BEAM failed OTP validation (on_load is not allowed)">>}
                     end;
-                false -> {error, <<"loop BEAM does not export step_v11/3">>}
+                false -> {error, <<"loop BEAM does not export the required step_v12/3">>}
             end;
         _ -> {error, <<"expected BEAM code for proof_runtime/loop">>}
     end.
