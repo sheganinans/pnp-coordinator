@@ -1,4 +1,4 @@
-"""Notify Main of individual comments and replies in selected upstream Discussions."""
+"""Notify Main of authorized upstream threads and replies in selected Discussions."""
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
@@ -21,6 +21,14 @@ ITEM = 'id url createdAt author { login }'
 REPLIES = f'replies(first:30) {{ {PAGE} nodes {{ {ITEM} }} }}'
 COMMENTS = f'{{ {PAGE} nodes {{ {ITEM} {REPLIES} }} }}'
 DISCUSSION = f'id number url comments(first:30) {COMMENTS}'
+_UPSTREAM_ROLES = frozenset({'OWNER', 'MEMBER', 'COLLABORATOR'})
+_THREAD_OVERLAP_S = 120
+_NEW_THREADS = (
+    'query($cursor:String) { repository(owner:"open-goat",name:"pequalnp-proofs") { '
+    'discussions(first:50, after:$cursor, orderBy:{field:CREATED_AT,direction:DESC}) { '
+    f'{PAGE} nodes {{ number url createdAt author {{ login }} authorAssociation }}'
+    ' } } }'
+)
 
 
 def query(text, **variables):
@@ -91,6 +99,60 @@ def utc_now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def _thread_checkpoint(db, now):
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS thread_checkpoint ('
+                   'id INTEGER PRIMARY KEY CHECK(id=1), enrolled INTEGER NOT NULL, scanned INTEGER NOT NULL)')
+        db.execute('INSERT OR IGNORE INTO thread_checkpoint VALUES (1,?,?)', (now, now))
+    return db.execute('SELECT enrolled,scanned FROM thread_checkpoint WHERE id=1').fetchone()
+
+
+def _new_threads(cutoff):
+    cursor = None
+    seen = set()
+    while True:
+        data = query(_NEW_THREADS, **({'cursor': cursor} if cursor is not None else {}))
+        page = data['repository']['discussions']
+        for row in page['nodes']:
+            at = row['createdAt']
+            if not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', at):
+                raise ValueError('invalid Discussion creation time')
+            if at < cutoff:
+                return
+            if row['authorAssociation'] not in _UPSTREAM_ROLES:
+                continue
+            author = (row['author'] or {}).get('login')
+            if not author or author.lower() == 'sheganinans':
+                continue
+            n, url = row['number'], row['url']
+            if (type(n) is not int or n <= 0 or url != f'https://github.com/{REPO}/discussions/{n}'
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?', author)):
+                raise ValueError('invalid upstream Discussion identity')
+            yield at, url, author
+        info = page['pageInfo']
+        if not info['hasNextPage']:
+            return
+        cursor = info['endCursor']
+        if not cursor or cursor in seen:
+            raise ValueError('invalid Discussion pagination')
+        seen.add(cursor)
+
+
+def observe_threads(db, now):
+    enrolled, scanned = _thread_checkpoint(db, now)
+    cutoff = datetime.fromtimestamp(max(enrolled, scanned - _THREAD_OVERLAP_S), timezone.utc)
+    rows = sorted(_new_threads(cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')))
+    out = []
+    with db:
+        for at, url, author in rows:
+            insert = db.execute('INSERT OR IGNORE INTO event(at,url,revision,signal) VALUES(?,?,?,?)',
+                                (at, url, '', f'new upstream discussion by {author}'))
+            if insert.rowcount:
+                out.append((insert.lastrowid, at, url, author))
+        db.execute('UPDATE thread_checkpoint SET scanned=max(scanned,?) WHERE id=1', (now,))
+    return out
+
+
 def registry(db):
     return dict(db.execute('SELECT number,since FROM subscription ORDER BY number'))
 
@@ -141,6 +203,11 @@ def watch(db):
         subscribed = registry(db)
         numbers = tuple(subscribed)
         faults = []
+        try:
+            for seq, at, url, author in observe_threads(db, int(time.time())):
+                print(f'priority discussion alert #{seq} {at} new upstream thread by {author}: {url}', flush=True)
+        except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+            faults.append(('upstream thread discovery', type(exc).__name__))
         for start in range(0, len(numbers), 8):
             batch = numbers[start:start+8]
             try:
@@ -163,7 +230,8 @@ def watch(db):
                     print(f'priority discussion fault: {error} reading {batch}', flush=True)
             else:
                 selected = ', '.join(map(str, numbers)) or 'no enrolled threads'
-                print(f'priority discussion ready; watching {selected}, {len(comments)} comment anchors every 30s', flush=True)
+                print(f'priority discussion ready; discovering new upstream threads, watching {selected}, '
+                      f'{len(comments)} comment anchors every 30s', flush=True)
             previous = state
         time.sleep(60 if faults else 30)
 
