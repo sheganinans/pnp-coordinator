@@ -56,6 +56,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import _upstream_controls as upstream
+import desk_heartbeat as heartbeat
 
 
 HANDLE = "sheganinans"
@@ -179,7 +180,7 @@ CREATE TABLE IF NOT EXISTS intake_proof_target (
     id INTEGER PRIMARY KEY CHECK(id=1), gap TEXT NOT NULL, stage TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS intake_proof_request (
     request TEXT PRIMARY KEY REFERENCES request(id), stage TEXT NOT NULL);
-""" + _STOP_TABLE + ";"
+""" + _STOP_TABLE + ";" + heartbeat.SCHEMA
 
 
 def _desk_directory(work):
@@ -338,7 +339,9 @@ def _pending_admission(db):
                     and _identity_free_failure(row)):
                 state.setdefault("fenced_intake", []).append(rid)
         elif (action in ("beat", "release") and row["expiry"] is not None
-              and row["closed"] in (None, "superseded")
+              and (row["closed"] in (None, "superseded")
+                   or action == "beat" and heartbeat.has_table(db) and db.execute(
+                       "SELECT 1 FROM beat_recovery WHERE original=? AND fresh IS NOT NULL", (rid,)).fetchone())
               and (_identity_free_failure(row)
                    or row["status"] is None and row["received"] is None and row["body"] is None)):
             # A mutation already names its generation. The transport lock prevents
@@ -526,7 +529,12 @@ def status(work, now, *, _read_ref=True, _intake_detail=False, _hard_next=False)
                         lease["granted_at"] = row["granted_at"]
                     if fence := fences.get(row["id"]):
                         lease[f"{fence['action']}_fenced"] = fence["id"]
+                        if fence["action"] == "beat" and heartbeat.restored(db, row["id"]):
+                            lease["heartbeat_restored"] = True
                     out["active"].append(lease)
+                recoveries = heartbeat.candidates(db, now, REQUEST_TIMEOUT)
+                if recoveries:
+                    out["beat_recovery"] = [{k: row[k] for k in ("gap", "original")} for row in recoveries]
                 out["pending_on_active"] = [r[0] for r in db.execute("""
                     SELECT l.gap FROM lease l WHERE l.closed IS NULL
                     AND EXISTS (SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
@@ -573,6 +581,9 @@ class Reply:
     status: int
     retry_after: str | None
     body: bytes | None
+    date: str | None = None
+    cache_control: str | None = None
+    age: str | None = None
 
 
 def send(action, params):
@@ -592,6 +603,14 @@ def send(action, params):
         if not re.fullmatch(rb"[1-5][0-9]{2}", status):
             raise OSError("intake response unavailable")
         return Reply(int(status), None, body)
+    if action in ("lease", "step"):
+        with closing(http.client.HTTPSConnection("pequalnp.com", timeout=heartbeat.READ_TIMEOUT)) as conn:
+            conn.request("GET", f"/desk/{action}?{urlencode(params)}", headers={"Cache-Control": "no-store"})
+            response = conn.getresponse()
+            body = response.read(heartbeat.READ_LIMIT + 1)
+            return Reply(response.status, response.getheader("Retry-After"),
+                         body if len(body) <= heartbeat.READ_LIMIT else None,
+                         response.getheader("Date"), response.getheader("Cache-Control"), response.getheader("Age"))
     with closing(http.client.HTTPSConnection("pequalnp.com", timeout=REQUEST_TIMEOUT)) as conn:
         conn.request("POST", f"/desk/{action}?{urlencode(params)}")
         response = conn.getresponse()
@@ -770,7 +789,15 @@ def apply_reply(db, req, reply, received, a, now):
 
 def finish(db, req, reply, received, a, now, evidence=None, *, scheduled=False):
     with db:
+        fresh = req["action"] == "beat" and heartbeat.has_table(db) and db.execute(
+            "SELECT 1 FROM beat_recovery WHERE fresh=?", (req["id"],)).fetchone()
+        if fresh:
+            body = response_object(reply.body)
+            require(body is None or body.get("gap") in (None, req["gap"]),
+                    "fresh heartbeat names a different gap")
         outcome, code = apply_reply(db, req, reply, received, a, now)
+        if fresh and code == 0:
+            db.execute("UPDATE beat_recovery SET renewed=1 WHERE fresh=?", (req["id"],))
         delay = SPACING
         if req["action"] == "next":
             delay = _next_delay(db, req, outcome, response_object(reply.body), ordinary=True, fast_ordinary=scheduled)
@@ -812,8 +839,11 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         gap = args.gap
         target = next((r["id"] for r in active if r["gap"] == gap), None)
         require(target is not None, "gap is not held")
-        require(not db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND lease=?", (target,)).fetchone(),
-                "target has an unresolved request")
+        pending = db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND lease=?", (target,)).fetchone()
+        if pending and not (action == "beat" and scheduled and heartbeat.restored(db, target)):
+            if action == "beat" and scheduled:
+                raise _ScheduleChanged
+            raise DeskError("target has an unresolved request")
         params = {"lease": target}
         if action == "release":
             reason = args.reason
@@ -838,6 +868,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
                     "different release decision already queued for this lease")
         elif _latched_stop(db):
             raise _UpstreamStopped(_STOPPED)
+        if action == "beat" and scheduled and pending:
+            if not heartbeat.restored(db, target) or not db.execute(
+                    "SELECT 1 FROM lease WHERE id=? AND closed IS NULL AND expiry>?", (target, clock())).fetchone():
+                raise _ScheduleChanged
         if action == "next" and _draining(db):
             if scheduled:
                 raise _ScheduleChanged
@@ -866,10 +900,15 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
     req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
+    return _send_reserved(db, req, params, a, clock, transport, scheduled=scheduled)
+
+
+def _send_reserved(db, req, params, a, clock, transport, *, scheduled=False):
+    rid, action = req["id"], req["action"]
     try:
         reply = transport(action, params)
     except (OSError, http.client.HTTPException):
-        if scheduled and action == "next" and intake_mode == "ordinary":
+        if scheduled and action == "next" and req["gap"] is None and "hard" not in params:
             with db:
                 _quarantine_next(db, rid, clock())
         raise _UncertainRequest(f"request {rid} uncertain; obtain desk evidence before recovery") from None
@@ -879,10 +918,73 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     with db:
         db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
                    (received, reply.status, reply.body, rid))
+        if scheduled and action == "beat":
+            heartbeat.enroll(db, req, reply, received)
     try:
         return finish(db, req, reply, received, a, clock(), scheduled=scheduled)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
+
+
+def _recover_beat(db, original, work, clock, transport):
+    """A live read is evidence for a distinct successor, never for the original write."""
+    def candidate(now, a):
+        if _latched_stop(db):
+            raise _UpstreamStopped(_STOPPED)
+        if now < _turn_at(db, a["not_before"]):
+            raise _ScheduleChanged
+        row = next((r for r in heartbeat.candidates(db, now, REQUEST_TIMEOUT)
+                    if r["original"] == original), None)
+        if row is None or row["lease"] in a["retired"]:
+            raise _ScheduleChanged
+        return row
+
+    if _observe_stop(work):
+        raise _UpstreamStopped(_STOPPED)
+    a = authority(work)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        now = clock()
+        row = candidate(now, a)
+        reading = row["read_sent"] is None
+        if reading:
+            db.execute("UPDATE beat_recovery SET read_sent=?,local_expiry=? WHERE original=?",
+                       (now, row["expiry"], original))
+    gap, token = row["gap"], row["lease"]
+    if reading:
+        try:
+            reply = transport("lease", {"id": token})
+        except (OSError, http.client.HTTPException):
+            return 1, f"heartbeat recovery read unavailable {gap}; original stays fenced"
+        live = heartbeat.record_read(db, row, reply, HANDLE, now, clock(), SPACING, REQUEST_TIMEOUT)
+        return (0 if live else 1), (f"heartbeat recovery read {'confirmed' if live else 'not authoritative'} "
+                                   f"{gap}; original stays fenced")
+
+    # Recheck terminal state immediately before reservation, without a SQLite write lock.
+    try:
+        step = transport("step", {"gap": gap})
+    except (OSError, http.client.HTTPException):
+        step = None
+    if step is None or not heartbeat.open_step(step, gap, now, clock()):
+        with db:
+            db.execute("UPDATE beat_recovery SET live_expiry=NULL WHERE original=?", (original,))
+        return 1, f"heartbeat recovery step not confirmed open {gap}; original stays fenced"
+    if _observe_stop(work):
+        raise _UpstreamStopped(_STOPPED)
+    a = authority(work)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        now = clock()
+        row = candidate(now, a)
+        planned = _schedule_plan(status(work, now, _read_ref=False), now).action
+        if planned is None or planned.command != "recover-beat" or planned.original != original:
+            raise _ScheduleChanged
+        rid = secrets.token_hex(12)
+        db.execute("INSERT INTO request(id,action,gap,lease,sent,floor) VALUES(?,'beat',?,?,?,?)",
+                   (rid, gap, token, now, now))
+        db.execute("UPDATE beat_recovery SET fresh=? WHERE original=?", (rid, original))
+    req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
+    return _send_reserved(db, req, {"lease": token}, a, clock, transport)
 
 
 def _empty_board(path, after, now):
@@ -1099,7 +1201,7 @@ def _schedule_plan(state, now):
         if expiry <= now:
             if not lease.get("release_fenced") and not lease.get("beat_fenced"):
                 expired = expired or gap
-        elif gap not in pending:
+        elif gap not in pending or lease.get("heartbeat_restored"):
             if beat is None:
                 beat = lease.get("granted_at")
             due = expiry - LEGACY_FIRST_BEAT_LEAD if beat is None else beat + BEAT_INTERVAL
@@ -1108,6 +1210,10 @@ def _schedule_plan(state, now):
                 renew = candidate if renew is None else min(renew, candidate)
     if renew is not None and now >= turn:
         return _SchedulePlan(argparse.Namespace(command="beat", gap=renew[1]), "renewal_due", gap=renew[1])
+    if now >= turn and state.get("beat_recovery"):
+        row = state["beat_recovery"][0]
+        return _SchedulePlan(argparse.Namespace(command="recover-beat", **row),
+                             "heartbeat_recovery", gap=row["gap"])
     isolated = _isolated_ids(state)
     if _blocking_pending(state, isolated):
         return _SchedulePlan(blocker="pending_request")
@@ -1212,7 +1318,10 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                         elif args.proof_of and not checked_pool.validate_queued(work, db, now, args.unit):
                             continue  # A stale, positively unsent selection was retired.
                         args.hard = hard_next and not args.ordinary_only and args.unit is None
-                    code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
+                    if args.command == "recover-beat":
+                        code, message = _recover_beat(db, args.original, work, clock, transport)
+                    else:
+                        code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
                     hard_next = False
                     print(exc, file=sys.stderr, flush=True)
