@@ -1112,6 +1112,24 @@ class DeskCommands(unittest.TestCase):
             "blocker": "renewal_due", "reconsider_at": None, "gap": "L-meta-1",
         })
 
+    def test_confirmed_unchanged_expiry_does_not_repeat_last_window_beat(self):
+        posted = receipt(1)
+        self.cmd("next", response=reply(posted))
+        self.cmd("arm")
+        expiry = self.status()["active"][0]["expiry"]
+        latest = expiry - desk.REQUEST_TIMEOUT
+        acknowledged = reply({"lease": posted["lease"]})
+        self.now = latest - 1
+        self.cmd("beat", "L-meta-1", response=acknowledged)
+        self.now = latest + desk.SPACING
+        self.assertEqual(self.status()["intake"]["blocker"], "renewal_due")
+        self.cmd("beat", "L-meta-1", response=acknowledged)
+        self.now += desk.SPACING
+        self.assertLess(self.now, expiry)
+        self.assertIsNone(self.status()["intake"]["blocker"])
+        self.now = expiry
+        self.assertEqual(self.status()["intake"]["blocker"], "expired_lease")
+
     def test_status_distinguishes_latest_desk_outcome_from_the_current_intake_gate(self):
         self.assertIsNone(self.status()["last_intake"])
         self.cmd("arm")

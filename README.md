@@ -312,6 +312,8 @@ Convert a supported pattern into one bounded local comparison on comparable assi
 
 ## Intake cadence
 
+When a beat is acknowledged within one request timeout of the recorded expiry, do not repeat the emergency beat at the transport floor. The desk may keep the expiry fixed at the six-hour cap; the scheduler leaves normal renewal, release priority and expiry reconciliation in place.
+
 `schedule` starts with an ordinary request, then makes one paired hard request at the next eligible opportunity. Both use the same local intake timer, release and renewal priority, and five-slot cap; requests never overlap. If the ordinary grant fills slot five, skip its hard companion entirely. When capacity clears or the scheduler restarts, start with ordinary. An unanswered unqualified request can reserve one slot as below; named and hard requests pause until resolved. To opt out of hard requests, restart with `schedule --ordinary-only`.
 
 With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, ordinary or hard. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.

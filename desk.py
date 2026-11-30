@@ -963,7 +963,11 @@ def _schedule_plan(state, now):
                 expired = expired or gap
         elif gap not in pending:
             due = expiry - BEAT_INTERVAL if beat is None else beat + BEAT_INTERVAL
-            if now >= min(due, expiry - REQUEST_TIMEOUT):
+            latest = expiry - REQUEST_TIMEOUT
+            # One last-window beat is enough when the desk confirms a fixed expiry.
+            if beat is None or beat < latest:
+                due = min(due, latest)
+            if now >= due:
                 candidate = (expiry, gap)
                 renew = candidate if renew is None else min(renew, candidate)
     if renew is not None and now >= turn:
