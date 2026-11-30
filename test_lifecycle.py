@@ -159,6 +159,33 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(publisher.PublishError):
             publisher._ready(job, {**ready, "mode": "refute"})
 
+    def test_refute_tag_binds_the_unchanged_statement_to_authoritative_check(self):
+        lease, raw = self.grant(kind="refute")
+        run = self.run_dir()
+        binding = desk.upstream.RefuteBinding("check", sha256(raw).hexdigest(), "c" * 64, self.now)
+        stale = desk.upstream.RefuteBinding("check", sha256(b"another generation").hexdigest(), "c" * 64, self.now)
+        with self.assertRaisesRegex(desk.DeskError, "requires its exact authoritative"):
+            lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now)
+        with patch.object(desk.upstream, "_git", return_value=b"b" * 40 + b"\n"):
+            with self.assertRaisesRegex(desk.DeskError, "not for this exact lease"):
+                lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now, refute_binding=stale)
+            cap = lifecycle.issue(self.work, GAP, lease, run, BASE, now=self.now, refute_binding=binding)
+        self.ack(run)
+        self.write_candidate(run)
+        self.assertEqual(self.submit(cap)["phase"], "queued")
+        job = self.job()
+        self.assertEqual(job["receipt"], raw)
+        self.assertEqual((publisher._gap(job)["kind"], publisher._gap(job)["statement"]), ("check", "True"))
+        ready = {
+            "ready_at": "2026-11-26T01:02:03+00:00", "base": BASE, "verifier": BASE,
+            "gap": GAP, "mode": "check", "path": "lean/PEqualNP/Outside/L_meta_42.lean",
+            "git_blob": sha1(b"blob %d\0" % len(SOURCE) + SOURCE).hexdigest(),
+            "statement_sha256": sha256(b"True").hexdigest(),
+        }
+        publisher._ready(job, ready)
+        with self.assertRaises(publisher.PublishError):
+            publisher._ready(job, {**ready, "mode": "refute"})
+
     def test_value_candidate_freezes_name_with_bytes_and_binds_readiness(self):
         _, _, run, cap = self.issue(kind="value")
         name = "V_meta_42__k3.lean"
@@ -752,7 +779,7 @@ class Lifecycle(unittest.TestCase):
                          "first unresolved premise")
 
     def test_candidate_is_snapshot_and_repair_advances_revision(self):
-        lease, body, run, cap = self.issue(kind="refute")
+        lease, body, run, cap = self.issue()
         candidate = self.write_candidate(run)
         self.assertEqual(self.submit(cap)["revision"], 1)
         snapshot = self.job()

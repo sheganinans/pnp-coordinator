@@ -59,7 +59,7 @@ def verify(args, lock):
     tree = args.tree.resolve(strict=True)
     if not tree.is_relative_to(WORK) or tree == BASE or Path(os.fsdecode(git(tree, 'rev-parse', '--show-toplevel')).rstrip()) != tree:
         raise ValueError('use a separate proof worktree under .workdir, never the checker checkout')
-    g, _ = receipt_fields(args.receipt, value_filename=args.value_filename)
+    g, _ = receipt_fields(args.receipt, value_filename=args.value_filename, confirm_refute=True)
     guard_gap = g
     if g.get('kind') == 'value':
         raise ValueError('value verification requires its canonical candidate basename')

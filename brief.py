@@ -89,8 +89,21 @@ def receipt_mode(gap):
     return "check" if kind == "prove" else kind
 
 
-def receipt_fields(path, *, value_filename=None):
-    return _receipt_fields(json.loads(path.read_bytes()), value_filename=value_filename)
+def receipt_fields(path, *, value_filename=None, confirm_refute=False):
+    raw = path.read_bytes()
+    receipt = json.loads(raw)
+    gap, secret = _receipt_fields(receipt, value_filename=value_filename)
+    return (_as_written(raw, gap) if confirm_refute else gap), secret
+
+
+def _as_written(raw, gap):
+    if gap.get("kind") != "refute":
+        return gap
+    from _upstream_controls import observe_refute
+
+    if observe_refute(raw).mode != "check":
+        raise BriefError("authoritative refute mode conflicts with the as-written rule")
+    return {**gap, "kind": "check", "reductions": False}
 
 
 def _receipt_fields(receipt, *, value_filename=None):
@@ -515,8 +528,10 @@ def brief(args):
     # The sandboxed checker imports receipt_fields, not the renderer.
     import pair_promise
 
-    receipt = json.loads(args.receipt.read_bytes())
+    raw = args.receipt.read_bytes()
+    receipt = json.loads(raw)
     gap, secret = _receipt_fields(receipt)
+    gap = _as_written(raw, gap)
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
@@ -545,8 +560,6 @@ def brief(args):
         sections.insert(1, f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`")
         sections.extend(["## Posted statement (verbatim)", fence(statement, "lean"),
                          "Statement SHA-256 (UTF-8): `" + statement_sha + "`."])
-    if gap.get("kind") == "refute":
-        sections.append("Mode: refute. The checker expects the negation of the posted statement above.")
     if "search_assignment" in gap:
         sections.append("Search only the assigned range below. A witness needs a complete Lean candidate. "
                         "If the range was fully exhausted, return the program and its SHA-256 to Main; "

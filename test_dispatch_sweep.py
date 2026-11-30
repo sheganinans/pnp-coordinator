@@ -41,18 +41,21 @@ class DispatchSweep(unittest.TestCase):
         self.authority.chmod(0o600)
         self.messages = []
         self.calls = []
+        self.prepared_receipts = []
         self.expected_notes = ()
         self.do_prepare = self.ready_files
         patcher = patch.object(prepare_grant, '_prepare_files', side_effect=self.external_files)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def grant(self, generation, gap=GAP, *, expiry=NOW + 300):
+    def grant(self, generation, gap=GAP, *, expiry=NOW + 300, kind=None):
         token = str(UUID(int=generation))
         stem = gap.replace('-', '_')
         receipt = {'gap': {'id': gap, 'module': f'PEqualNP.Outside.{stem}',
                            'file': f'lean/PEqualNP/Outside/{stem}.lean', 'statement': 'True', 'imports': []},
                    'lease': {'id': token, 'expires_at': datetime.fromtimestamp(expiry, timezone.utc).isoformat()}}
+        if kind is not None:
+            receipt['gap']['kind'] = kind
         with desk.writer(self.work) as db, db:
             self.assertEqual(desk.apply_reply(db, {'action': 'next'}, desk.Reply(200, None, json.dumps(receipt).encode()),
                                               NOW, self.auth, NOW), ('grant ' + gap, int(expiry <= NOW)))
@@ -71,6 +74,7 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual((ref, evidence, notes), (None, None, self.expected_notes))
         receipt.seek(0)
         data = json.loads(receipt.read())
+        self.prepared_receipts.append(data)
         gap, lease = data['gap']['id'], data['lease']['id']
         self.calls.append((gap, lease))
         return self.do_prepare(gap, run)
@@ -111,6 +115,39 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(result['state'], 'ready')
         self.assertEqual(self.calls, [(GAP, lease)])
         self.assertEqual(self.status()['held'][0]['state'], 'ready')
+
+    def test_refute_preparation_projects_only_checker_mode(self):
+        lease = self.grant(1, kind='refute')
+        _, raw = prepare_grant._current_receipt(self.work, GAP, None, lambda: NOW)
+        self.do_prepare = lambda gap, run: (BASE, True)
+        binding = desk.upstream.RefuteBinding('check', sha256(raw).hexdigest(), 'b' * 64, NOW)
+        with patch.object(desk.upstream, 'observe_refute', return_value=binding) as observe:
+            with prepare_grant.ownership(self.work):
+                result = prepare_grant.prepare(GAP, None, None, work=self.work, clock=lambda: NOW)
+        observe.assert_called_once_with(raw)
+        self.assertEqual(result['state'], 'settled')
+        projected = json.loads(raw)
+        projected['gap']['kind'] = 'check'
+        self.assertEqual(self.prepared_receipts, [projected])
+        self.assertEqual(prepare_grant._current_receipt(self.work, GAP, None, lambda: NOW), (lease, raw))
+
+    def test_authoritative_refute_conflict_holds_generation_before_preparation(self):
+        lease = self.grant(1, kind='refute')
+        self.arm()
+        _, raw = prepare_grant._current_receipt(self.work, GAP, lease, lambda: NOW)
+        binding = desk.upstream.RefuteBinding('refute', sha256(raw).hexdigest(), 'b' * 64, NOW)
+        with patch.object(desk.upstream, 'observe_refute', return_value=binding) as observe:
+            with self.sweep() as sweep:
+                sweep.step()
+                self.drain(sweep)
+                sweep.step()
+        observe.assert_called_once_with(raw)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(self.messages[0].startswith(f'dispatch fault {GAP} '))
+        self.assertNotIn(lease, self.messages[0])
+        self.assertEqual(self.status()['held'][0]['state'], 'unprepared')
+        self.assertEqual(prepare_grant._current_receipt(self.work, GAP, lease, lambda: NOW), (lease, raw))
 
     def test_native_claim_fences_manual_ack_and_ready_until_cancel(self):
         lease = self.grant(1)

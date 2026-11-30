@@ -12,6 +12,8 @@ import stat
 import sys
 import time
 
+from desk import DeskError
+import lifecycle
 import lifecycle_publish as publish
 import value_grant
 
@@ -242,11 +244,17 @@ def local_job(work, number):
                                      l.gap,l.receipt{value_field} FROM lead_job j JOIN lease l ON l.id=j.lease
                               WHERE j.pr=? AND j.phase='submitted' AND j.reason='submitted' LIMIT 2''',
                           (number,)).fetchall()
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise ObservationError('ambiguous lifecycle submission')
-    job = dict(rows[0])
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ObservationError('ambiguous lifecycle submission')
+        job = dict(rows[0])
+        try:
+            binding = lifecycle.bound_refute(db, job['lease'], job['receipt'])
+        except DeskError:
+            raise ObservationError('submitted receipt no longer matches its authoritative mode binding') from None
+        if binding is not None:
+            job['refute_binding'] = binding
     run = Path(job['run'])
     if (run.parent != work / 'runs' or run.resolve() != run or not positive(job['revision'])
             or not exact_sha(job['commit_sha'])):

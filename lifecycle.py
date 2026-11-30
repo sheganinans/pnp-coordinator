@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,14 @@ CREATE TABLE IF NOT EXISTS lead_job (
 VALUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_value (
     lease TEXT PRIMARY KEY REFERENCES lead_job(lease), filename TEXT NOT NULL
+) WITHOUT ROWID
+"""
+
+REFUTE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_refute (
+    lease TEXT PRIMARY KEY REFERENCES lead_job(lease), mode TEXT NOT NULL CHECK(mode='check'),
+    receipt_sha TEXT NOT NULL, row_sha TEXT NOT NULL, source TEXT NOT NULL,
+    observed_at REAL NOT NULL, pin TEXT NOT NULL, guard_blob TEXT NOT NULL
 ) WITHOUT ROWID
 """
 
@@ -231,10 +240,33 @@ def mount_token(work, run):
             return _read_token(directory, run.name, row["cap_hash"])
 
 
-def issue(work, gap, lease, run, base, now=None):
+def bound_refute(db, lease, receipt):
+    """Read the immutable mode for this generation, never infer it from lease terms."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_refute'").fetchone():
+        return None
+    saved = db.execute("SELECT mode,receipt_sha,row_sha FROM lead_refute WHERE lease=?", (lease,)).fetchone()
+    if saved is None:
+        return None
+    desk.require(isinstance(receipt, bytes) and saved["receipt_sha"] == hashlib.sha256(receipt).hexdigest(),
+                 "authoritative mode binding no longer matches the raw receipt")
+    return {"mode": saved["mode"], "row_sha": saved["row_sha"]}
+
+
+def issue(work, gap, lease, run, base, now=None, *, refute_binding=None):
     """Bind a prepared, undispatched generation; keep its secret operator-only."""
     desk.require(desk.valid_gap(gap) and desk.uuid_ok(lease), "expected an exact prepared lease identity")
     desk.require(isinstance(base, str) and BASE_SHA.fullmatch(base), "expected a full accepted base SHA")
+    if refute_binding is not None:
+        desk.require(isinstance(refute_binding, desk.upstream.RefuteBinding) and refute_binding.mode == "check"
+                     and SOURCE_SHA.fullmatch(refute_binding.receipt_sha) and SOURCE_SHA.fullmatch(refute_binding.row_sha)
+                     and math.isfinite(refute_binding.observed_at) and refute_binding.observed_at > 0,
+                     "expected an exact authoritative as-written binding")
+        try:
+            guard_blob = desk.upstream._git(work / "proofs", "rev-parse", "--verify",
+                                           f"{base}:.github/scripts/outside-guard.mjs").decode("ascii").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise desk.DeskError("could not identify the accepted guard for the refute binding") from None
+        desk.require(BASE_SHA.fullmatch(guard_blob), "expected an exact accepted guard blob")
     try:
         with _scratch(work, run) as (prepared, _):
             run = str(prepared)
@@ -253,7 +285,14 @@ def issue(work, gap, lease, run, base, now=None):
             """, (lease, gap, _now(now))).fetchone()
         if row is None or lease in retired:
             raise desk.DeskError("expected a live undispatched prepared lease")
-        _posted(row)
+        posted = _posted(row)["gap"]
+        desk.require((posted.get("kind") == "refute") == (refute_binding is not None),
+                     "a refute-tagged grant requires its exact authoritative mode binding")
+        if refute_binding is not None:
+            desk.require(not desk._latched_stop(db), desk._STOPPED)
+            desk.require(isinstance(row["receipt"], bytes)
+                         and hashlib.sha256(row["receipt"]).hexdigest() == refute_binding.receipt_sha,
+                         "mode observation is not for this exact lease receipt")
         db.execute(SCHEMA)
         other_run = db.execute("SELECT 1 FROM lead_job WHERE run=? AND lease!=?", (run, lease)).fetchone()
         desk.require(other_run is None, "prepared run belongs to another lease generation")
@@ -268,6 +307,10 @@ def issue(work, gap, lease, run, base, now=None):
         with _completion_files(work, create=True) as directory:
             if previous is not None and previous["run"] == run:
                 desk.require(previous["base"] == base, "cannot change the accepted base of an existing prepared run")
+                if refute_binding is not None:
+                    desk.require(bound_refute(db, lease, row["receipt"]) ==
+                                 {"mode": refute_binding.mode, "row_sha": refute_binding.row_sha},
+                                 "reprepare the run for the exact authoritative binding")
                 return _read_token(directory, prepared.name, previous["cap_hash"])
             capability = secrets.token_urlsafe(32)
             _write_token(directory, prepared.name, capability)
@@ -275,6 +318,13 @@ def issue(work, gap, lease, run, base, now=None):
                 INSERT INTO lead_job(lease,cap_hash,run,base,phase) VALUES(?,?,?,?,'working')
                 ON CONFLICT(lease) DO UPDATE SET cap_hash=excluded.cap_hash,run=excluded.run,base=excluded.base
                 """, (lease, _cap_hash(capability), run, base))
+            if refute_binding is not None:
+                db.execute(REFUTE_SCHEMA)
+                db.execute("""INSERT OR REPLACE INTO lead_refute
+                              (lease,mode,receipt_sha,row_sha,source,observed_at,pin,guard_blob)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (lease, refute_binding.mode, refute_binding.receipt_sha, refute_binding.row_sha,
+                            f"{desk.upstream.REFUTE_ROW_URL}?gap={gap}", refute_binding.observed_at, base, guard_blob))
     if previous_run is not None:
         # Once the replacement is committed this name has no binding. Old
         # secrets are unusable even if a crash interrupts removal.
@@ -382,7 +432,11 @@ def _candidate_row(work, db, cap_hash, filename, digest, now):
     receipt = _posted(row)
     gap = receipt["gap"]
     kind = receipt_mode(gap)
-    desk.require(kind in ("check", "refute", "value") and not gap.get("shard_spec")
+    if kind == "refute":
+        binding = bound_refute(db, row["lease"], row["receipt"])
+        desk.require(binding is not None, "refute-tagged receipt has no authoritative mode binding")
+        kind = binding["mode"]
+    desk.require(kind in ("check", "value") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
                  "candidate submission requires a non-search check, refute or value grant")
     value = kind == "value"
@@ -505,6 +559,7 @@ def jobs(work, now=None):
                             " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
         result = []
         has_values = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_value'").fetchone() is not None
+        has_refutes = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_refute'").fetchone() is not None
         for row in rows:
             if _live_worker(row, now, retired):
                 job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
@@ -515,6 +570,8 @@ def jobs(work, now=None):
                     saved = _value_candidate(db, row["lease"])
                     if saved is not None:
                         job["value_filename"] = saved["filename"]
+                if has_refutes and (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
+                    job["refute_binding"] = binding
                 result.append(job)
         return result
 

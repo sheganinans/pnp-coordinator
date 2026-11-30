@@ -110,13 +110,17 @@ def _gap(job):
     _require(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap), 'invalid publication gap')
     try:
         original = json.loads(job['receipt'])['gap']
+        binding = job.get('refute_binding')
+        if binding is not None:
+            _require(original.get('kind') == 'refute' and binding.get('mode') == 'check',
+                     'invalid authoritative as-written publication binding')
         if original.get('kind') == 'value':
             _require(original['id'] == gap, 'receipt is not for this value assignment')
             value_grant.validate(original)
             raw = {key: original[key] for key in value_grant.FIELDS}
             return value_grant.instantiate(raw, job.get('value_filename'))
         data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
-        data['kind'] = receipt_mode(original)
+        data['kind'] = binding['mode'] if binding is not None else receipt_mode(original)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PublishError('invalid frozen publication receipt') from None
     path = 'lean/PEqualNP/Outside/' + gap.replace('-', '_') + '.lean'
@@ -456,8 +460,9 @@ def verify(work, job, stage):
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
     try:
-        bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
+        _require(gap['kind'] != 'refute', 'refute-tagged grant has no authoritative as-written mode binding')
+        bwrap, runtime = _sandbox_runtime(work)
         with (work / 'verifier.lock').open('ab') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -515,6 +520,7 @@ def preflight(work, job, ready, stage):
     work = Path(work)
     stage = _stage(work, stage)
     _ready(job, ready)
+    _require(ready['mode'] != 'refute', 'refute-tagged grant has no authoritative as-written mode binding')
     _, attempt = _verified(stage, ready)
     base = _base(work)
     env = _git_env()
@@ -547,6 +553,13 @@ def preflight(work, job, ready, stage):
         raise Settled(f'assigned path already exists on accepted main at {current}')
     _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
+    if (binding := job.get('refute_binding')) is not None:
+        try:
+            observed = desk.upstream.observe_refute(job['receipt'])
+        except ValueError as exc:
+            raise PublishError(str(exc)) from None
+        _require((observed.mode, observed.row_sha) == (binding['mode'], binding['row_sha']),
+                 'authoritative refute row no longer agrees with its frozen binding')
 
 
 def _verified(stage, ready):

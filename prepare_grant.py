@@ -11,7 +11,7 @@ import time
 
 import desk
 import lifecycle
-from brief import add_frontier_note_argument, only_core_imports, receipt_fields
+from brief import _receipt_fields, add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
@@ -150,22 +150,33 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
     runs.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(clock())}-', dir=runs))
     try:
-        # An anonymous receipt pins these exact bytes across subprocesses,
-        # including a same-gap reoffer; it is never retained in a run.
+        raw = json.loads(receipt_data)
+        posted, receipt_token = _receipt_fields(raw)
+        if posted['id'] != gap or receipt_token != token:
+            raise ValueError('receipt does not match the admitted generation')
+        refute_binding = None
+        prepared_data = receipt_data
+        if raw['gap'].get('kind') == 'refute':
+            refute_binding = desk.upstream.observe_refute(receipt_data)
+            if refute_binding.mode != 'check':
+                raise ValueError('authoritative checker mode conflicts with the refute intake contract')
+            # Only the private preparation view changes; issue binds the original.
+            raw['gap']['kind'] = 'check'
+            raw['gap'].pop('reductions', None)
+            posted = {**posted, 'kind': 'check', 'reductions': False}
+            prepared_data = json.dumps(raw).encode()
+        # Anonymous across subprocesses, never retained in the run.
         with tempfile.TemporaryFile(dir=work / 'desk') as receipt:
-            receipt.write(receipt_data)
+            receipt.write(prepared_data)
             receipt.seek(0)
-            posted, receipt_token = receipt_fields(Path(f'/proc/self/fd/{receipt.fileno()}'))
-            if posted['id'] != gap or receipt_token != token:
-                raise ValueError('receipt does not match the admitted generation')
             level = posted.get('level')
             if level not in ('warmup', 'solid', 'hard', 'open'):
                 level = 'not posted'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
             ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
-        current_token, _ = _current_receipt(work, gap, expected_lease, clock)
-        if current_token != token:
+        current_token, current_data = _current_receipt(work, gap, expected_lease, clock)
+        if current_token != token or current_data != receipt_data:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
         note.write_text(f'# {gap}\n\nPosted level: {level}. Accepted pin: `{ref}`. '
                         '[Race preflight](race-dispatch.json).\n\n' + (
@@ -175,7 +186,8 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
         if not present:
             _guard_stop(work)
             # In production, let issue sample wall time under its write transaction.
-            lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock())
+            lifecycle.issue(work, gap, token, run, ref, now=None if clock is time.time else clock(),
+                            refute_binding=refute_binding)
             result['completion'] = True
             if posted.get('kind') != 'value':
                 try:

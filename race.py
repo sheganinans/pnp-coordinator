@@ -13,7 +13,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 
 def preflight(args):
     filename = getattr(args, 'value_filename', None)
-    gap, _ = receipt_fields(args.receipt, value_filename=filename)
+    gap, _ = receipt_fields(args.receipt, value_filename=filename, confirm_refute=True)
     mode = gap.get('kind', 'check')
     value = mode == 'value' or filename is not None
     if mode == 'value' and args.ready is not None:

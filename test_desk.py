@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -40,6 +41,89 @@ def reply(data=None, status=200, retry=None):
 
 class StopSchedule(BaseException):
     """End an offline schedule after its scripted sleep checkpoints."""
+
+
+class RefuteRowObservation(unittest.TestCase):
+    def setUp(self):
+        self.data = receipt(1)
+        self.data["gap"].update(kind="refute", statement="¬ False",
+                                imports=["PEqualNP.Defs", "PEqualNP.Basics"])
+        self.raw = json.dumps(self.data, ensure_ascii=False, indent=2).encode()
+        self.row = {key: value for key, value in self.data["gap"].items()
+                    if key not in ("kind", "context", "dead")}
+
+    def observe(self, envelope):
+        with patch.object(desk.upstream, "_fetch_refute_row",
+                          return_value=json.dumps(envelope).encode()) as fetch:
+            try:
+                return desk.upstream.observe_refute(self.raw)
+            finally:
+                fetch.assert_called_once_with("L-meta-1")
+
+    def test_binds_receipt_bytes_and_exact_material_to_checker_mode(self):
+        with patch.object(desk.upstream.time, "time", return_value=1234.5):
+            implicit = self.observe({"gaps": [self.row], "checked": [], "withdrawn": []})
+            check = self.observe({"gaps": [self.row | {"kind": "check"}]})
+            refute = self.observe({"gaps": [self.row | {"kind": "refute"}]})
+        self.assertEqual(implicit, check)
+        for mode, binding in (("check", check), ("refute", refute)):
+            material = json.dumps(self.row | {"kind": mode}, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False).encode()
+            self.assertEqual(binding, desk.upstream.RefuteBinding(
+                mode, sha256(self.raw).hexdigest(), sha256(material).hexdigest(), 1234.5))
+
+    def test_refuses_unknown_mode_material_mismatch_and_non_open_row(self):
+        for change in ({"kind": "prove"}, {"kind": None}, {"id": "L-meta-2"},
+                       {"file": self.row["file"] + " "}, {"module": self.row["module"] + ".Other"},
+                       {"statement": " " + self.row["statement"]}, {"imports": self.row["imports"][::-1]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.observe({"gaps": [self.row | change]})
+        for change in ({"gaps": []}, {"gaps": [self.row, self.row]}, {"halt": True},
+                       {"checked": [{"id": "L-meta-1"}]}, {"withdrawn": {"L-meta-1": "retired"}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.observe({"gaps": [self.row]} | change)
+
+    def test_malformed_receipts_never_request_a_row(self):
+        for raw in (self.raw.replace(b'"refute"', b'"check"'),
+                    self.raw.replace(b'"refute"', b'"refute", "kind": "check"'),
+                    self.raw.replace(b"L-meta-1", b"L-meta-1?other=2"),
+                    self.raw.replace(b'"lease": {', b'"lease": null, "ignored": {')):
+            with (self.subTest(raw=raw[:50]), patch.object(desk.upstream, "_fetch_refute_row") as fetch,
+                  self.assertRaisesRegex(ValueError, "^invalid refute receipt$")):
+                desk.upstream.observe_refute(raw)
+            fetch.assert_not_called()
+
+    def test_fetch_is_fixed_unauthenticated_and_fails_closed(self):
+        body = json.dumps({"gaps": [self.row]}).encode()
+        for output, error in ((body + b"\n200", None), (body + b"\n302", ValueError),
+                              (b'{"gaps":[],"gaps":[' + json.dumps(self.row).encode() + b']}\n200', ValueError),
+                              (b"x" * (desk.upstream.ROW_LIMIT + 20), ValueError),
+                              (subprocess.TimeoutExpired("curl with private details", 10), ValueError)):
+            with (self.subTest(error=error, length=len(output) if isinstance(output, bytes) else None),
+                  patch.object(desk.upstream.shutil, "which", return_value="/fixture/curl"),
+                  patch.object(desk.upstream.subprocess, "Popen") as request):
+                proc = request.return_value.__enter__.return_value
+                proc.wait.return_value = proc.poll.return_value = 0
+                if isinstance(output, BaseException):
+                    proc.stdout.read.side_effect = output
+                else:
+                    proc.stdout = io.BytesIO(output)
+                if error is None:
+                    self.assertEqual(desk.upstream.observe_refute(self.raw).mode, "check")
+                else:
+                    with self.assertRaisesRegex(error, "^authoritative refute row unavailable or malformed$"):
+                        desk.upstream.observe_refute(self.raw)
+                request.assert_called_once()
+                argv = request.call_args.args[0]
+                self.assertEqual(argv[1], "-q")
+                self.assertEqual(argv[-1], "https://pequalnp-desk.pequalnp.workers.dev/desk/row?gap=L-meta-1")
+                self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+                self.assertEqual(argv[argv.index("--max-redirs") + 1], "0")
+                self.assertNotIn("--location", argv)
+                self.assertEqual(set(request.call_args.kwargs["env"]), {"PATH"})
+                self.assertNotIn(self.data["lease"]["id"], str(request.call_args))
+                if isinstance(output, bytes):
+                    self.assertLessEqual(proc.stdout.tell(), desk.upstream.ROW_LIMIT + 5)
 
 
 class DeskCommands(unittest.TestCase):
