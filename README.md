@@ -379,6 +379,8 @@ With a free slot, the local intake timer is 15 seconds from receipt of the last 
 
 Use the one `repair_inbox.py watch` worker (`pnp-ec2-repair.service` on EC2). It emits `repair pending` only when the reviewed authoritative workflow identifies our exact submitted head, file blob, statement and checker rejection, plus an open PR and absent accepted path. Generic failed workflows, prefix-only comments and advisory checks are discovery hints at most. Discovery is bounded; `scan --run ID` or `scan --pr PR` can recover an exact known case and `pending` revalidates retained entries. No notice is not proof that upstream checked or accepted anything.
 
+For a value PR, repair stays on the frozen `k`, canonical path and instantiated statement reported in the rejection. A different `k` is not a repair to that head.
+
 The feedback subworker revalidates the notice and reads only the failed `check` job of that authoritative attempt. A skipped `read` job is not rejection evidence. If the accepted workflow changed, report the new blob and replay the exact job and verdict checks before it can be trusted. Use the existing PR, full rejected head, canonical file, frozen source and authoritative run URL; never acquire a new lease or mount the old completion tool.
 
 After confirmed delivery to the exact feedback or repair job, record `python3 repair_inbox.py ack PR --revision N --head SHA --lead-handoff JOB`. This is a delivery record, not a verdict. If delivery is ambiguous, reconcile the actual job or message before acknowledging or relaunching.

@@ -19,6 +19,13 @@ def _pattern(gap):
     return re.escape(_prefix(gap)) + NUMERAL + r'\.lean'
 
 
+def matches_path(gap_id, path):
+    """Recognize an exact value path before a frozen receipt is available."""
+    return (isinstance(gap_id, str) and GAP.fullmatch(gap_id) is not None
+            and isinstance(path, str)
+            and re.fullmatch(re.escape(OUTSIDE) + _pattern({'id': gap_id}), path) is not None)
+
+
 def validate(gap):
     """Check the raw template, never a statement or path chosen by the worker."""
     if (gap.get('kind') != 'value' or not isinstance(gap.get('id'), str) or not GAP.fullmatch(gap['id'])

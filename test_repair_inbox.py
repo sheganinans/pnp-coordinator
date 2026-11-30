@@ -40,8 +40,8 @@ STARTED = '2026-11-26T14:54:52Z'
 
 
 def log_lines(*, pr=PR, head=HEAD, blob=BLOB, base=BASE, author=OWNER, gap=GAP, file_sha=SOURCE_SHA,
-              stmt=STATEMENT, kind='check', verdict='VERDICT: REJECTED (checker exit 1)'):
-    outside = dict(pr=pr, lemma=gap, file=PATH, file_sha256=file_sha, statement_sha256=stmt, kind=kind)
+              stmt=STATEMENT, kind='check', verdict='VERDICT: REJECTED (checker exit 1)', path=PATH):
+    outside = dict(pr=pr, lemma=gap, file=path, file_sha256=file_sha, statement_sha256=stmt, kind=kind)
     return [
         '##[group]Run some build shell code',
         '##[endgroup]',
@@ -57,7 +57,7 @@ def log_lines(*, pr=PR, head=HEAD, blob=BLOB, base=BASE, author=OWNER, gap=GAP, 
         '::stop-token::',
         '----- what was checked -----',
         f'pull request: {pr}   gap: {gap}   author (credit): {author}',
-        f'head commit: {head}   file: {PATH}   content hash: {blob}',
+        f'head commit: {head}   file: {path}   content hash: {blob}',
         f'base commit: {base}   statement sha256: {stmt}',
         "Merge only while the pull request's head is still the head commit above.",
         verdict,
@@ -123,7 +123,8 @@ class RepairInbox(unittest.TestCase):
             self.assertIn(f'per_page={inbox.SCAN_LIMIT}', route)
             self.assertIn('created=%3E%3D', route)
             return {'total_count': 99, 'workflow_runs': [self.run_meta]}
-        self.assertEqual(flags, {'log': True} if route == LOG_ROUTE else {'missing': True} if route == PATH_ROUTE else {})
+        self.assertEqual(flags, {'log': True} if route == LOG_ROUTE else
+                         {'missing': True} if route.startswith('contents/lean/PEqualNP/Outside/') else {})
         value = self.responses[route]
         return value() if callable(value) else value
 
@@ -152,6 +153,30 @@ class RepairInbox(unittest.TestCase):
         self.reads.clear()
         self.assertEqual(inbox.scan(self.work, api=self.api, seen=seen)['pending'], [notice])
         self.assertNotIn(LOG_ROUTE, self.reads)
+
+    def test_value_rejection_requires_the_frozen_value_path(self):
+        name = 'V_meta_42__k3.lean'
+        path = 'lean/PEqualNP/Outside/' + name
+        statement = sha256(b'(3 : Nat) = 3').hexdigest()
+        receipt = {'gap': {'id': GAP, 'kind': 'value', 'imports': [],
+                           'file_form': path.replace('__k3', '__k<k>'), 'value_max': 8,
+                           'value_holes': 2, 'template': '(@@VALUE@@ : Nat) = @@VALUE@@'},
+                   'lease': {'id': LEASE}}
+        with desk._journal(self.work / 'desk') as db, db:
+            db.execute('UPDATE lease SET receipt=? WHERE id=?', (json.dumps(receipt), LEASE))
+            db.execute('UPDATE lead_job SET ready=json_set(ready, ?, ?, ?, ?) WHERE lease=?',
+                       ('$.path', path, '$.statement_sha256', statement, LEASE))
+            db.execute(lifecycle.VALUE_SCHEMA)
+            db.execute('INSERT INTO lead_value(lease,filename) VALUES(?,?)', (LEASE, name))
+        self.pr['head']['ref'] = f'{GAP}-k3-{SOURCE_SHA[:16]}'
+        self.responses[SOURCE_ROUTE]['sha'] = '2b6b72bfd836115c2eccb341e30a5cb91225a7c0'
+        self.responses[FILES_ROUTE][0]['filename'] = path
+        self.responses[f'contents/{path}?ref={MAIN}'] = None
+        self.responses[LOG_ROUTE] = log_text(log_lines(path=path.replace('__k3', '__k4'), stmt=statement))
+        self.assert_not_retained()
+        self.responses[LOG_ROUTE] = log_text(log_lines(path=path, stmt=statement))
+        notice, = self.scan()['pending']
+        self.assertEqual((notice['pr'], notice['head'], notice['candidate_path']), (PR, HEAD, path))
 
     def test_advisory_or_wrong_provenance_does_not_count(self):
         for field, value in (('event', 'pull_request_target'), ('path', '.github/workflows/advisory.yml'),

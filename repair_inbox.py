@@ -13,6 +13,7 @@ import sys
 import time
 
 import lifecycle_publish as publish
+import value_grant
 
 
 WORK = publish.ROOT / '.workdir'
@@ -26,6 +27,7 @@ REVIEWED_WORKFLOW_BLOBS = frozenset({
     '6b7d9740fa39fdc6b3e615276e9e3432e49a1eb8',  # Conditional swap cleanup.
     '6ad31e5c712cd8ef393b306d781407f2064adca6',  # Intake-supplied reduction claims.
     '540cbb0477c989538c6bacce0ce2ef9c49c70b0c',  # Optional reader on acceptance.
+    '2b6b72bfd836115c2eccb341e30a5cb91225a7c0',  # Surplus mode; rejection evidence unchanged.
 })
 CHECK_STEP = 'Run the BASE checker on the file (the only step that runs outside code)'
 VERDICT_STEP = "Print the checker's last line, MANIFEST, and the verdict"
@@ -178,7 +180,7 @@ def rejection(log, base):
     if len(records) != 1 or lines.count(marker) != 1:
         raise ObservationError('missing exact checker manifest or judged-file report')
     i = lines.index(marker)
-    # Only our own ordinary submissions can enter the inbox; clear unrelated
+    # Only our own scoped submissions can enter the inbox; clear unrelated
     # runs without allocating/storing their diagnostic text or candidate bytes.
     judged = re.fullmatch(r'pull request: ([0-9]+)   gap: (\S+)   author \(credit\): (\S+)',
                           lines[i + 1] if i + 1 < len(lines) else '')
@@ -191,10 +193,11 @@ def rejection(log, base):
             'pr', 'lemma', 'file', 'file_sha256', 'statement_sha256', 'kind'}:
         raise ObservationError('unexpected checker manifest')
     number, gap, path = (outside[k] for k in ('pr', 'lemma', 'file'))
-    if outside['kind'] == 'reduce':
+    if outside['kind'] in ('reduce', 'surplus'):
         return None
     if (not positive(number) or not isinstance(gap, str) or not publish.GAP.fullmatch(gap)
-            or path != f"lean/PEqualNP/Outside/{gap.replace('-', '_')}.lean"
+            or (path != f"lean/PEqualNP/Outside/{gap.replace('-', '_')}.lean"
+                and not (outside['kind'] == 'check' and value_grant.matches_path(gap, path)))
             or outside['kind'] not in ('check', 'refute')
             or not all(isinstance(outside[k], str) and SHA256.fullmatch(outside[k])
                        for k in ('file_sha256', 'statement_sha256'))):
@@ -230,11 +233,14 @@ def local_job(work, number):
         return None
     with journal(work) as db:
         db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
             return None
-        rows = db.execute('''SELECT j.lease,j.run,j.base,j.revision,j.source,j.source_sha,j.ready,j.commit_sha,
-                                    l.gap,l.receipt FROM lead_job j JOIN lease l ON l.id=j.lease
-                             WHERE j.pr=? AND j.phase='submitted' AND j.reason='submitted' LIMIT 2''',
+        has_values = db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_value'").fetchone()
+        value_field = ', (SELECT filename FROM lead_value WHERE lease=j.lease) AS value_filename' if has_values else ''
+        rows = db.execute(f'''SELECT j.lease,j.run,j.base,j.revision,j.source,j.source_sha,j.ready,j.commit_sha,
+                                     l.gap,l.receipt{value_field} FROM lead_job j JOIN lease l ON l.id=j.lease
+                              WHERE j.pr=? AND j.phase='submitted' AND j.reason='submitted' LIMIT 2''',
                           (number,)).fetchall()
     if not rows:
         return None
