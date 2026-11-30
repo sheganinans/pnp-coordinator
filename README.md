@@ -204,6 +204,8 @@ Grants importing only `Mathlib`, `PEqualNP.Defs`, their submodules, or `PEqualNP
 
 `brief.py` caches accepted declarations by path and blob and ranks the entire pinned corpus. The cache contains no grants or proof bodies; a cold or unavailable cache produces the same ranking from local Git without the Frontier archive.
 
+For an ordinary positive six-input Table 2 assignment, the brief checks a fixed set of reviewed accepted donors at the worker's exact pin before suggesting synthesis. A hit includes the checked 64-row permutation/dual replay and its first circuit-transport premise. This local lookup is independent of lexical ranking; a miss, unsupported type, or unavailable object adds no advice and is not evidence of absence.
+
 ### Upstream stops
 
 The root `STOP` file on accepted upstream `main` pauses the project, not just one assignment. Once observed, stop new desk work, dispatch and publication; preserve frozen candidates and reconcile already attempted writes by readback. An honest release already recorded remains eligible. Main checks the trusted ref and actual jobs, relays the stop to affected leads, and rearms only after the marker has cleared and authority and outstanding operations have been reconciled. An inaccessible server or a PR comment is not a project-wide stop.

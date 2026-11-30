@@ -586,6 +586,12 @@ def brief(args):
             "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
             "not merely because a competing PR is open.",
         ])
+    if (not present and not is_value and receipt_mode(receipt["gap"]) == "check"
+            and "search_assignment" not in gap and only_core_imports(gap["imports"])
+            and "PEqualNP.MetaComplexity.HasCircuitSize" in statement):
+        from table_orbit import brief_advice
+
+        sections.extend(brief_advice(args.checkout, commit, statement, declaration=_declaration))
     if args.evidence:
         with args.evidence.open("rb") as src:
             data = src.read(65537)
