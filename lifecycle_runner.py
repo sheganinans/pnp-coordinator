@@ -146,6 +146,21 @@ class Runner:
             self.settle(job, STEP_TERMINAL)
             return
         desk._guard_stop(self.work)
+        prior = lifecycle.prior_publications(self.work, job)
+        if prior:
+            if len(prior) != 1:
+                raise publisher.PublishError('Multiple earlier publications of these exact bytes; inspect before publishing.')
+            old, = prior
+            # Check the old generation's PR and fork ref, never adopt either
+            # as confirmation of this generation.
+            self.publish.confirm_pr(self.work, old, old['ready'], old['commit_sha'], old['pr'])
+            if not self.publish.find_push(self.work, old, old['commit_sha']):
+                raise publisher.PublishError('Earlier exact PR found but its fork ref is absent; inspect before publishing.')
+            desk._guard_stop(self.work)
+            evidence = f"Earlier own PR #{old['pr']} already has the exact checked file and fork head."
+            if lifecycle.duplicate_before_push(self.work, job, evidence, now=self.clock()):
+                print(f'lifecycle duplicate {job["gap"]}; release queued', flush=True)
+            return
         commit = self.publish.make_commit(self.work, job, job['ready'], stage)
         desk._guard_stop(self.work)
         # Journal before a potentially ambiguous remote write. A restart only looks up the ref.

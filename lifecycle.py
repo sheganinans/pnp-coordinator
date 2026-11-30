@@ -576,6 +576,33 @@ def jobs(work, now=None):
         return result
 
 
+def prior_publications(work, job):
+    """Find closed generations with confirmed publication of this exact candidate."""
+    with _reader(work) as db:
+        if not _has_table(db):
+            return []
+        rows = db.execute("""
+            SELECT l.id AS lease,l.gap,l.receipt,j.base,j.submitted_at,j.ready,j.commit_sha,j.pr
+            FROM lease l JOIN lead_job j ON j.lease=l.id
+            WHERE l.gap=? AND l.id!=? AND l.closed IS NOT NULL
+              AND j.phase='submitted' AND j.commit_sha IS NOT NULL AND j.pr IS NOT NULL
+              AND j.source_sha=? AND j.source=?""", (job["gap"], job["lease"], job["source_sha"], job["source"]))
+        result = []
+        for row in rows:
+            ready = json.loads(row["ready"])
+            if (ready["path"], ready["git_blob"]) != (job["ready"]["path"], job["ready"]["git_blob"]):
+                continue
+            old = {**dict(row), "ready": ready, "source": job["source"], "source_sha": job["source_sha"]}
+            if job.get("value_filename") is not None:
+                saved = _value_candidate(db, row["lease"])
+                desk.require(saved is not None, "missing historical value publication binding")
+                old["value_filename"] = saved["filename"]
+            if (binding := bound_refute(db, row["lease"], row["receipt"])) is not None:
+                old["refute_binding"] = binding
+            result.append(old)
+        return result
+
+
 def _current_job(db, work, job, now):
     if job["phase"] not in OPERATIONAL or not _has_table(db):
         return None
@@ -634,6 +661,13 @@ def submitted(work, job, number, now=None):
 def settled_before_push(work, job, evidence, now=None):
     """Return an untouched publication after an exact accepted path or confirmed desk not_open."""
     if job["phase"] not in ("checking", "ready"):
+        return False
+    return _release_before_push(work, job, "other", evidence, now)
+
+
+def duplicate_before_push(work, job, evidence, now=None):
+    """Return an untouched reoffer; an earlier PR never submits this generation."""
+    if job["phase"] != "ready":
         return False
     return _release_before_push(work, job, "other", evidence, now)
 

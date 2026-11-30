@@ -1,9 +1,10 @@
 """Offline tests using real lease journals, scratch files and injected desk replies."""
 from argparse import Namespace
 from base64 import urlsafe_b64decode
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha1, sha256
+from importlib.util import find_spec
 from io import StringIO
 import json
 import os
@@ -141,6 +142,190 @@ class Lifecycle(unittest.TestCase):
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
         return runner, calls, lease, cap
+
+    def reoffered_candidate(self, *, gap=GAP, data=SOURCE):
+        def ready(job):
+            _, path, blob = publisher._candidate(job)
+            return {"base": job["base"], "gap": job["gap"], "path": path, "git_blob": blob,
+                    "mode": "check", "verifier": BASE, "statement_sha256": sha256(b"True").hexdigest(),
+                    "ready_at": datetime.fromtimestamp(self.now, timezone.utc).isoformat()}
+
+        _, receipt, old_run, old_cap = self.issue()
+        self.write_candidate(old_run)
+        self.submit(old_cap)
+        old_head = "b8869b6a037a441f847c9d29713503e8eaca557c"
+        self.assertTrue(self.transition(self.job(), "pr_pending", ready=ready(self.job()),
+                                        commit_sha=old_head, pr=114281))
+        old = self.job()
+        self.assertTrue(lifecycle.submitted(self.work, old, old["pr"], now=self.now))
+        released = desk.Reply(200, None, json.dumps({"released": GAP, "reason": "submitted"}).encode())
+        self.assertEqual(self.dispatch("release", lambda *_: released, reason="submitted", program=None),
+                         (0, "released"))
+
+        self.now += 30
+        lease = str(UUID(int=2))
+        payload = json.loads(receipt)
+        stem = gap.replace("-", "_")
+        payload["gap"].update(id=gap, file=f"lean/PEqualNP/Outside/{stem}.lean", module=f"PEqualNP.Outside.{stem}")
+        payload["lease"]["id"] = lease
+        offered = desk.Reply(200, None, json.dumps(payload).encode())
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        self.assertEqual(self.dispatch("next", lambda *_: offered, hard=False), (0, f"grant {gap}"))
+        self.assertEqual(self.query("SELECT mode FROM request_intake")[0][0], "ordinary")
+        run = self.run_dir("reoffer")
+        cap = lifecycle.issue(self.work, gap, lease, run, "d" * 40, now=self.now)
+        self.ack(run, gap)
+        self.write_candidate(run, data=data)
+        self.submit(cap, data=data)
+        self.assertTrue(self.transition(self.job(), "ready", ready=ready(self.job())))
+        return old, self.job(), cap
+
+    @staticmethod
+    def old_pr_readback(old):
+        branch = publisher._branch(old)
+        pr = {"number": old["pr"], "user": {"login": publisher.OWNER},
+              "html_url": f"https://github.com/{publisher.REPO}/pull/{old['pr']}",
+              "head": {"ref": branch, "repo": {"full_name": publisher.FORK}, "sha": old["commit_sha"]},
+              "base": {"ref": "main", "repo": {"full_name": publisher.REPO}, "sha": BASE},
+              "body": f"Lease: {old['lease']}\n", "changed_files": 1, "state": "open", "merged": False}
+        files = [{"filename": old["ready"]["path"], "status": "added", "sha": old["ready"]["git_blob"]}]
+        return branch, pr, files
+
+    @contextmanager
+    def readback_only(self, replies, fork):
+        with (patch.object(publisher, "preflight"), patch.object(publisher, "_assert_commit") as assert_commit,
+              patch.object(publisher, "_gh", side_effect=replies) as gh,
+              patch.object(publisher, "_ssh_git", return_value=fork) as ssh,
+              patch.object(publisher, "make_commit") as make_commit,
+              patch.object(publisher, "push") as push, patch.object(publisher, "create_pr") as create):
+            yield assert_commit, gh, ssh
+        make_commit.assert_not_called()
+        push.assert_not_called()
+        create.assert_not_called()
+
+    def test_reoffered_exact_own_pr_releases_without_reservation(self):
+        old, new, cap = self.reoffered_candidate()
+        branch, pr, files = self.old_pr_readback(old)
+        output = f"{old['commit_sha']}\trefs/heads/{branch}\n".encode()
+        with self.readback_only([pr, files], (0, output, b"")) as (assert_commit, gh, ssh):
+            Runner(self.work, clock=lambda: self.now, transport=self.fail).advance(new)
+        self.assertEqual([c.args[:2] for c in gh.call_args_list],
+                         [("GET", "pulls/114281"), ("GET", "pulls/114281/files")])
+        self.assertEqual([c.args[1]["lease"] for c in assert_commit.call_args_list], [old["lease"]] * 2)
+        ssh.assert_called_once_with(self.work, "ls-remote", "--exit-code", "--refs", publisher.FORK_SSH,
+                                    f"refs/heads/{branch}", deadline=publisher.GH_TIMEOUT)
+        status = self.inspect(cap)
+        self.assertEqual((status["phase"], status["reason"], status["release"], status["pr"]),
+                         ("release", "other", "queued", None))
+        self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (new["lease"], "other"))
+        self.assertEqual(self.query("SELECT commit_sha,pr FROM lead_job WHERE lease=?", new["lease"])[0][:],
+                         (None, None))
+        self.assertEqual(self.query("SELECT phase,commit_sha,pr FROM lead_job WHERE lease=?", old["lease"])[0][:],
+                         ("submitted", old["commit_sha"], old["pr"]))
+
+    def test_reoffered_pr_readback_checks_owner_path_blob_and_old_lease(self):
+        old, new, _ = self.reoffered_candidate()
+        _, pr, files = self.old_pr_readback(old)
+        bad_owner = {**pr, "user": {"login": "unrelated"}}
+        bad_path = {**files[0], "filename": "different.lean"}
+        bad_blob = {**files[0], "sha": "f" * 40}
+        for job, replies, message in (
+            (old, [bad_owner], "identity differs"),
+            (old, [pr, [bad_path]], "does not add exactly the checked blob"),
+            (old, [pr, [bad_blob]], "does not add exactly the checked blob"),
+            (new, [pr], "does not identify this exact lease"),
+        ):
+            with (self.subTest(message=message), patch.object(publisher, "_assert_commit"),
+                  patch.object(publisher, "_gh", side_effect=replies),
+                  self.assertRaisesRegex(publisher.PublishError, message)):
+                publisher.confirm_pr(self.work, job, job["ready"], old["commit_sha"], old["pr"])
+
+    def assert_reoffer_publishes_normally(self, **candidate):
+        _, new, cap = self.reoffered_candidate(**candidate)
+        calls = Mock(spec=publisher)
+        new_head = "0712afbf" + "1" * 32
+        calls.make_commit.return_value = new_head
+        Runner(self.work, clock=lambda: self.now, publish=calls).advance(new)
+        calls.confirm_pr.assert_not_called()
+        calls.find_pr.assert_not_called()
+        calls.find_push.assert_not_called()
+        self.assertEqual(calls.push.call_args.args[2], new_head)
+        self.assertEqual(self.inspect(cap)["phase"], "pushed")
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+
+    def test_reoffered_changed_blob_publishes_normally(self):
+        self.assert_reoffer_publishes_normally(data=SOURCE + b"-- different\n")
+
+    def test_unrelated_ordinary_intake_publishes_normally(self):
+        self.assert_reoffer_publishes_normally(gap="L-meta-43")
+
+    def assert_reoffer_blocked(self, new, cap, message):
+        status = self.inspect(cap)
+        self.assertEqual(status["phase"], "blocked")
+        self.assertIn(message, status["message"])
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+        self.assertEqual(self.query("SELECT commit_sha,pr FROM lead_job WHERE lease=?", new["lease"])[0][:],
+                         (None, None))
+
+    def test_reoffered_ambiguous_old_pr_stops_before_any_reservation(self):
+        old, new, cap = self.reoffered_candidate()
+        _, pr, files = self.old_pr_readback(old)
+        with self.readback_only([pr, files * 2], None) as (_, _, ssh):
+            Runner(self.work, clock=lambda: self.now, transport=self.fail).advance(new)
+        ssh.assert_not_called()
+        self.assert_reoffer_blocked(new, cap, "does not add exactly the checked blob")
+
+    def test_reoffered_old_pr_head_changes_before_fork_readback(self):
+        old, new, cap = self.reoffered_candidate()
+        branch, pr, files = self.old_pr_readback(old)
+        new_head = "0712afbf" + "1" * 32
+        output = f"{new_head}\trefs/heads/{branch}\n".encode()
+        with self.readback_only([pr, files], (0, output, b"")) as (_, _, ssh):
+            Runner(self.work, clock=lambda: self.now, transport=self.fail).advance(new)
+        ssh.assert_called_once()
+        self.assert_reoffer_blocked(new, cap, "fork ref differs")
+
+    def test_reoffered_collision_does_not_clear_a_concurrent_uncertain_reservation(self):
+        old, new, cap = self.reoffered_candidate()
+        calls = Mock(spec=publisher)
+        new_head = "0712afbf" + "1" * 32
+
+        def fork_readback(_work, job, head):
+            if job["lease"] == old["lease"]:
+                self.assertEqual(head, old["commit_sha"])
+                self.assertTrue(self.transition(new, "push_pending", commit_sha=new_head))
+                return True
+            self.assertEqual((job["lease"], head), (new["lease"], new_head))
+            raise publisher.PublishError("fork ref differs from the checked commit")
+
+        calls.find_push.side_effect = fork_readback
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        runner.advance(new)
+        runner.advance(self.job())
+        calls.confirm_pr.assert_called_once()
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+        calls.find_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "push_pending")
+        self.assertEqual(self.query("SELECT commit_sha,pr FROM lead_job WHERE lease=?", new["lease"])[0][:],
+                         (new_head, None))
+        self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
+
+    @unittest.skipUnless(find_spec("checked_pool"), "checked pool is supplied by the live overlay")
+    def test_checked_pool_rejects_any_local_publication_even_for_changed_bytes(self):
+        import checked_pool
+
+        old, new, _ = self.reoffered_candidate(data=SOURCE + b"-- different\n")
+        self.assertNotEqual(old["ready"]["git_blob"], new["ready"]["git_blob"])
+        with desk._local_writer(self.work) as db:
+            for field in ("pr", "commit_sha"):
+                with self.subTest(field=field):
+                    db.execute("UPDATE lead_job SET pr=?,commit_sha=? WHERE lease=?",
+                               (old["pr"] if field == "pr" else None,
+                                old["commit_sha"] if field == "commit_sha" else None, old["lease"]))
+                    with self.assertRaisesRegex(checked_pool._Rejected, "publication-recorded"):
+                        checked_pool._local_guard(db, {"gap": GAP, "source_sha256": new["source_sha"]}, {})
 
     def test_prove_receipt_checks_the_recorded_statement_through_publication(self):
         _, raw, run, cap = self.issue(kind="prove")
