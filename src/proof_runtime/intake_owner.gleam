@@ -12,6 +12,8 @@ import gleam/string
 import proof_runtime/handoff
 import proof_runtime/intake_journal as journal
 import proof_runtime/intake_publish as publisher
+import proof_runtime/intake_repair as repair
+import proof_runtime/intake_repair_check as repair_checker
 import proof_runtime/intake_wire as wire
 import proof_runtime/intake_work as work
 import proof_runtime/ordinary_desk as desk
@@ -68,6 +70,8 @@ type Work {
   Publish(publisher.Candidate)
   Reconcile(String)
   Finish(String, String)
+  RepairWrite(repair.Intent, String, repair.Config)
+  RepairRead(repair.Pending)
 }
 
 pub fn run(root: String, args: List(String)) -> Result(String, String) {
@@ -83,6 +87,19 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
         use _ <- result.try(journal.validate(db))
         case args {
           ["status"] -> journal.status(db) |> result.map(protocol.ok)
+          ["repair-status", pr] -> {
+            use pr <- result.try(int.parse(pr) |> result.replace_error("expected exact PR number"))
+            repair.status(db, pr) |> result.map(protocol.ok)
+          }
+          ["queue-repair", pr, run, head, blob, source, digest] -> {
+            use _ <- result.try(require_clear_stop(db, config))
+            use _ <- result.try(repair_config(config))
+            let error = "expected exact PR and authoritative checker run numbers"
+            use pr <- result.try(int.parse(pr) |> result.replace_error(error))
+            use run <- result.try(int.parse(run) |> result.replace_error(error))
+            use id <- result.try(repair.request(db, config.publish, pr, run, head, blob, source, digest))
+            Ok(protocol.ok(json.object([#("repair_id", json.int(id))])))
+          }
           ["arm"] -> {
             use _ <- result.try(require_clear_stop(db, config))
             use _ <- result.try(managed_ready(config))
@@ -110,16 +127,31 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
             use _ <- result.try(require(!observed, "trusted upstream STOP is still present"))
             use pending <- result.try(publisher.outstanding(db))
             use _ <- result.try(require(pending == [], "STOP clear requires exact publication settlement"))
+            use _ <- result.try(repair.init(db))
+            use unresolved <- result.try(repair.pending(db))
+            use _ <- result.try(require(unresolved == None, "STOP clear requires exact repair settlement"))
             use _ <- result.try(journal.clear_stop(db))
             journal.status(db) |> result.map(protocol.ok)
           }
           ["serve"] -> {
             use _ <- result.try(require_owner(root))
+            use _ <- result.try(repair.init(db))
+            use _ <- result.try(repair.recover(db))
+            let repairs = case os.env("PNP_REPAIR_CONFIG"), os.env("PNP_REPAIR_CONFIG_SHA256") {
+              Error(_), Error(_) -> None
+              _, _ -> case repair_config(config) {
+                Ok(checked) -> Some(checked)
+                Error(reason) -> {
+                  note("repair configuration", Error(reason))
+                  None
+                }
+              }
+            }
             io.println("native desk owner ready")
             let now = os.monotonic_ms()
-            serve(root, db, config, Wake(now, 0, now, 0, 0, None, None))
+            serve(root, db, config, repairs, Wake(now, 0, now, 0, 0, None, None))
           }
-          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | serve | clear-stop")
+          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | serve | clear-stop | repair-status PR | queue-repair PR RUN HEAD BLOB DIR SHA256")
         }
       })
     }
@@ -198,6 +230,7 @@ fn initialize(root: String, path: String) -> Result(String, String) {
   with_db(root, fn(db) {
     use _ <- result.try(journal.init(db, config.floor))
     use _ <- result.try(publisher.init(db))
+    use _ <- result.try(repair.init(db))
     use _ <- result.try(sync_directory(root))
     journal.status(db) |> result.map(protocol.ok)
   })
@@ -222,14 +255,18 @@ fn with_db(root, run) {
   }
 }
 
-fn serve(root, db, config, wake: Wake) {
-  use next <- result.try(tick(root, db, config, receive_worker(wake)))
+fn serve(root, db, config, repairs, wake: Wake) {
+  use next <- result.try(tick(root, db, config, repairs, receive_worker(wake)))
   os.sleep(local_tick_ms)
-  serve(root, db, config, next)
+  serve(root, db, config, repairs, next)
 }
 
-fn tick(root, db, config, wake: Wake) -> Result(Wake, String) {
+fn tick(root, db, config, repairs, wake: Wake) -> Result(Wake, String) {
   use stopped <- result.try(update_stop(db, config))
+  use _ <- result.try(case stopped {
+    True -> repair.abort_unsent(db)
+    False -> Ok(Nil)
+  })
   let now = os.millis()
   use attempts <- result.try(journal.pending(db))
   list.each(attempts, fn(attempt) {
@@ -266,7 +303,13 @@ fn tick(root, db, config, wake: Wake) -> Result(Wake, String) {
       let wake = case monotonic >= wake.read_at {
         True -> {
           note("readback", observe_one(db, config, current, attempts, now, wake.read_cursor))
-          let task = reconcile_publication(db, stopped, wake.read_cursor)
+          let task = {
+            use task <- result.try(reconcile_publication(db, stopped, wake.read_cursor))
+            case task {
+              Some(_) -> Ok(task)
+              None -> repair.pending(db) |> result.map(option.map(_, RepairRead))
+            }
+          }
           let wake = Wake(..wake, read_at: monotonic + reconcile_ms, read_cursor: wake.read_cursor + 1)
           start_work(root, config, wake, task)
         }
@@ -283,7 +326,23 @@ fn tick(root, db, config, wake: Wake) -> Result(Wake, String) {
           }
           let wake = Wake(..wake, work_at: os.monotonic_ms() + work_poll_ms,
             work_cursor: wake.work_cursor + 1)
-          start_work(root, config, wake, task)
+          let wake = start_work(root, config, wake, task)
+          case repairs, wake.job {
+            Some(repair_config), None -> {
+              // Start optional checking only with no live scope, outside the publication job.
+              case current {
+                [] -> note("repair check", start_repair_check(root, db, config, repair_config))
+                _ -> Nil
+              }
+              let task = repair.checked(db)
+                |> result.map(option.map(_, fn(value) {
+                  let #(intent, path) = value
+                  RepairWrite(intent, path, repair_config)
+                }))
+              start_work(root, config, wake, task)
+            }
+            _, _ -> wake
+          }
         }
         False -> wake
       }
@@ -332,6 +391,8 @@ fn start_work(root, config: Config, wake: Wake, task: Result(Option(Work), Strin
       let lease = case task {
         Publish(candidate) -> candidate.lease
         Reconcile(id) | Finish(id, _) -> id
+        RepairWrite(intent, _, _) -> intent.lease
+        RepairRead(pending) -> pending.intent.lease
       }
       let done = process.new_subject()
       let beats = process.new_subject()
@@ -541,7 +602,14 @@ fn advance_scope(db, config: Config, lease: journal.Lease) {
   ))
   case set.contains(config.fences.publication_gaps, lease.gap) {
     True -> journal.queue_release(db, lease.id, "other") |> result.map(fn(_) { None })
-    False -> service_scope(db, config, lease)
+    False -> {
+      use pending <- result.try(repair.pending(db))
+      case pending {
+        Some(row) if row.intent.gap == lease.gap ->
+          journal.queue_release(db, lease.id, "other") |> result.map(fn(_) { None })
+        _ -> service_scope(db, config, lease)
+      }
+    }
   }
 }
 
@@ -570,6 +638,11 @@ fn service_scope(db, config: Config, lease: journal.Lease) {
 fn run_work(root, db, config: Config, task: Work, beats) {
   case task {
     Reconcile(id) -> publisher.reconcile(db, config.publish, id) |> result.map(fn(_) { Nil })
+    RepairRead(pending) -> reconcile_repair(db, config, pending)
+    RepairWrite(intent, frozen, profile) -> {
+      let outcome = publish_repair(root, db, config, profile, intent, frozen)
+      finish_repair_preflight(db, intent.id, outcome)
+    }
     Finish(id, reason) -> {
       use confirmed <- result.try(publisher.reconcile(db, config.publish, id))
       use pending <- result.try(publisher.pending(db, id))
@@ -592,6 +665,119 @@ fn run_work(root, db, config: Config, task: Work, beats) {
         assignment(grant),
       ))
       journal.queue_release(db, candidate.lease, "submitted")
+    }
+  }
+}
+
+fn repair_config(config: Config) -> Result(repair.Config, String) {
+  let error = "native repair requires the operator-bound verifier and evidence configuration"
+  use path <- result.try(os.env("PNP_REPAIR_CONFIG") |> result.replace_error(error))
+  use digest <- result.try(os.env("PNP_REPAIR_CONFIG_SHA256") |> result.replace_error(error))
+  use profile <- result.try(repair.configure(path, digest))
+  use _ <- result.try(require(profile.inputs.pin == config.pin, "repair verifier pin differs from the desk owner pin"))
+  Ok(profile)
+}
+
+fn start_repair_check(root, db, config, profile) {
+  use next <- result.try(repair.begin_check(db))
+  case next {
+    None -> Ok(Nil)
+    Some(intent) -> {
+      let _ = process.spawn(fn() {
+        note("repair check", with_db(root, fn(db) {
+          let outcome = check_repair(root, db, config, profile, intent)
+          finish_repair_preflight(db, intent.id, outcome)
+        }))
+      })
+      Ok(Nil)
+    }
+  }
+}
+
+fn repair_context(db, config: Config, intent: repair.Intent) {
+  use prior <- result.try(repair.binding(db, config.publish, intent.pr))
+  use _ <- result.try(require(repair.matches(intent, prior), "repair is no longer bound to the current published head"))
+  use lease <- result.try(exact_lease(db, intent.lease))
+  use grant <- result.try(desk.decode_grant(lease.raw))
+  use _ <- result.try(require(lease.admitted && lease.gap == intent.gap
+    && grant.lease == intent.lease && grant.id == intent.gap
+    && prior.original.pin == config.pin, "repair lost its original native proof generation"))
+  Ok(#(prior, grant))
+}
+
+fn authorize_repair(root, db, config, intent: repair.Intent) {
+  use _ <- result.try(require_owner(root))
+  use _ <- result.try(require_clear_stop(db, config))
+  use _ <- result.try(require(!set.contains(config.fences.publication_gaps, intent.gap),
+    "gap has an outstanding legacy publication fence"))
+  use active <- result.try(journal.leases(db))
+  use _ <- result.try(require(!list.any(active, fn(lease: journal.Lease) {
+    lease.gap == intent.gap && lease.id != intent.lease && !lease.terminal
+  }), "repair conflicts with another live grant for the same gap"))
+  use attempts <- result.try(journal.pending(db))
+  use _ <- result.try(require(!list.any(attempts, fn(attempt: journal.Attempt) {
+    case attempt.action {
+      journal.Beat(id) | journal.Release(id, _) -> id == intent.lease
+      journal.Take(_) -> True
+    }
+  }), "repair must wait for exact reconciliation of an unresolved desk request"))
+  repair_context(db, config, intent)
+}
+
+fn check_repair(root, db, config, profile: repair.Config, intent: repair.Intent) {
+  use #(prior, grant) <- result.try(authorize_repair(root, db, config, intent))
+  use _ <- result.try(repair.prove_rejection(profile, intent, prior, grant.path, grant.statement))
+  use _ <- result.try(check_step(config, profile, intent.gap))
+  use file <- result.try(list.last(string.split(grant.path, "/")) |> result.replace_error("repair grant has no Lean file"))
+  use frozen_root <- result.try(repair.freeze_root(root, intent.id))
+  use frozen <- result.try(repair_checker.verify(profile.inputs, grant, intent.source, file, intent.digest, frozen_root))
+  use _ <- result.try(authorize_repair(root, db, config, intent))
+  repair.mark_checked(db, intent.id, frozen)
+}
+
+fn check_step(config: Config, profile: repair.Config, gap: String) {
+  case is_live(config.origin) {
+    True -> repair.require_open(profile, gap)
+    False -> Ok(Nil)
+  }
+}
+
+fn publish_repair(root, db, config, profile: repair.Config, intent: repair.Intent, frozen: String) {
+  use #(prior, grant) <- result.try(authorize_repair(root, db, config, intent))
+  let replacement = publisher.Candidate(intent.lease, intent.gap, config.pin, frozen, intent.digest)
+  let send = publisher.replace_repair(config.publish, prior, replacement, assignment(grant),
+    fn(head, blob) {
+      use _ <- result.try(repair.prove_rejection(profile, intent, prior, grant.path, grant.statement))
+      use _ <- result.try(authorize_repair(root, db, config, intent))
+      repair.reserve(db, intent.id, head, blob)
+    },
+    fn() {
+      use _ <- result.try(authorize_repair(root, db, config, intent))
+      use _ <- result.try(check_step(config, profile, intent.gap))
+      authorize_repair(root, db, config, intent) |> result.map(fn(_) { Nil })
+    })
+  use pending <- result.try(repair.pending(db))
+  case pending {
+    Some(pending) if pending.intent.id == intent.id -> reconcile_repair(db, config, pending)
+    _ -> send
+  }
+}
+
+fn reconcile_repair(db, config: Config, pending: repair.Pending) {
+  use #(prior, _) <- result.try(repair_context(db, config, pending.intent))
+  use yes <- result.try(publisher.reconcile_repair(config.publish, prior, pending.head, pending.blob))
+  use _ <- result.try(require(yes, "same-PR push awaits exact fork and PR readback; no replay"))
+  use _ <- result.try(repair.confirm(db, pending))
+  io.println("native intake repair confirmed PR " <> int.to_string(pending.intent.pr) <> " head " <> pending.head)
+  Ok(Nil)
+}
+
+fn finish_repair_preflight(db, id, outcome) {
+  case outcome {
+    Ok(_) -> Ok(Nil)
+    Error(reason) -> {
+      use _ <- result.try(repair.fail_before_push(db, id, reason))
+      Error(reason)
     }
   }
 }

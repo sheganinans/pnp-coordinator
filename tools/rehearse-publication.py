@@ -2,7 +2,7 @@
 """Exercise the real publisher against loopback TLS and Git's HTTP backend.
 
 Run with Python, Git, OpenSSL and OTP on PATH after compiling the runtime.
-The checked proof, three guards, final desk beat and GitHub REST are fixtures;
+The proof guards, desk authority and GitHub REST are fixtures, not kernel checks.
 Git wire transport, immutable commit construction, SQLite and readback are real.
 """
 import argparse
@@ -34,6 +34,8 @@ UPSTREAM = "/repos/open-goat/pequalnp-proofs"
 FORK = f"/repos/{OWNER}/pequalnp-proofs"
 SMART = f"/{OWNER}/pequalnp-proofs.git"
 PROOF = b"theorem fixture_proof : True := trivial\n"
+REPLACEMENT = b"theorem fixture_proof : True := True.intro\n"
+CHECKER_RUN = 42
 ASSIGNMENT = {"gaps": [{"id": GAP, "file": ASSIGNED, "module": f"PEqualNP.Outside.{NAME[:-5]}",
                         "statement": "True", "imports": [], "kind": "check"}]}
 
@@ -49,6 +51,68 @@ Lease = Get("FIX_LEASE"),
 Record = fun(Line) ->
     ok = file:write_file(Get("FIX_EVENTS"), <<Line/binary, "\n">>, [append]), {ok, nil}
 end,
+Repair = fun(Action) ->
+    R = 'proof_runtime@intake_repair',
+    P = 'proof_runtime@intake_publish',
+    {ok, nil} = R:init(Db),
+    Pr = binary_to_integer(Get("FIX_PR")),
+    CheckerRun = binary_to_integer(Get("FIX_CHECKER_RUN")),
+    OldHead = Get("FIX_OLD_HEAD"),
+    OldBlob = Get("FIX_OLD_BLOB"),
+    Source = Get("FIX_REPAIR_SOURCE"),
+    Frozen = Get("FIX_REPAIR_FROZEN"),
+    Digest = Get("FIX_REPAIR_DIGEST"),
+    case Action of
+        <<"repair-request">> ->
+            case R:request(Db, Conf, Pr, CheckerRun, OldHead, OldBlob, Source, Digest) of
+                {ok, Id} -> {queued, Id};
+                Error -> Error
+            end;
+        <<"repair-check">> ->
+            {ok, {some, {intent, Id, Pr, CheckerRun, OldHead, OldBlob, _, Lease, Source, Digest}}} =
+                R:begin_check(Db),
+            R:mark_checked(Db, Id, Frozen);
+        <<"repair-send">> ->
+            {ok, {some, {{intent, Id, Pr, CheckerRun, OldHead, OldBlob, Gap, Lease, Source, Digest}, Frozen}}} =
+                R:checked(Db),
+            {ok, Prior = {repair_binding, {candidate, Lease, Gap, Pin, _, _}, Pr, OldHead, OldBlob}} =
+                R:binding(Db, Conf, Pr),
+            Replacement = {candidate, Lease, Gap, Pin, Frozen, Digest},
+            P:replace_repair(Conf, Prior, Replacement, Get("FIX_ASSIGNMENT"),
+                fun(Head, Blob) -> R:reserve(Db, Id, Head, Blob) end,
+                fun() ->
+                    {ok, nil} = Record(<<"repair-authority">>),
+                    case Get("FIX_AUTHORITY") of
+                        <<"open">> -> {ok, nil};
+                        <<"denied">> -> {error, <<"fixture authority denied repair">>}
+                    end
+                end);
+        <<"repair-reserve-again">> ->
+            {ok, {some, {pending, {intent, Id, Pr, CheckerRun, OldHead, OldBlob, _, Lease, Source, Digest},
+                                       Head, Blob}}} = R:pending(Db),
+            R:reserve(Db, Id, Head, Blob);
+        <<"repair-readback">> ->
+            {ok, Prior} = R:binding(Db, Conf, Pr),
+            case R:pending(Db) of
+                {ok, none} -> {ok, none};
+                {ok, {some, Pending = {pending, {intent, _, Pr, CheckerRun, OldHead, OldBlob, _, Lease, Source, Digest},
+                                                  Head, Blob}}} ->
+                    {repair_binding, _, Pr, OldHead, OldBlob} = Prior,
+                    case P:reconcile_repair(Conf, Prior, Head, Blob) of
+                        {ok, true} -> R:confirm(Db, Pending);
+                        {ok, false} -> {ok, none};
+                        Error -> Error
+                    end
+            end;
+        <<"repair-binding">> ->
+            {ok, {repair_binding, {candidate, Lease, _, _, Frozen, Digest}, Pr, Head, Blob}} =
+                R:binding(Db, Conf, Pr),
+            {json, json:encode([Head, Blob])};
+        <<"repair-status">> ->
+            {ok, Status} = R:status(Db, Pr),
+            {json, 'gleam@json':to_string(Status)}
+    end
+end,
 Value = case Get("FIX_ACTION") of
     <<"poll">> ->
         Candidate = {candidate, Lease, Get("FIX_GAP"), Get("FIX_PIN"), Get("FIX_PATH"), Get("FIX_DIGEST")},
@@ -56,10 +120,13 @@ Value = case Get("FIX_ACTION") of
             fun() -> Record(<<"final-beat">>) end, fun() -> Record(<<"write-gate">>) end,
             Get("FIX_ASSIGNMENT"));
     <<"preflight">> -> 'proof_runtime@intake_publish':preflight(Conf, Get("FIX_PIN"));
-    <<"reconcile">> -> 'proof_runtime@intake_publish':reconcile(Db, Conf, Lease)
+    <<"reconcile">> -> 'proof_runtime@intake_publish':reconcile(Db, Conf, Lease);
+    <<"repair-", _/binary>> = Action -> Repair(Action)
 end,
 case Value of
     {error, Reason} -> io:format("ERROR ~ts~n", [Reason]);
+    {json, Body} -> io:format("~ts~n", [Body]);
+    {queued, Id} -> io:format("QUEUED ~B~n", [Id]);
     {ok, nil} -> io:put_chars("READY\n");
     {ok, none} -> io:put_chars("NONE\n");
     {ok, {some, Number}} -> io:format("CONFIRMED ~B~n", [Number]);
@@ -108,6 +175,14 @@ def rehearse(root, paths):
     frozen.write_bytes(PROOF)
     frozen.chmod(0o400)
     digest = hashlib.sha256(PROOF).hexdigest()
+    repair_source = state / "repair-source"
+    repaired = state / "candidates" / "2" / NAME
+    for directory in (repair_source, repaired.parent):
+        directory.mkdir(mode=0o700)
+        candidate = directory / NAME
+        candidate.write_bytes(REPLACEMENT)
+        candidate.chmod(0o400)
+    repair_digest = hashlib.sha256(REPLACEMENT).hexdigest()
     db = root / "publication.sqlite3"
     token = root / "fixture-token"
     token.write_text(TOKEN)
@@ -139,7 +214,7 @@ assert Path.cwd() == Path(tree)
 assert subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip() == pin == {pin!r}
 assert gap == {GAP!r}
 assert Path(candidate) == Path(tree) / {ASSIGNED!r}
-assert Path(candidate).read_bytes() == {PROOF!r}
+assert Path(candidate).read_bytes() in ({PROOF!r}, {REPLACEMENT!r})
 assert Path("pinned-marker").read_text() == "immutable fixture base\\n"
 assert not Path(terms).is_relative_to(tree)
 assert stat.S_IMODE(Path(terms).stat().st_mode) == 0o400
@@ -158,7 +233,9 @@ if mode == "imports" and Path({str(reject)!r}).exists():
 
     counts = Counter()
     reveal = {"fork": False, "pr": False, "right_blob": False, "drift_after_final_beat": False}
-    fixture = {"head": None, "blob": None, "pr_created": False}
+    reveal.update(stale_fork_head=None, wrong_diff=False)
+    fixture = {"head": None, "blob": None, "pr_created": False, "repair_discovery": 0}
+    original = None
     errors = []
     mutex = threading.Lock()
 
@@ -167,6 +244,13 @@ if mode == "imports" and Path({str(reject)!r}).exists():
             return conn.execute(
                 "SELECT phase,commit_sha,blob_sha,pr_number FROM intake_publication WHERE lease=?",
                 (LEASE,),
+            ).fetchone()
+
+    def repair_row():
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            return conn.execute(
+                "SELECT id,pr,checker_run,lease,gap,phase,old_head,old_blob,new_head,new_blob,digest,frozen "
+                "FROM intake_repairs ORDER BY id DESC LIMIT 1"
             ).fetchone()
 
     def recorded():
@@ -212,23 +296,42 @@ if mode == "imports" and Path({str(reject)!r}).exists():
                              "CONTENT_LENGTH": str(len(data)), "REMOTE_ADDR": "127.0.0.1"}
             if post:
                 assert url.path == SMART + "/git-receive-pack"
-                assert row()[0] == "push"
-                assert recorded()[-5:] == ["gap", "imports", "closure", "write-gate", "write-gate"]
+                if original is None:
+                    assert row()[0] == "push"
+                    assert recorded()[-5:] == ["gap", "imports", "closure", "write-gate", "write-gate"]
+                else:
+                    assert row() == original
+                    _, pr, run, lease, gap, phase, old_head, old_blob, commit, blob, sha, frozen_path = repair_row()
+                    assert (pr, run, lease, gap, phase) == (NUM, CHECKER_RUN, LEASE, GAP, "push")
+                    assert (old_head, old_blob) == original[1:3]
+                    assert (sha, frozen_path) == (repair_digest, str(repaired))
+                    assert recorded()[-5:] == ["gap", "imports", "closure", "repair-authority", "repair-authority"]
+                    assert git("--git-dir", bare, "rev-parse", ref) == old_head
+                    size = int(data[:4], 16)
+                    # The real receive-pack command must compare against the old PR head.
+                    assert data[4:size].split(b"\0", 1)[0] == f"{old_head} {commit} {ref}".encode()
                 counts["push"] += 1
             else:
                 assert url.path == SMART + "/info/refs" and url.query == "service=git-receive-pack"
+                if original is not None:
+                    fixture["repair_discovery"] += 1
             reply = call(["git", "http-backend"], backend, data)
             headers, body = reply.split(b"\r\n\r\n", 1)
             parsed = dict(line.decode().split(": ", 1) for line in headers.split(b"\r\n"))
             assert "Status" not in parsed
             if post:
-                phase, commit, blob, _ = row()
-                assert phase == "push"
+                if original is None:
+                    phase, commit, blob, _ = row()
+                    assert phase == "push"
+                else:
+                    assert row() == original
                 assert git("--git-dir", bare, "rev-parse", ref) == commit
                 assert git("--git-dir", bare, "rev-list", "--parents", "-n", "1", commit) == f"{commit} {pin}"
                 changed = git("--git-dir", bare, "diff-tree", "--raw", "--no-commit-id", "--no-abbrev", "-r", pin, commit)
                 assert changed == f":000000 100644 {'0' * 40} {blob} A\t{ASSIGNED}"
-                assert call(["git", "--git-dir", bare, "cat-file", "blob", blob], env) == PROOF
+                assert call(["git", "--git-dir", bare, "cat-file", "blob", blob], env) == (
+                    PROOF if original is None else REPLACEMENT
+                )
                 fixture.update(head=commit, blob=blob)
                 self.drop()  # receive-pack committed, but its acknowledgement is lost
             else:
@@ -236,6 +339,7 @@ if mode == "imports" and Path({str(reject)!r}).exists():
 
         def api_request(self, path, query, post):
             if post:
+                assert original is None, "repair must not create a PR"
                 assert path == UPSTREAM + "/pulls"
                 assert row()[0] == "pull"
                 assert recorded()[-3:] == ["write-gate", "final-beat", "write-gate"]
@@ -253,9 +357,12 @@ if mode == "imports" and Path({str(reject)!r}).exists():
                                    "parent": {"full_name": "open-goat/pequalnp-proofs"}, "permissions": {"push": True}})
             if path == UPSTREAM + "/git/ref/heads/main":
                 return self.reply({"ref": "refs/heads/main", "object": {"type": "commit", "sha": pin}})
+            if path == UPSTREAM + "/contents/" + ASSIGNED:
+                assert original is not None and query == {"ref": [pin]}
+                return self.reply({}, 404)
             if path == FORK + "/git/ref/heads/" + branch:
                 if reveal["fork"] and fixture["head"]:
-                    head = fixture["head"]
+                    head = reveal["stale_fork_head"] or fixture["head"]
                     if reveal["drift_after_final_beat"] and recorded()[-1:] == ["final-beat"]:
                         head = "2" * 40
                     return self.reply({"ref": ref, "object": {"type": "commit", "sha": head}})
@@ -274,6 +381,8 @@ if mode == "imports" and Path({str(reject)!r}).exists():
                 })
             assert path == f"{UPSTREAM}/pulls/{NUM}/files" and query == {"per_page": ["2"]}
             blob = fixture["blob"] if reveal["right_blob"] else "1" * 40
+            if reveal["wrong_diff"]:
+                return self.reply([{"filename": "pinned-marker", "status": "added", "sha": blob}])
             return self.reply([{"filename": ASSIGNED, "status": "added", "sha": blob}])
 
         def reply(self, data, status=200):
@@ -311,11 +420,12 @@ if mode == "imports" and Path({str(reject)!r}).exists():
                         "FIX_EVENTS": str(events), "ERL_CRASH_DUMP": str(root / "erl-crash.dump"),
                         "FIX_ASSIGNMENT": json.dumps(ASSIGNMENT | {"not-guard-input": "redact me"})}
 
-    def run(action="poll", sha=digest, exact_pin=pin):
+    def run(action="poll", sha=digest, exact_pin=pin, **repair_env):
         observed = call(["erl", "+S", "2:2", "+SDio", "1", "+SDcpu", "1", "-noshell",
                          "-public_key", "cacerts_path", f'"{cert}"',
                          "-pa", *paths, "-eval", RUNNER],
-                        runner_env | {"FIX_ACTION": action, "FIX_DIGEST": sha, "FIX_PIN": exact_pin},
+                        runner_env | {"FIX_ACTION": action, "FIX_DIGEST": sha, "FIX_PIN": exact_pin}
+                        | repair_env,
                         timeout=90).decode().strip()
         assert not errors, errors
         return observed
@@ -363,6 +473,86 @@ if mode == "imports" and Path({str(reject)!r}).exists():
         assert counts == {"push": 1, "pr": 1} and recorded() == snapshot
         print("PASS: guard refusal and post-beat head drift blocked writes; one real Git push and "
               "one fixture PR; both acknowledgements lost, exact readback without replay; wrong blob refused")
+
+        original = row()
+        _, old_head, old_blob, _ = original
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE intake_leases(lease TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO intake_leases VALUES (?)", (LEASE,))
+        repair_env = {"FIX_PR": str(NUM), "FIX_CHECKER_RUN": str(CHECKER_RUN),
+                      "FIX_OLD_HEAD": old_head, "FIX_OLD_BLOB": old_blob,
+                      "FIX_REPAIR_SOURCE": str(repair_source), "FIX_REPAIR_FROZEN": str(repaired),
+                      "FIX_REPAIR_DIGEST": repair_digest, "FIX_AUTHORITY": "open"}
+
+        def repair(action, **overrides):
+            # Each operation opens the on-disk journal in a fresh Erlang process.
+            return run("repair-" + action, **(repair_env | overrides))
+
+        assert repair("request", FIX_OLD_HEAD="4" * 40).startswith("ERROR ")
+        assert repair("request", FIX_OLD_BLOB="5" * 40).startswith("ERROR ")
+        assert repair("request", FIX_REPAIR_DIGEST=digest).startswith("ERROR ")
+        assert recorded() == snapshot and repair_row() is None and counts == {"push": 1, "pr": 1}
+        request = repair("request")
+        assert request.startswith("QUEUED "), request
+        repair_id = int(request.split()[1])
+        assert repair("check") == "READY"
+        checked = repair_row()
+        assert checked == (repair_id, NUM, CHECKER_RUN, LEASE, GAP, "checked", old_head, old_blob,
+                           None, None, repair_digest, str(repaired))
+
+        refusals = [
+            ({"stale_fork_head": "6" * 40}, "open", "exact old repair head"),
+            ({"wrong_diff": True}, "open", "exact ordinary PR head and file"),
+            ({}, "denied", "fixture authority denied repair"),
+        ]
+        for overrides, authority, expected in refusals:
+            prior_values = {key: reveal[key] for key in overrides}
+            reveal.update(overrides)
+            events_before = recorded()
+            result = repair("send", FIX_AUTHORITY=authority)
+            reveal.update(prior_values)
+            assert result.startswith("ERROR ") and expected in result, result
+            assert repair_row() == checked and counts == {"push": 1, "pr": 1}
+            assert fixture["repair_discovery"] == 0
+            assert recorded() == events_before + ["gap", "imports", "closure"] + (
+                ["repair-authority"] if authority == "denied" else []
+            )
+            assert git("--git-dir", bare, "rev-parse", ref) == old_head
+
+        result = repair("send")
+        assert result.startswith("ERROR ") and "push acknowledgement" in result, result
+        assert counts == {"push": 2, "pr": 1}
+        discoveries = fixture["repair_discovery"]
+        assert discoveries > 0
+        new_head, new_blob = fixture["head"], fixture["blob"]
+        assert new_head != old_head and new_blob != old_blob
+        pending = checked[:5] + ("push", old_head, old_blob, new_head, new_blob) + checked[10:]
+        assert repair_row() == pending
+        after_send = recorded()
+        assert after_send.count("final-beat") == snapshot.count("final-beat")
+        assert repair("reserve-again").startswith("ERROR ")
+        assert repair_row() == pending
+
+        reveal["stale_fork_head"] = old_head
+        assert repair("readback") == "NONE"
+        reveal["stale_fork_head"] = None
+        reveal["right_blob"] = False
+        assert repair("readback").startswith("ERROR ")
+        assert repair_row() == pending
+        reveal["right_blob"] = True
+        assert repair("readback") == "READY"
+        assert repair("readback") == "NONE"
+        assert json.loads(repair("binding")) == [new_head, new_blob]
+        assert repair("request").startswith("ERROR ")  # the original head is no longer current
+        assert json.loads(repair("status")) == [{
+            "id": repair_id, "run": CHECKER_RUN, "phase": "confirmed", "prior_head": old_head,
+            "head": new_head, "blob": new_blob, "digest": repair_digest, "failure": None,
+        }]
+        assert row() == original and repair_row() == pending[:5] + ("confirmed",) + pending[6:]
+        assert counts == {"push": 2, "pr": 1} and recorded() == after_send
+        assert fixture["repair_discovery"] == discoveries
+        print("PASS: same open PR repaired by one real CAS push; dropped acknowledgement settled "
+              "by exact readback after restart, without another reservation, push, PR, or final beat")
     finally:
         server.shutdown()
         server.server_close()

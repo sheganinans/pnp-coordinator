@@ -16,7 +16,7 @@ WORKERS = 'pnp-gleam-managed-candidate.service'
 STOP = 'pnp-gleam-accepted-stop-feed.service'
 FEEDBACK = 'pnp-gleam-feedback.service'
 PATTERNS = {
-    OWNER: r'^native (?:desk owner ready|intake .*(?:held:|STOP))',
+    OWNER: r'^native (?:desk owner ready|intake repair confirmed PR [1-9][0-9]* head [0-9a-f]{40}$|intake .*(?:held:|STOP))',
     WORKERS: r'^Starting proof daemon:',
     STOP: r'(?!)',  # Native snapshot watches STOP presence and staleness.
     STOP.removesuffix('.service') + '.timer': r'(?!)',
@@ -52,7 +52,7 @@ def journal_signal(entry):
         return None
     if unit == WORKERS:
         return unit, 'managed proof daemon started'
-    if unit == OWNER and message != 'native desk owner ready':
+    if unit == OWNER and message != 'native desk owner ready' and not message.startswith('native intake repair confirmed PR '):
         return unit, 'native owner reported a hold or STOP fault; inspect its exact journal event'
     if unit == FEEDBACK and message != 'native feedback discovery ready':
         return unit, 'native publication discovery incomplete; inspect the observer journal'

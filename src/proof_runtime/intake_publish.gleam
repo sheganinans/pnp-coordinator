@@ -20,6 +20,11 @@ pub type Candidate {
   Candidate(lease: String, gap: String, pin: String, path: String, digest: String)
 }
 
+/// Original ordinary identity plus the latest exactly confirmed head and blob.
+pub type RepairBinding {
+  RepairBinding(original: Candidate, number: Int, head: String, blob: String)
+}
+
 pub opaque type Config {
   Config(owner: String, key_file: String, source: String, guard: String,
     api: String, git: String, ca: Option(String), binding: String)
@@ -88,6 +93,10 @@ fn preflight_source(source: String, guard: String, pin: String) -> Result(Nil, S
 
 @external(erlang, "proof_intake_publish_ffi", "push")
 fn push(session: Session, prepared: Prepared, owner: String, branch: String) -> Result(Nil, String)
+
+@external(erlang, "proof_intake_publish_ffi", "push_repair")
+fn push_repair(session: Session, prepared: Prepared, owner: String, branch: String,
+  old_head: String) -> Result(Nil, String)
 
 @external(erlang, "proof_intake_publish_ffi", "get")
 fn http_get(session: Session, path: String) -> Result(#(Int, String, Bool), String)
@@ -212,6 +221,132 @@ pub fn head(db: sqlight.Connection, lease: String, number: Int) -> Result(String
     Some(Fence(phase: Confirmed, number: Some(known), commit: commit, ..)) if known == number -> Ok(commit)
     _ -> Error("publication has no exact confirmed commit")
   }
+}
+
+/// Bind to the unique original ordinary publication, without changing its journal.
+pub fn repair_binding(db: sqlight.Connection, config: Config, number: Int) -> Result(RepairBinding, String) {
+  let error = "repair has no unique confirmed ordinary publication for this authority"
+  use _ <- result.try(require(valid_number(number), error))
+  let decoder = {
+    use lease <- decode.field(0, decode.string)
+    use gap <- decode.field(1, decode.string)
+    use pin <- decode.field(2, decode.string)
+    use path <- decode.field(3, decode.string)
+    use digest <- decode.field(4, decode.string)
+    use binding <- decode.field(5, decode.string)
+    use head <- decode.field(6, decode.string)
+    use blob <- decode.field(7, decode.string)
+    decode.success(#(binding, RepairBinding(Candidate(lease, gap, pin, path, digest), number, head, blob)))
+  }
+  use rows <- result.try(journal.query(
+    "SELECT lease,gap,pin,candidate_path,digest,binding,commit_sha,blob_sha
+     FROM intake_publication WHERE phase='confirmed' AND pr_number=? LIMIT 2",
+    db, [sqlight.int(number)], decoder,
+  ) |> result.replace_error(journal_error))
+  case rows {
+    [#(binding, prior)] if binding == config.binding -> {
+      use _ <- result.try(require(valid_repair_binding(prior), error))
+      Ok(prior)
+    }
+    _ -> Error(error)
+  }
+}
+
+/// `reserve` must atomically persist the proposed objects and grant at most one
+/// send permit. After reservation even an error leaves the intent unresolved.
+pub fn replace_repair(config: Config, prior: RepairBinding, replacement: Candidate,
+  assignment: String, reserve: fn(String, String) -> Result(Nil, String),
+  before_write: fn() -> Result(Nil, String),
+) -> Result(Nil, String) {
+  let original = prior.original
+  let error = "repair must replace the checked bytes of the exact ordinary grant"
+  use _ <- result.try(require(
+    valid_repair_binding(prior) && valid_digest(replacement.digest)
+    && proof_inputs.valid_path(replacement.path) && replacement.lease == original.lease
+    && replacement.gap == original.gap && replacement.pin == original.pin
+    && replacement.digest != original.digest, error,
+  ))
+  use exact <- result.try(exact_assignment(assignment, replacement))
+  use transport, viewer <- authenticated(config)
+  use prepared, commit, blob <- with_prepared(config.source, config.guard, config.owner,
+    replacement.gap, replacement.pin, replacement.lease, replacement.path,
+    replacement.digest, exact)
+  use _ <- result.try(require(commit != prior.head && blob != prior.blob, error))
+  use _ <- result.try(repair_gate(config, transport, viewer, prior))
+  use _ <- result.try(before_write())
+  use _ <- result.try(reserve(commit, blob))
+  use _ <- result.try(repair_gate(config, transport, viewer, prior))
+  use _ <- result.try(before_write())
+  push_repair(transport, prepared, config.owner, branch(original), prior.head)
+}
+
+/// Only exact authenticated readback can settle the persisted repair intent.
+pub fn reconcile_repair(config: Config, prior: RepairBinding, new_head: String,
+  new_blob: String,
+) -> Result(Bool, String) {
+  use _ <- result.try(require(
+    valid_repair_binding(prior) && proof_inputs.accepted_pin(new_head)
+    && proof_inputs.accepted_pin(new_blob) && new_head != prior.head && new_blob != prior.blob,
+    "invalid exact repair readback binding",
+  ))
+  use transport, viewer <- authenticated(config)
+  use _ <- result.try(confirm_fork(transport, config.owner))
+  use ref <- result.try(fork_ref(transport, config.owner, prior.original))
+  case ref {
+    Some(head) if head != new_head -> Ok(False)
+    _ -> {
+      use receipt <- result.try(repair_pull(config, transport, viewer,
+        RepairBinding(..prior, head: new_head, blob: new_blob), True))
+      use final_ref <- result.try(fork_ref(transport, config.owner, prior.original))
+      case receipt {
+        ordinary_pr_receipt.OpenPending(..) -> Ok(ref == Some(new_head) && final_ref == Some(new_head))
+        // An exact merge may remove the branch. The merge contents must
+        // independently confirm the replacement blob at the merge commit.
+        ordinary_pr_receipt.MergedExact(..) -> Ok(final_ref == None || final_ref == Some(new_head))
+      }
+    }
+  }
+}
+
+fn valid_repair_binding(prior: RepairBinding) -> Bool {
+  let c = prior.original
+  valid_number(prior.number) && valid_gap(c.gap) && valid_lease(c.lease)
+  && proof_inputs.accepted_pin(c.pin) && valid_digest(c.digest)
+  && proof_inputs.valid_path(c.path) && proof_inputs.accepted_pin(prior.head)
+  && proof_inputs.accepted_pin(prior.blob)
+}
+
+fn valid_number(number: Int) -> Bool {
+  number > 0 && number <= 9_223_372_036_854_775_807
+}
+
+fn repair_gate(config: Config, transport, viewer, prior: RepairBinding) {
+  use _ <- result.try(check_upstream_base(transport, prior.original, True))
+  use _ <- result.try(confirm_fork(transport, config.owner))
+  use receipt <- result.try(repair_pull(config, transport, viewer, prior, False))
+  use _ <- result.try(case receipt {
+    ordinary_pr_receipt.OpenPending(..) -> Ok(Nil)
+    _ -> Error("repair requires the exact ordinary PR to remain open")
+  })
+  use ref <- result.try(fork_ref(transport, config.owner, prior.original))
+  require(ref == Some(prior.head), "fork branch no longer confirms the exact old repair head")
+}
+
+fn repair_pull(config: Config, transport, viewer, prior: RepairBinding, allow_merged: Bool) {
+  let candidate = prior.original
+  let error = "the exact ordinary PR head and file were not confirmed for repair"
+  let path = upstream <> "/pulls/" <> int.to_string(prior.number)
+  use pull <- result.try(complete_body(transport, path, error))
+  use files <- result.try(complete_body(transport, path <> "/files?per_page=2", error))
+  let expected = ordinary_pr_receipt.Expected(config.owner, candidate.gap,
+    candidate.pin, candidate.lease, prior.head, prior.blob, prior.number)
+  use contents <- result.try(case allow_merged {
+    True -> read_merged_contents(transport, candidate, pull, complete_body)
+    False -> Ok(None)
+  })
+  ordinary_pr_receipt.confirm(expected,
+    ordinary_pr_receipt.Readback(viewer, pull, files, contents))
+  |> result.replace_error(error)
 }
 
 /// Call from the single ordinary owner, outside a database transaction. Only
@@ -364,6 +499,10 @@ fn discover_pull(transport, owner, candidate) {
 }
 
 fn merged_contents(transport, candidate, pull) {
+  read_merged_contents(transport, candidate, pull, body)
+}
+
+fn read_merged_contents(transport, candidate, pull, read_body) {
   let decoder = {
     use merged <- decode.field("merged", decode.bool)
     use commit <- decode.optional_field("merge_commit_sha", None, decode.optional(decode.string))
@@ -374,7 +513,7 @@ fn merged_contents(transport, candidate, pull) {
     #(False, _) -> Ok(None)
     #(True, Some(commit)) -> {
       use _ <- result.try(require(proof_inputs.accepted_pin(commit), unresolved_pull))
-      use data <- result.try(body(transport, upstream <> "/contents/" <> assigned_path(candidate)
+      use data <- result.try(read_body(transport, upstream <> "/contents/" <> assigned_path(candidate)
         <> "?ref=" <> commit, unresolved_pull))
       Ok(Some(ordinary_pr_receipt.ContentsReadback(commit, data)))
     }
@@ -413,10 +552,15 @@ fn confirm_fork(transport, owner) {
 }
 
 fn upstream_base(transport, candidate: Candidate) {
+  check_upstream_base(transport, candidate, False)
+}
+
+fn check_upstream_base(transport, candidate: Candidate, require_absence: Bool) {
   let error = "upstream main does not confirm the pinned base and absent assigned file"
   use raw <- result.try(body(transport, upstream <> "/git/ref/heads/main", error))
   use main <- result.try(parse_ref(raw, "main", error))
   case main == candidate.pin {
+    True if require_absence -> absent_assigned_file(transport, candidate, main, error)
     True -> Ok(Nil)
     False -> {
       let decoder = {
@@ -428,11 +572,15 @@ fn upstream_base(transport, candidate: Candidate) {
         upstream <> "/compare/" <> candidate.pin <> "..." <> main <> "?per_page=1", error))
       use #(status, merge) <- result.try(parse(compared, 2_097_152, decoder, error))
       use _ <- result.try(require(status == "ahead" && merge == candidate.pin, error))
-      case http_get(transport, upstream <> "/contents/" <> assigned_path(candidate) <> "?ref=" <> main) {
-        Ok(#(404, _, True)) -> Ok(Nil)
-        _ -> Error(error)
-      }
+      absent_assigned_file(transport, candidate, main, error)
     }
+  }
+}
+
+fn absent_assigned_file(transport, candidate, main, error) {
+  case http_get(transport, upstream <> "/contents/" <> assigned_path(candidate) <> "?ref=" <> main) {
+    Ok(#(404, _, True)) -> Ok(Nil)
+    _ -> Error(error)
   }
 }
 

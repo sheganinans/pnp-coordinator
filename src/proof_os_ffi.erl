@@ -1,6 +1,7 @@
 -module(proof_os_ffi).
 -export([listen/2, request/2, intake_request/2, millis/0, monotonic_ms/0, sleep/1, args/0, env/1,
          mkdir_private/1, read/1, read_private/2, trim_json_space/1,
+         check_private_tree/1, mkdir_fresh_private/1, frozen_sha256/1,
          write/2, freeze/3, sha256/1]).
 -include_lib("kernel/include/file.hrl").
 
@@ -205,6 +206,57 @@ ensure_private_dir(Abs, Uid) ->
         Result -> Result
     end.
 
+%% Repair paths are canonical and must not pass through symlinks or
+%% directories where a different unprivileged UID could replace an entry.
+check_private_tree(Path) ->
+    Result = maybe
+        {ok, Uid} ?= effective_uid(),
+        ok ?= private_tree(Path, Uid)
+    end,
+    result(<<"private repair directory">>, Result).
+
+mkdir_fresh_private(Path) ->
+    Result = maybe
+        ok ?= canonical_repair_path(Path),
+        {ok, Uid} ?= effective_uid(),
+        ok ?= private_tree(filename:dirname(Path), Uid),
+        ok ?= file:make_dir(Path),
+        ok ?= file:change_mode(Path, 8#700),
+        ok ?= private_node(Path, Uid, 8#040000, 8#700)
+    end,
+    result(<<"fresh private repair directory">>, Result).
+
+private_tree(Path, Uid) ->
+    maybe
+        ok ?= canonical_repair_path(Path),
+        ok ?= trusted_ancestors(filename:dirname(Path), Uid),
+        ok ?= private_node(Path, Uid, 8#040000, 8#700)
+    end.
+
+canonical_repair_path(<<"/", Rest/binary>>) when byte_size(Rest) < 4095 ->
+    Valid = binary:match(Rest, [<<0>>, <<"\n">>]) =:= nomatch andalso
+        lists:all(fun(P) -> P =/= <<>> andalso P =/= <<".">> andalso P =/= <<"..">> end,
+                  binary:split(Rest, <<"/">>, [global])),
+    case Valid of true -> ok; false -> {error, invalid_path} end;
+canonical_repair_path(_) -> {error, invalid_path}.
+
+trusted_ancestors(<<"/">> = Root, Uid) ->
+    trusted_directory(Root, Uid);
+trusted_ancestors(Path, Uid) ->
+    maybe
+        ok ?= trusted_ancestors(filename:dirname(Path), Uid),
+        ok ?= trusted_directory(Path, Uid)
+    end.
+
+trusted_directory(Path, Uid) ->
+    case file:read_link_info(Path, ?INFO_OPTS) of
+        {ok, #file_info{type = directory, uid = Owner, mode = Mode}}
+          when (Owner =:= Uid orelse Owner =:= 0),
+               (Mode band 8#022 =:= 0 orelse Mode band 8#1000 =/= 0) -> ok;
+        {ok, _} -> {error, untrusted_ancestor};
+        {error, _} = Error -> Error
+    end.
+
 private_node(Path, Uid, Type, Perms) ->
     case file:read_link_info(Path, ?INFO_OPTS) of
         {ok, #file_info{uid = Uid, mode = Mode}}
@@ -275,10 +327,38 @@ read_private(Path, Limit) when Limit > 0, Limit =< ?FILE_LIMIT ->
     end,
     result(<<"read private transfer">>, Result).
 
+frozen_sha256(Path) ->
+    Result = maybe
+        ok ?= canonical_repair_path(Path),
+        {ok, Uid} ?= effective_uid(),
+        ok ?= private_tree(filename:dirname(Path), Uid),
+        {ok, Before} ?= private_regular(Path, Uid, 8#400),
+        {ok, File} ?= file:open(Path, [raw, read, binary]),
+        try
+            maybe
+                {ok, Opened} ?= file:read_file_info(File, [{time, posix}]),
+                true ?= same_entry(Before, Opened),
+                {ok, Bytes} ?= read_regular_bytes(File, Opened#file_info.size, ?CANDIDATE_LIMIT),
+                {ok, After} ?= private_regular(Path, Uid, 8#400),
+                true ?= same_entry(Opened, After),
+                {ok, sha256(Bytes)}
+            else
+                false -> {error, file_changed};
+                {error, _} = Error -> Error
+            end
+        after
+            file:close(File)
+        end
+    end,
+    result(<<"read frozen repair candidate">>, Result).
+
 private_regular(Path, Uid) ->
+    private_regular(Path, Uid, 8#600).
+
+private_regular(Path, Uid, Perms) ->
     case file:read_link_info(Path, ?INFO_OPTS) of
         {ok, #file_info{type = regular, uid = Uid, mode = Mode} = Info}
-          when Mode band 8#7777 =:= 8#600 -> {ok, Info};
+          when Mode band 8#7777 =:= Perms -> {ok, Info};
         {ok, _} -> {error, not_owner_private};
         {error, _} = Error -> Error
     end.
@@ -296,15 +376,21 @@ read_trusted_file(File) ->
         {error, _} = Error -> Error
     end.
 
-read_regular(File, Size, Limit) when Size =< Limit ->
+read_regular(File, Size, Limit) ->
+    maybe
+        {ok, Data} ?= read_regular_bytes(File, Size, Limit),
+        utf8(Data)
+    end.
+
+read_regular_bytes(File, Size, Limit) when Size =< Limit ->
     case file:read(File, Size + 1) of
         eof when Size =:= 0 -> {ok, <<>>};
-        {ok, Data} when byte_size(Data) =:= Size -> utf8(Data);
+        {ok, Data} when byte_size(Data) =:= Size -> {ok, Data};
         eof -> {error, file_changed};
         {ok, _} -> {error, file_changed};
         {error, _} = Error -> Error
     end;
-read_regular(_, _, _) -> {error, file_too_large}.
+read_regular_bytes(_, _, _) -> {error, file_too_large}.
 
 write(Path, Data) when byte_size(Data) =< ?FILE_LIMIT ->
     Result = maybe
