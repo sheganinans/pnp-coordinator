@@ -50,6 +50,7 @@ EC2 `pnp-live` is the current sole owner. Use the [resume checklist](../README.m
 - **Optional evidence:** Use the [Frontier archive](../README.md#frontier-knowledge) on demand. Archive hits are not acceptance, lease authority or a dispatch prerequisite. `frontier_grant` is only for the isolated analyst; never mount it on leads or specialists.
 - **Passive data:** [Frontier, our desk journal, and the public board](../README.md#passive-collection) are separate data feeds. Collect and retain only; do not dispatch agents, generate summaries, or use passive observations to drive intake or proof work. Own-PR feedback is a separate operational path.
 - **Upstream policy:** Check material changes against the authoritative version, decide their effect and record the decision in the [policy inbox](../README.md#upstream-policy-review). Advisory PRs and frontend changes alone cannot change desk or checker policy.
+- **PR-velocity review:** Evaluate each observed upstream change on correctness and accepted proof PRs per hour. Record the exact source, correctness and authority effects, affected stage, expected velocity effect and evidence or a bounded check, including no-action decisions. Follow the [throughput contract](../README.md#measuring-throughput); never trade away proof quality or operational gates to raise counts.
 
 ## Publishing proof branches
 

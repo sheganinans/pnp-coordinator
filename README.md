@@ -438,6 +438,10 @@ Run one independent service `pnp-upstream-policy`: `exec python3 -u upstream_pol
 
 Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-action|adopted|escalated 'reason'`; `inbox --all` includes reviewed versions. Review admissions/leases, proof/checker, and publication/credit changes against the owning source. A baseline, heuristic triage label, alert, or review record never changes code, credentials, or authority. Resolve consequential differences before affected work; do not silently relax the coordinator's policy. If the watcher is stopped, `scan` takes a one-shot sample under the same lock.
 
+Evaluate every observed upstream change on **correctness and accepted proof PRs per hour**. In the policy disposition, or in the review record for a public upstream announcement or reusable proof result, cite the exact version or permalink. State what changes in proof validity, checker parity, authorization or attribution, then name the affected stage (intake, proof search, check, publication, repair, or merge), expected velocity effect (improves, neutral, degrades, or unknown), and evidence or the smallest bounded comparison. Record neutral and unknown effects even when no action is needed; group related changes without losing their sources.
+
+Use [the throughput measurement contract](#measuring-throughput): compare similar work and separate unique confirmed submissions, exact accepted merges, and stage latency. Distinguish observations from hypotheses. Apply mandatory upstream rules; adopt optional changes only when evidence supports faster accepted proof work or removes a verified blocker. Correctness, authority, and the existing lease and publication gates are not tradeoffs for speed.
+
 ## Local maintenance
 
 ### Coordinator Python navigation
