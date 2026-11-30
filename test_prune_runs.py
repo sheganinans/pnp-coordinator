@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import desk
 import lifecycle
@@ -126,6 +127,31 @@ class PruneRuns(unittest.TestCase):
                 self.assertEqual((tree / proof).read_bytes(), source)
                 if name == 'done':
                     self.assertEqual(prune_runs._git(tree, 'show', f'HEAD:{donor}').stdout, b'accepted donor\n')
+
+
+    def test_worker_compaction_keeps_modified_tracked_untracked_and_ignored_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp).resolve()
+            git = prune_runs._git
+            git(tree, 'init', '-q', '--template=').check_returncode()
+            outside = tree / 'lean/PEqualNP/Outside'
+            outside.mkdir(parents=True)
+            (tree / '.gitignore').write_text('*.private\n')
+            (outside / 'donor.lean').write_text('accepted donor\n')
+            (outside / 'changed.lean').write_text('accepted original\n')
+            git(tree, 'add', '.').check_returncode()
+            git(tree, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                'commit', '-qm', 'accepted').check_returncode()
+            (outside / 'changed.lean').write_text('local modification\n')
+            (outside / 'proof.lean').write_text('untracked proof\n')
+            (outside / 'cache.private').write_text('ignored evidence\n')
+            with patch.object(prune_runs.prune_worker, 'MIN_DIRECTORY_BYTES', 0):
+                self.assertTrue(prune_runs.prune_worker.compact(tree, git=git, apply=True))
+            self.assertFalse((outside / 'donor.lean').exists())
+            self.assertEqual((outside / 'changed.lean').read_text(), 'local modification\n')
+            self.assertEqual((outside / 'proof.lean').read_text(), 'untracked proof\n')
+            self.assertEqual((outside / 'cache.private').read_text(), 'ignored evidence\n')
+            self.assertEqual(git(tree, 'show', 'HEAD:lean/PEqualNP/Outside/donor.lean').stdout, b'accepted donor\n')
 
 
 if __name__ == '__main__':

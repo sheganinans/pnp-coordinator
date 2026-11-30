@@ -8,6 +8,7 @@ import time
 
 import desk
 import prune_checker
+import prune_worker
 
 
 RETENTION = 3600
@@ -98,16 +99,22 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
                     or trees.get(tree) != pin or not tree.is_dir()
                     or not (run / 'work.md').is_file() or not (run / 'brief.md').is_file()
                     or _git(base, 'merge-base', '--is-ancestor', pin, 'refs/remotes/upstream/main').returncode
-                    or not _clean(tree) or _in_use(run)):
+                    or _in_use(run)):
                 continue
-            if apply:
-                # Do not force removal. Git's final cleanliness check protects new untracked work.
-                result = _git(base, 'worktree', 'remove', '--', tree)
-                if result.returncode:
-                    print(f'prune retained {run.name}: Git refused removal', flush=True)
-                    continue
+            if _clean(tree):
+                if apply:
+                    # Do not force removal: Git protects newly written local files.
+                    result = _git(base, 'worktree', 'remove', '--', tree)
+                    if result.returncode:
+                        print(f'prune retained {run.name}: Git refused removal', flush=True)
+                        continue
+                action = 'removed' if apply else 'eligible'
+            elif prune_worker.compact(tree, git=_git, apply=apply):
+                action = 'worker compacted' if apply else 'worker eligible'
+            else:
+                continue
             count += 1
-            print(f'prune {"removed" if apply else "eligible"} {run.name} {pin}', flush=True)
+            print(f'prune {action} {run.name} {pin}', flush=True)
             if count >= limit:
                 break
         return count
