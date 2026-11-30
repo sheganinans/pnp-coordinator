@@ -4,6 +4,8 @@ A standalone headless Gleam application for proof work and durable agent messagi
 
 Replay and managed proof nodes do not call the desk, push branches, or open PRs. The separate [native desk owner](#native-ordinary-desk-owner) can do so only under its own authority. A local kernel verdict is not upstream acceptance. Never point the runtime at the outgoing coordinator's live state.
 
+Use the [shared glossary](GLOSSARY.md) to report worker readiness, desk settlement, and checker evidence as distinct facts.
+
 ## Why this split
 
 The historical sample covered 240 closed Sol leads and 77 descendants: 87% of tool calls were generic shell or file tools; 238 of 240 leads used `git show` or `git grep`. Delegation occurred in 33 of 240 leads, but in 28 of the 60 submitted leads. Keep the pinned Git/Lean/solver workspace and exact checker; make delegation cheap without filling an inference slot for every waiting agent. The Omp transcript, pane, and wakeup scripts are not sources of grant or agent state here.
