@@ -12,6 +12,7 @@ import time
 
 import desk
 import value_grant
+from brief import receipt_mode
 
 
 MAX_SOURCE = 512 * 1024
@@ -380,10 +381,11 @@ def _candidate_row(work, db, cap_hash, filename, digest, now):
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
     gap = receipt["gap"]
-    desk.require(gap.get("kind", "check") in ("check", "refute", "value") and not gap.get("shard_spec")
+    kind = receipt_mode(gap)
+    desk.require(kind in ("check", "refute", "value") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
                  "candidate submission requires a non-search check, refute or value grant")
-    value = gap.get("kind") == "value"
+    value = kind == "value"
     if value:
         value_grant.instantiate(gap, filename)
     accepted = row["source_sha"] == digest and row["phase"] != "release"

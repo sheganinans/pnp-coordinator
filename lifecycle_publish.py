@@ -18,7 +18,7 @@ import unicodedata
 
 import desk
 import value_grant
-from brief import only_core_imports, receipt_fields
+from brief import only_core_imports, receipt_fields, receipt_mode
 from desk import uuid_ok
 from verdict import REPO
 
@@ -116,7 +116,7 @@ def _gap(job):
             raw = {key: original[key] for key in value_grant.FIELDS}
             return value_grant.instantiate(raw, job.get('value_filename'))
         data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
-        data['kind'] = original.get('kind', 'check')
+        data['kind'] = receipt_mode(original)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PublishError('invalid frozen publication receipt') from None
     path = 'lean/PEqualNP/Outside/' + gap.replace('-', '_') + '.lean'

@@ -83,6 +83,12 @@ def fence(text, language=""):
     return ticks + language + "\n" + text + ("" if text.endswith("\n") else "\n") + ticks
 
 
+def receipt_mode(gap):
+    """Translate the desk's ordinary receipt label, not lease terms or theorem polarity."""
+    kind = gap.get("kind", "check")
+    return "check" if kind == "prove" else kind
+
+
 def receipt_fields(path, *, value_filename=None):
     return _receipt_fields(json.loads(path.read_bytes()), value_filename=value_filename)
 
@@ -117,9 +123,11 @@ def _receipt_fields(receipt, *, value_filename=None):
         raise BriefError("posted module and canonical filename do not agree")
     if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
         raise BriefError("gap ID does not match its theorem")
-    kind = gap.get("kind", "check")
+    kind = receipt_mode(gap)
     if kind not in ("check", "refute"):
         raise BriefError("unrecognized checker mode")
+    if gap.get("kind") == "prove":
+        gap = {**gap, "kind": kind}
     shard, count = receipt.get("shard"), receipt.get("shards")
     if shard is not None or count is not None or gap.get("shard_spec"):
         if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):

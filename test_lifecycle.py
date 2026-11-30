@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
+import brief
 import desk
 import lifecycle
 from lifecycle_runner import Runner, publisher
@@ -140,6 +141,23 @@ class Lifecycle(unittest.TestCase):
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
         return runner, calls, lease, cap
+
+    def test_prove_receipt_checks_the_recorded_statement_through_publication(self):
+        _, raw, run, cap = self.issue(kind="prove")
+        posted, _ = brief._receipt_fields(json.loads(raw))
+        self.assertEqual((posted["kind"], posted["statement"]), ("check", "True"))
+        self.write_candidate(run)
+        self.assertEqual(self.submit(cap)["phase"], "queued")
+        job = self.job()
+        ready = {
+            "ready_at": "2026-11-26T01:02:03+00:00", "base": BASE, "verifier": BASE,
+            "gap": GAP, "mode": "check", "path": posted["file"],
+            "git_blob": sha1(b"blob %d\0" % len(SOURCE) + SOURCE).hexdigest(),
+            "statement_sha256": sha256(b"True").hexdigest(),
+        }
+        publisher._ready(job, ready)
+        with self.assertRaises(publisher.PublishError):
+            publisher._ready(job, {**ready, "mode": "refute"})
 
     def test_value_candidate_freezes_name_with_bytes_and_binds_readiness(self):
         _, _, run, cap = self.issue(kind="value")
