@@ -1,3 +1,5 @@
+from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -73,6 +75,57 @@ class PruneRuns(unittest.TestCase):
             finally:
                 process.terminate()
                 process.wait(timeout=5)
+
+
+    def test_disposed_checker_tree_drops_only_materialized_accepted_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            now = 20_000
+            donor = 'lean/PEqualNP/Outside/L_meta_donor.lean'
+            proof = 'lean/PEqualNP/Outside/V_meta_1__k3.lean'
+            source = b'theorem witness : True := trivial\n'
+            with desk.writer(work) as db, db:
+                db.execute(lifecycle.SCHEMA)
+                for name, phase, closed, pending in (('done', 'submitted', 'submitted', False),
+                                                     ('active', 'pr_wait', None, False),
+                                                     ('fenced', 'submitted', 'submitted', True)):
+                    stage = work / 'verify/lifecycle' / name / '1'
+                    tree = stage / 'attempt.fixture/tree'
+                    tree.mkdir(parents=True)
+                    stage.chmod(0o700)
+                    (tree / donor).parent.mkdir(parents=True)
+                    (tree / donor).write_text('accepted donor\n')
+                    for command in (('init', '-q', '--template='), ('add', donor),
+                                    ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                                     'commit', '-qm', 'accepted')):
+                        prune_runs._git(tree, *command).check_returncode()
+                    pin = prune_runs._git(tree, 'rev-parse', 'HEAD').stdout.decode().strip()
+                    (tree / proof).write_bytes(source)
+                    ready = dict(path=proof, base=pin)
+                    evidence = json.dumps(dict(attempt='attempt.fixture', ready=ready))
+                    (stage / 'publisher-ready.json').write_text(evidence)
+                    db.execute('INSERT INTO lease(id,gap,receipt,expiry,closed) VALUES(?,?,?,?,?)',
+                               (name, name, b'{}', now + 1000, closed))
+                    db.execute('''INSERT INTO lead_job(lease,cap_hash,run,base,phase,revision,ready,
+                                  commit_sha,source_sha,pr) VALUES(?,?,?,?,?,1,?,?,?,1)''',
+                               (name, name.encode(), str(work/'runs'/name), pin, phase,
+                                json.dumps(ready), '1' * 40, sha256(source).hexdigest()))
+                    db.execute("""INSERT INTO request(id,action,gap,lease,sent,floor,received,outcome)
+                                  VALUES(?,'release',?,?,?,?,?,?)""",
+                               (name, name, name, 100, 0, 101, 'released'))
+                    if pending:
+                        db.execute("""INSERT INTO request(id,action,gap,lease,sent,floor)
+                                      VALUES('unresolved','beat',?,?,102,0)""", (name, name))
+                self.assertEqual(prune_runs.prune_checker.sweep(
+                    work, db, now - prune_runs.RETENTION, apply=True, limit=4,
+                    git=prune_runs._git, in_use=lambda _: False), 1)
+            for name in ('done', 'active', 'fenced'):
+                stage = work / 'verify/lifecycle' / name / '1'
+                tree = stage / 'attempt.fixture/tree'
+                self.assertEqual((tree / donor).exists(), name != 'done')
+                self.assertEqual((tree / proof).read_bytes(), source)
+                if name == 'done':
+                    self.assertEqual(prune_runs._git(tree, 'show', f'HEAD:{donor}').stdout, b'accepted donor\n')
 
 
 if __name__ == '__main__':

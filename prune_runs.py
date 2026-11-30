@@ -7,6 +7,7 @@ import subprocess
 import time
 
 import desk
+import prune_checker
 
 
 RETENTION = 3600
@@ -14,10 +15,10 @@ INTERVAL = 300
 BATCH = 24
 
 
-def _git(directory, *args):
+def _git(directory, *args, data=None):
     env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
     return subprocess.run(['git', '-c', 'core.preloadIndex=false', '-C', directory, *args],
-                          env=env, capture_output=True, timeout=40)
+                          env=env, capture_output=True, input=data, timeout=40)
 
 
 def _terminal_runs(work, now):
@@ -83,10 +84,14 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
     if not (work / 'desk/state.sqlite3').is_file():
         return 0
     base = work / 'proofs'
+    stamp = time.time() if now is None else now
     with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
+        with desk._journal(work / 'desk') as db:
+            if desk._has_lead_jobs(db):
+                prune_checker.sweep(work, db, stamp - RETENTION, apply=apply, limit=limit, git=_git, in_use=_in_use)
         trees = _registered(base)
         count = 0
-        for row in _terminal_runs(work, time.time() if now is None else now):
+        for row in _terminal_runs(work, stamp):
             run, pin = Path(row['run']), row['base']
             tree = run / 'tree'
             if (run.parent != work / 'runs' or run.resolve() != run or tree.resolve() != tree
