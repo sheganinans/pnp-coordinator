@@ -543,13 +543,19 @@ class PreparedWorkspace(unittest.TestCase):
         return self.git('rev-parse', 'HEAD').decode().strip()
 
     def test_sparse_workspace_preserves_pin_and_candidate_and_full_imports_keep_sources(self):
+        module = 'lean/PEqualNP/Library/LRAT/LinkN2.lean'
+        source = self.base / module
+        source.parent.mkdir(parents=True)
+        source.write_text('import PEqualNP.Defs.Core\n')
         first = self.commit_example('2 = 2')
         sparse, full = self.root / 'sparse', self.root / 'full'
-        grant = {'file': self.candidate, 'imports': ['PEqualNP.Defs.Core']}
+        grant = {'file': self.candidate, 'imports': ['PEqualNP.Defs.Core', 'PEqualNP.Library.LRAT.LinkN2']}
         prepare_grant._checkout(self.base, sparse, first, grant, lambda: 10)
-        prepare_grant._checkout(self.base, full, first, {**grant, 'imports': ['PEqualNP.Outside.L_meta_31']},
+        prepare_grant._checkout(self.base, full, first,
+                                {**grant, 'imports': [*grant['imports'], 'PEqualNP.Outside.L_meta_31']},
                                 lambda: 10)
         self.assertFalse((sparse / self.example).exists())
+        self.assertEqual((sparse / module).read_bytes(), source.read_bytes())
         self.assertTrue((sparse / 'lean/lean-toolchain').is_file())
         self.assertEqual(self.git('show', f'{first}:{self.example}', tree=sparse),
                          (full / self.example).read_bytes())

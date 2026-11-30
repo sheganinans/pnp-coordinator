@@ -159,8 +159,9 @@ def _receipt_fields(receipt, *, value_filename=None):
 
 def only_core_imports(imports):
     """Outside files are not needed in the working tree for these imports."""
-    return all(name in ("Mathlib", "PEqualNP.Defs") or name.startswith(("Mathlib.", "PEqualNP.Defs."))
-               for name in imports)
+    # LinkN2 is a base-library module; the upstream guard refuses base -> Outside imports.
+    return all(name in ("Mathlib", "PEqualNP.Defs", "PEqualNP.Library.LRAT.LinkN2")
+               or name.startswith(("Mathlib.", "PEqualNP.Defs.")) for name in imports)
 
 
 @dataclass
