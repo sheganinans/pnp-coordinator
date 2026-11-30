@@ -776,8 +776,14 @@ fn tool(a: store.Agent) -> decode.Decoder(Result(Plan, String)) {
     }
     "await", _, _ -> decode.success(Ok(Local(store.Park)))
     "submit", _, "lead" -> text_tool(100, fn(file) { Ok(Run(Freeze(file))) })
-    "finish", _, "lead" ->
-      local_text(fn(text) { store.Done("Resolution requested: " <> text) })
+    "finish", _, "lead" -> {
+      text_tool(8000, fn(text) {
+        case store.ordinary_lead(a) && !store.valid_ordinary_finish(text) {
+          True -> Error("finish.arg must be exactly one allowed desk reason; keep evidence separately")
+          False -> Ok(Local(store.Done("Resolution requested: " <> text)))
+        }
+      })
+    }
     "finish", _, "research_lead" ->
       text_tool(8000, fn(report) { Ok(ResearchClose(a.id, report)) })
     "reload_loop", _, "persistent" ->
@@ -931,7 +937,12 @@ fn instruction(agent: store.Agent) -> String {
     "lead" ->
       messages
       <> tools
-      <> "You own this exact grant. Start with the nearest applicable accepted proof and test the first changed premise cheaply. Delegate a bounded question only if the answer could change your route. Submit (exact candidate basename in arg) to freeze and verify; do not delay a complete candidate for advisory review. A local check is not upstream acceptance. When no concrete route remains, finish (reason and evidence in arg) to request closure promptly. Retain the closest witness, search bounds, what was ruled out, and a replay reference and next discriminating check if already known. An inconclusive search or near miss is not a verdict. On a reoffer, do not retry the same search unchanged."
+      <> "You own this exact grant. Start with the nearest applicable accepted proof and test the first changed premise cheaply. Delegate a bounded question only if the answer could change your route. Submit (exact candidate basename in arg) to freeze and verify; do not delay a complete candidate for advisory review. A local check is not upstream acceptance. "
+      <> case store.ordinary_lead(agent) {
+        True -> "When no concrete route remains, finish promptly with exactly one listed desk reason in arg, for example missing_lemma. Do not add any other text. Keep evidence already obtained in a separate scratch note or a message to a known persistent peer; do not delay finish to gather more. "
+        False -> "When no concrete route remains, finish (short reason and evidence in arg) to request closure promptly. "
+      }
+      <> "Retain the closest witness, search bounds, what was ruled out, and a replay reference and next discriminating check if already known. An inconclusive search or near miss is not a verdict. On a reoffer, do not retry the same search unchanged."
     "research_lead" -> {
       let guidance = case timer_peer(agent) {
         True -> "You are a temporary peer launched for one bounded job by a timer or rule. Use peers and temporary_peers to find other peers, and send advisory messages directly. The persistent owner owns the trigger, not your decisions. Complete your assigned task and finish. "

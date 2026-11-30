@@ -64,7 +64,7 @@ def write_private(file, content):
     return str(file)
 
 
-def run(root, legacy=False, cadence=False):
+def run(root, legacy=False, cadence=False, closeout=False):
     ca, ca_key = root / "ca.pem", root / "ca.key"
     cert, key, request = root / "tls.pem", root / "tls.key", root / "tls.csr"
     extensions = root / "tls.extensions"
@@ -271,6 +271,45 @@ def run(root, legacy=False, cadence=False):
         time.sleep(1.2)
         assert not calls
         assert cli("desk-owner", owner, "arm")["armed"]
+        if closeout:
+            wait_for(lambda: phases().get(scope(1)) == "open")
+            cli("desk-owner", owner, "pause")
+            stop(desk)  # Read the exact worker disposition before it can be released.
+            address = cli("handoff", router, "status")["generations"][0]
+            with sqlite3.connect(node / "runtime.sqlite3") as db:
+                lead, = db.execute("SELECT id FROM agents WHERE scope=? AND role='lead'", (scope(1),)).fetchone()
+                unrelated_lead, = db.execute("SELECT id FROM agents WHERE scope='unrelated' AND role='lead'").fetchone()
+            with sqlite3.connect(router / "handoff.sqlite3") as db:
+                fingerprint, = db.execute(
+                    "SELECT admission_sha256 FROM handoff_grants WHERE grant=?", (scope(1),)).fetchone()
+            progress = write_private(root / "progress.json", json.dumps({
+                "command": "intake_progress", "scope": scope(1), "admission_sha256": fingerprint,
+                "generation": address["generation"], "identity": address["identity"],
+            }))
+
+            def act(label, agent, step, succeeds=True):
+                path = write_private(root / f"{label}.json",
+                                     json.dumps({"command": "act", "target": agent, "step": step}))
+                return cli("rpc", node, path, succeeds=succeeds)
+
+            cli("persistent", node, "fixture_evidence", "Retain the fixture evidence.")
+            evidence = "First premise failed on the checked width bound."
+            act("evidence", lead, {"action": "send", "target": "persistent:fixture_evidence", "text": evidence})
+            wait_for(lambda: any(row["sender"] == lead and row["body"] == evidence
+                                 for row in cli("inbox", node, "persistent:fixture_evidence")))
+            refusal = act("free-text", lead, {"action": "finish", "arg": f"missing_lemma: {evidence}"}, succeeds=False)
+            assert "must be exactly one allowed desk reason" in refusal
+            assert cli("rpc", node, progress) == {"state": "working"}
+            act("literal-reason", lead, {"action": "finish", "arg": "missing_lemma"})
+            assert wait_for(lambda: value if (value := cli("rpc", node, progress))["state"] == "finished" else None) == {
+                "state": "finished", "reason": "missing_lemma",
+            }
+            act("manual-closure", unrelated_lead, {"action": "finish", "arg": "manual free-text closeout"})
+            wait_for(lambda: any(row["body"] == "Resolution requested: manual free-text closeout"
+                                 for row in cli("inbox", node, str(unrelated_lead))))
+            assert [method for method, _, _ in calls] == ["take"]
+            print("PASS: separately retained evidence, malformed ordinary finish refused, exact finished/reason, manual closeout unchanged; no release or provider")
+            return
         if cadence:
             wait_for(lambda: len(calls) >= 3, 55)
             wait_for(lambda: status()["intake_at"] > time.time_ns() // 1_000_000 + 1_700_000)
@@ -326,4 +365,4 @@ def run(root, legacy=False, cadence=False):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="gleam-intake-") as tmp:
         run(Path(tmp), legacy=sys.argv[1:] == ["--legacy-fences"],
-            cadence=sys.argv[1:] == ["--poll-cadence"])
+            cadence=sys.argv[1:] == ["--poll-cadence"], closeout=sys.argv[1:] == ["--closeout"])

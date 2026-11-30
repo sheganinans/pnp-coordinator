@@ -509,13 +509,27 @@ pub fn lead_finish(db: Db, scope: String, lead: Int) -> Option(String) {
     decode.field(0, decode.optional(decode.string), decode.success),
   )
   case bodies {
-    [Some("Resolution requested: " <> reason)] -> case reason {
-      "hypothesis_too_weak" | "missing_lemma" | "statement_seems_false"
-      | "does_not_elaborate" | "out_of_time" | "other" -> Some(reason)
-      _ -> None
+    [Some("Resolution requested: " <> reason)] -> case valid_ordinary_finish(reason) {
+      True -> Some(reason)
+      False -> None
     }
     _ -> None
   }
+}
+
+@internal
+pub fn valid_ordinary_finish(reason: String) -> Bool {
+  case reason {
+    "hypothesis_too_weak" | "missing_lemma" | "statement_seems_false"
+    | "does_not_elaborate" | "out_of_time" | "other" -> True
+    _ -> False
+  }
+}
+
+@internal
+pub fn ordinary_lead(agent: Agent) -> Bool {
+  agent.role == "lead" && agent.parent == 0 && string.starts_with(agent.scope, "lease-")
+    && generation.valid_fingerprint(string.drop_start(agent.scope, 6))
 }
 
 fn event(db, scope, id, kind, detail) {
