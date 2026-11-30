@@ -340,6 +340,19 @@ The five slots belong to the sole desk owner, not to individual worker generatio
 | Worker ABI, startup configuration, host capabilities, or policy meant only for fresh grants | [Spill to a new managed generation](#spill-new-intake-into-a-new-version). Never load a BEAM from `main` solely because it is current in Git. |
 | Capacity, lease servicing, intake pacing, STOP, or proof publication | Update the [native desk owner](#native-ordinary-desk-owner) under its separate single-owner rollout. A worker reload or spillover does not change these contracts. |
 
+For a new EC2 generation, Proof Ops stages the reviewed boot file and identifies the exact generation, unit, working directory, and state path. From the **host owner's machine**, prepare its scratch with the existing host-key-pinned root SSH alias:
+
+```sh
+python3 tools/prepare-generation-scratch.py \
+  --ssh-config "$OWNER_SSH_CONFIG" --generation "$GENERATION" --unit "$UNIT" \
+  --cwd "$WORKING_DIRECTORY" --state "$WORKER_STATE" \
+  --boot "$BOOT_CONFIG" --boot-sha256 "$REVIEWED_BOOT_SHA256"
+```
+
+The command uses `pnp-ec2-admin` only to provision one fresh `ace:ace` mode-`0700` direct child of the approved scratch mount. The leaf name must equal the generation. It checks the reviewed boot bytes and the actual loop backing image, then returns a JSON receipt bound to the exact launch inputs. `--check` runs the same preflight without creating anything. Exact retries verify the root-only binding without writing, even after the worker has used the directory. An unbound existing leaf, interrupted preparation, different launch binding, symlink, or wrong mount is a refusal, not a repair. Existing manually provisioned roots stay valid for their current generations; this command never adopts them.
+
+Use the receipt to check the staged boot digest, unit, working directory, and state before launch. Provisioning never installs or starts a service, enables boot, enrolls a generation, or moves intake. Keep the owner SSH identity out of the EC2 worker, desk owner, and proof sandboxes.
+
 For a worker-only spillover:
 
 1. Build an immutable shipment in a separate worktree. Start the new generation with its own private state and bounded scratch and the existing registry. Enroll it without making it active. Qualify the approved provider and trusted verifier for the exact proof pin already bound by the desk owner; a registered generation alone is not proof-ready. Install its boot service before relying on it for live work.
