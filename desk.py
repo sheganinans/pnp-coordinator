@@ -217,6 +217,12 @@ CREATE TABLE IF NOT EXISTS gleam_handoff (
     ended REAL, CHECK(lease IS NULL OR request IS NOT NULL),
     CHECK(request IS NULL OR first_request IS NOT NULL),
     CHECK(ended IS NULL OR lease IS NOT NULL));
+-- The Gleam adapter writes only pacing timestamps, never Omp request outcomes.
+CREATE TABLE IF NOT EXISTS gleam_desk_turn (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    serial INTEGER NOT NULL CHECK(serial>0),
+    at_ms INTEGER NOT NULL CHECK(at_ms>0),
+    completed INTEGER NOT NULL CHECK(completed IN (0,1)));
 """ + _STOP_TABLE + ";" + heartbeat.SCHEMA
 
 
@@ -503,7 +509,34 @@ def _arm(work, refreshed):
 
 def _turn_at(db, authority_floor):
     row = db.execute("SELECT coalesce(received,sent) FROM request ORDER BY rowid DESC LIMIT 1").fetchone()
-    return max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
+    floor = max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='gleam_desk_turn'").fetchone():
+        gleam = db.execute("SELECT at_ms FROM gleam_desk_turn WHERE singleton=1").fetchone()
+        if gleam is not None:
+            floor = max(floor, (gleam[0] + SPACING * 1000) / 1000)
+    return floor
+
+
+def _reserve_gleam_desk_turn(db, action, authority_floor, now):
+    """Reference adapter: caller holds the common desk flock through the wire call."""
+    require(action in ("beat", "release"), "Gleam desk pacing permits only beat and release")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if action == "beat":
+            floor = _turn_at(db, authority_floor)
+            require(now >= floor, f"retry floor: wait {math.ceil(floor - now)} seconds")
+        return db.execute("""INSERT INTO gleam_desk_turn VALUES(1,1,?,0)
+            ON CONFLICT(singleton) DO UPDATE SET serial=serial+1,at_ms=max(at_ms,excluded.at_ms),completed=0
+            RETURNING serial""", (math.ceil(now * 1000),)).fetchone()[0]
+
+
+def _complete_gleam_desk_turn(db, serial, now):
+    """Advance pacing after the host has observed its exact child exit, not a desk outcome."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        changed = db.execute("""UPDATE gleam_desk_turn SET at_ms=max(at_ms,?),completed=1
+            WHERE singleton=1 AND serial=? AND completed=0""", (math.ceil(now * 1000), serial)).rowcount
+        require(changed == 1, "Gleam desk pacing completion does not match its reservation")
 
 
 def _poll_delay(body, *, named_empty=False):

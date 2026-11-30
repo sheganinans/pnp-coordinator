@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
+import fcntl
 from hashlib import sha256
 import io
 import json
@@ -11,11 +12,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
 import desk
+import gleam_desk_turn
 
 
 REGISTRY_ID = "ab" * 16
@@ -1588,6 +1591,98 @@ class DeskCommands(unittest.TestCase):
             body["expires_at"] = lease["expires_at"]
         return desk.Reply(status, None, json.dumps(body | fields).encode(),
                           date=formatdate(self.now + freshness, usegmt=True), cache_control=cache_control)
+
+    def gleam_turn(self, lock, *args, code=0):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            actual = gleam_desk_turn.main(["--lock-fd", str(lock.fileno()), *args],
+                                         work=self.work, clock=lambda: self.now)
+        self.assertEqual(actual, code, err.getvalue())
+        return out.getvalue().strip()
+
+    def test_gleam_pacing_is_two_way_and_release_bypasses_but_advances_it(self):
+        gap = self.acquire(1)
+        lease = receipt(1)["lease"]
+        with (self.work / "desk/lock").open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.gleam_turn(lock, "reserve", "beat", code=2)
+            self.now += 5
+            serial = self.gleam_turn(lock, "reserve", "beat")
+            self.now += 2.125
+            self.gleam_turn(lock, "complete", serial)
+        self.now += 4
+        self.cmd("beat", gap, code=2)
+        self.now += 1
+        self.cmd("beat", gap, response=reply({"lease": lease}))
+
+        with (self.work / "desk/lock").open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.gleam_turn(lock, "reserve", "beat", code=2)
+            release = self.gleam_turn(lock, "reserve", "release")
+            self.now += 1
+            self.gleam_turn(lock, "complete", release)
+        self.cmd("beat", gap, code=2)
+        self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}))
+        with (self.work / "desk/lock").open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.gleam_turn(lock, "reserve", "beat", code=2)
+            self.now += 5
+            self.gleam_turn(lock, "reserve", "beat")
+
+    def test_gleam_pacing_no_reply_does_not_resolve_or_replay_an_omp_beat(self):
+        first, other = self.acquire(1), self.acquire(2)
+        self.advance()
+        self.cmd("beat", first, code=2, response=TimeoutError())
+        pending, = self.status()["pending"]
+        with (self.work / "desk/lock").open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.gleam_turn(lock, "reserve", "beat", code=2)
+            self.now += 5
+            first_serial = self.gleam_turn(lock, "reserve", "beat")
+            release = self.gleam_turn(lock, "reserve", "release")
+            self.gleam_turn(lock, "complete", first_serial, code=2)
+            self.assertNotEqual(first_serial, release)
+            # No host completion: the durable reservation timestamp remains the floor.
+        self.cmd("beat", other, code=2)
+        self.now += 5
+        self.cmd("beat", first, code=2)
+        self.cmd("beat", other, response=reply({"lease": receipt(2)["lease"]}))
+        self.assertEqual(self.status()["pending"], [pending])
+
+    def test_gleam_pacing_helper_requires_the_locked_inherited_description(self):
+        self.acquire(1)
+        path = self.work / "desk/lock"
+        with path.open("rb+") as lock, path.open("rb+") as unlocked:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def reserve(handle):
+                return subprocess.run([sys.executable, "-B", str(Path(gleam_desk_turn.__file__)),
+                                       "--work", str(self.work), "--lock-fd", str(handle.fileno()),
+                                       "reserve", "release"], pass_fds=(handle.fileno(),),
+                                      capture_output=True, text=True, timeout=4)
+
+            self.assertEqual(reserve(unlocked).returncode, 2)
+            self.assertEqual(reserve(lock).stdout.strip(), "1")
+
+    def test_gleam_host_wrapper_never_runs_child_on_floor_refusal(self):
+        self.now = time.time() + 60
+        self.acquire(1)
+        marker = self.work / "child-marker"
+        code = "from pathlib import Path; import sys; Path(sys.argv[1]).touch(); sys.exit(17)"
+        wrapper = Path(desk.__file__).parent / "ops/gleam-desk-post.sh"
+        with (self.work / "desk/lock").open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def run(action):
+                return subprocess.run(["bash", str(wrapper), str(self.work), str(lock.fileno()), action,
+                                       "--", sys.executable, "-B", "-c", code, str(marker)],
+                                      pass_fds=(lock.fileno(),), capture_output=True, text=True, timeout=10)
+
+            # A fixture Omp request ahead of wall time keeps the floor closed.
+            self.assertEqual(run("beat").returncode, 2)
+            self.assertFalse(marker.exists())
+            self.assertEqual(run("release").returncode, 17)
+            self.assertTrue(marker.is_file())
 
     def test_gleam_arm_requires_authority_writer_lock_and_one_registry(self):
         self.gleam_state("unarmed")
