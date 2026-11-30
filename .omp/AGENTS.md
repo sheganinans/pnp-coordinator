@@ -10,6 +10,8 @@ Before changing coordinator code, fetch private `origin`, compare `origin/main` 
 
 Adopt existing native health, occupancy, publication, upstream Discussion and policy listeners; reconcile their durable unread records. Check exact state on alerts, never replay an uncertain desk or GitHub write, and retain the current release and state for reconciliation. Treat Discussions as evidence or guidance, not desk authority. Review every verified upstream project change for its effect on **accepted proof PRs per hour**: cite the pin, affected stage, expected effect, and the evidence or smallest check that would change the decision. Keep unrelated proof work moving.
 
+Use [the checked-in alert attachment commands](../README.md#attach-alerts-to-an-omp-session), including the one Project Lead mailbox waiter. If Omp stops sending notices, immediately catch up and replace only the affected reader. Do not restart live services or wait for approval to restore notification delivery.
+
 ## State and credentials
 
 | Storage root | Owner and retention |
