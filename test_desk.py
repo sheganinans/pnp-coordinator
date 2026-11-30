@@ -98,7 +98,7 @@ class RefuteRowObservation(unittest.TestCase):
         for output, error in ((body + b"\n200", None), (body + b"\n302", ValueError),
                               (b'{"gaps":[],"gaps":[' + json.dumps(self.row).encode() + b']}\n200', ValueError),
                               (b"x" * (desk.upstream.ROW_LIMIT + 20), ValueError),
-                              (subprocess.TimeoutExpired("curl with private details", 10), ValueError)):
+                              (subprocess.TimeoutExpired("curl with private details", 20), ValueError)):
             with (self.subTest(error=error, length=len(output) if isinstance(output, bytes) else None),
                   patch.object(desk.upstream.shutil, "which", return_value="/fixture/curl"),
                   patch.object(desk.upstream.subprocess, "Popen") as request):
@@ -118,6 +118,7 @@ class RefuteRowObservation(unittest.TestCase):
                 self.assertEqual(argv[1], "-q")
                 self.assertEqual(argv[-1], "https://pequalnp-desk.pequalnp.workers.dev/desk/row?gap=L-meta-1")
                 self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+                self.assertEqual(argv[argv.index("--max-time") + 1], "20")
                 self.assertEqual(argv[argv.index("--max-redirs") + 1], "0")
                 self.assertNotIn("--location", argv)
                 self.assertEqual(set(request.call_args.kwargs["env"]), {"PATH"})
