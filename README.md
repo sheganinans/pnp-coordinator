@@ -222,13 +222,17 @@ A lease counts toward five until the desk confirms release or loss. Record `fini
 
 ### One-shot Gleam slot handoff
 
-Use only from the existing Proof Ops console, after the successor's provider, checker, scratch quota, desk transport, and STOP handling are qualified on the target host. Deploy the reviewed scheduler change with the normal scheduler-only swap. Keep Main, the dispatch/lifecycle services, and their existing leads running. This feature never transfers a lease already visible to those consumers.
+Deploy dormant with the [scheduler-only swap](#ec2-worker-recovery): gate new admissions only and keep Main, dispatch, lifecycle, and all existing proof workers running. This feature never transfers a lease already visible to Omp. Do not arm before Proof Ops has verified one exact managed Gleam shipment, the pinned checker, the shared desk transport-turn contract, and a scoped native stop drill.
 
 `python3 desk.py arm-gleam-handoff REGISTRY_ID` reserves one ordinary admission for the selected Gleam registry; it does not send a desk request or arm normal intake. The scheduler may allocate the next eligible `prove` lease to Gleam in the same journal transaction that registers the grant. Hard, named, and non-`prove` grants are not transferred. A pending take remains bound to its exact request; reconcile it with authoritative evidence, never by guessing or age alone.
+
+Wait for a natural vacancy. Proof Ops adopts one follower on `pnp-ec2-desk.service` for `^gleam handoff (reserved|unresolved);`, reconciling the current redacted `gleam_handoff` status before following. The managed Gleam runtime is the sole renewer for the transferred generation; it never requests another lease. Proof Ops supervises fresh exact HTTPS readback and halts the scoped session on confirmed loss, expiry, or trusted upstream STOP. Do not begin without enough headroom and a tested operator stop path.
 
 The transferred lease counts against five but is never active for Omp dispatch, beats, releases, or publishing. Use `python3 desk.py export-gleam-handoff PRIVATE_PATH` in a separate mode-0700 owner directory and import the exported envelope into that exact registry. Export is idempotent; the envelope includes the private lease receipt. A lost export or import reply does not return ownership to Omp or authorize another handoff. Never post the envelope to tmux transcripts, mail, logs, or GitHub.
 
 After Gleam confirms the exact scope has stopped, `python3 desk.py close-gleam-handoff` frees the capacity reservation only on fresh, exact HTTPS readback with `live:false`. The original lease remains permanently fenced from Omp and the one-shot remains consumed. A timeout, a stale expiry, or missing evidence leaves the capacity reserved; do not edit the ledger or cancel the owner fence. Inspect the redacted `gleam_handoff` projection in `desk.py status`.
+
+`cancel-gleam-handoff` applies only before the first scheduled request binds. For rollback after binding, use `suspend-gleam-handoff` to prevent new bindings without pausing ordinary Omp admissions, changing a pending request, or dropping reserved capacity. Keep the fence-aware scheduler while a bound request or reservation remains. A code-only rollback to the old preimage is safe only with no bound request or reserved lease and a canceled, suspended, ended, or never-armed permit; never restore a ledger snapshot.
 
 ### Completed run cleanup
 

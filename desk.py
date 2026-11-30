@@ -212,8 +212,10 @@ CREATE TABLE IF NOT EXISTS intake_proof_request (
 CREATE TABLE IF NOT EXISTS gleam_handoff (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     transfer_id TEXT NOT NULL UNIQUE, registry_id TEXT NOT NULL,
-    request TEXT REFERENCES request(id), lease TEXT REFERENCES lease(id),
+    first_request TEXT REFERENCES request(id), request TEXT REFERENCES request(id), lease TEXT REFERENCES lease(id),
+    suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),
     ended REAL, CHECK(lease IS NULL OR request IS NOT NULL),
+    CHECK(request IS NULL OR first_request IS NOT NULL),
     CHECK(ended IS NULL OR lease IS NOT NULL));
 """ + _STOP_TABLE + ";" + heartbeat.SCHEMA
 
@@ -421,6 +423,8 @@ def _gleam_status(handoff):
         state = "ended"
     elif reserved:
         state = "reserved"
+    elif handoff["request"] is None and handoff["suspended"]:
+        state = "suspended"
     else:
         state = "pending" if handoff["request"] is not None else "armed"
     return {"state": state, "capacity_reserved": reserved}
@@ -435,6 +439,16 @@ def _arm_gleam_handoff(db, registry_id):
     require(_gleam_handoff(db) is None, "Gleam handoff is already armed or consumed")
     db.execute("INSERT INTO gleam_handoff(singleton,transfer_id,registry_id) VALUES(1,?,?)",
                (secrets.token_hex(16), registry_id))
+
+
+def _cancel_gleam_handoff(db):
+    removed = db.execute("DELETE FROM gleam_handoff WHERE singleton=1 AND first_request IS NULL").rowcount
+    require(removed == 1, "Gleam handoff is not armed and unsent; preserve its request or reservation")
+
+
+def _suspend_gleam_handoff(db):
+    changed = db.execute("UPDATE gleam_handoff SET suspended=1 WHERE singleton=1 AND ended IS NULL").rowcount
+    require(changed == 1, "no ongoing Gleam handoff to suspend")
 
 
 def _require_unreserved_gap(db, handoff, gap):
@@ -1109,7 +1123,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             intake_mode = "named" if gap is not None else "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
             if scheduled and intake_mode == "ordinary":
-                db.execute("UPDATE gleam_handoff SET request=? WHERE request IS NULL AND lease IS NULL", (rid,))
+                db.execute("UPDATE gleam_handoff SET first_request=coalesce(first_request,?),request=? "
+                           "WHERE request IS NULL AND lease IS NULL AND suspended=0", (rid, rid))
             if gap is not None:
                 db.execute("DELETE FROM intake_target WHERE gap=?", (gap,))
                 if proof_of:
@@ -1599,6 +1614,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
         hard_next = False
         reported = {}
         stop_reported = None
+        gleam_reported = None
         refresh_at = -math.inf
         refreshing = None
         while True:
@@ -1615,6 +1631,13 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                 print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
                 hard_next = False
             stop_reported = stopped
+            gleam_state = state["gleam_handoff"]["state"]
+            if gleam_state != gleam_reported:
+                if gleam_state == "pending":
+                    print("gleam handoff unresolved; preserve exact request, do not replay", flush=True)
+                elif gleam_state == "reserved":
+                    print("gleam handoff reserved; supervise private export and native readback", flush=True)
+                gleam_reported = gleam_state
             alerts = {}
             for lease in state["active"]:
                 gap, expiry = lease["gap"], lease["expiry"]
@@ -1760,6 +1783,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("arm-gleam-handoff", help="reserve one future ordinary scheduled proof for Gleam").add_argument(
         "registry_id", metavar="REGISTRY_ID")
+    sub.add_parser("cancel-gleam-handoff", help="cancel only before any scheduled request has bound the permit")
+    sub.add_parser("suspend-gleam-handoff", help="stop future bindings but retain any exact request and reserved slot")
     sub.add_parser("export-gleam-handoff", help="write or identically replay the private Gleam receipt").add_argument(
         "path", type=Path, metavar="PRIVATE_PATH")
     sub.add_parser("close-gleam-handoff", help="free only the Gleam slot after exact desk-confirmed end")
@@ -1907,6 +1932,16 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     with db:
                         _arm_gleam_handoff(db, args.registry_id)
                     code, message = 0, "Gleam handoff armed"
+                elif args.command == "cancel-gleam-handoff":
+                    authority(work)
+                    with db:
+                        _cancel_gleam_handoff(db)
+                    code, message = 0, "unsent Gleam handoff canceled"
+                elif args.command == "suspend-gleam-handoff":
+                    authority(work)
+                    with db:
+                        _suspend_gleam_handoff(db)
+                    code, message = 0, "Gleam future bindings suspended; existing fences unchanged"
                 elif args.command == "export-gleam-handoff":
                     authority(work)
                     _export_gleam_handoff(db, args.path)

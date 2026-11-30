@@ -1163,7 +1163,7 @@ class DeskCommands(unittest.TestCase):
         with desk.writer(self.work) as db, db:
             db.execute("UPDATE lease SET expiry=?,beat=? WHERE gap=?",
                        (start + 16 + desk.REQUEST_TIMEOUT, start, renewal))
-        params = {"handle": desk.HANDLE, "another": "1"}
+        params = {"handle": desk.HANDLE, "another": "1", "value": "1"}
         original_dispatch = desk.dispatch
 
         def dispatch(db, args, *rest, **kwargs):
@@ -1208,7 +1208,7 @@ class DeskCommands(unittest.TestCase):
         gap = self.acquire(1)
         self.advance()
         start = self.now
-        params = {"handle": desk.HANDLE, "another": "1"}
+        params = {"handle": desk.HANDLE, "another": "1", "value": "1"}
         original_dispatch = desk.dispatch
 
         def dispatch(db, args, *rest, **kwargs):
@@ -1569,12 +1569,15 @@ class DeskCommands(unittest.TestCase):
 
     def scheduled_ordinary(self, response, *, another=False):
         self.advance()
-        self.run_schedule(jumps=[], requests=[(self.now, "next", self.ordinary_params(another=another), response)])
+        return self.run_schedule(jumps=[], requests=[(self.now, "next", self.ordinary_params(another=another), response)])
 
     def transfer_gleam(self, data):
         self.arm_gleam()
         self.cmd("arm")
-        self.scheduled_ordinary(reply(data), another=bool(self.status()["active"]))
+        log = self.scheduled_ordinary(reply(data), another=bool(self.status()["active"]))
+        self.assertEqual(log.count("gleam handoff reserved;"), 1)
+        self.assertNotIn(data["lease"]["id"], log)
+        self.assertNotIn(REGISTRY_ID, log)
         self.gleam_state("reserved", True)
 
     def lease_readback(self, data, *, live, status=200, freshness=0, cache_control="no-store", **fields):
@@ -1602,6 +1605,39 @@ class DeskCommands(unittest.TestCase):
         self.cmd("arm-gleam-handoff", "01" * 16, code=2)
         self.assertFalse(self.status()["intake_armed"])
         self.cmd("export-gleam-handoff", str(path), code=2)
+
+    def test_gleam_cancel_is_only_before_the_first_bound_request(self):
+        self.arm_gleam()
+        with desk.writer(self.work):
+            self.cmd("cancel-gleam-handoff", code=2)
+        self.cmd("cancel-gleam-handoff")
+        self.gleam_state("unarmed")
+        self.assertEqual(self.calls, [])
+
+        self.arm_gleam()
+        self.cmd("arm")
+        self.scheduled_ordinary(reply({"gap": None}))
+        self.gleam_state("armed")
+        self.cmd("cancel-gleam-handoff", code=2)
+        self.scheduled_ordinary(reply(proof_receipt(1)))
+        self.gleam_state("reserved", True)
+        self.cmd("cancel-gleam-handoff", code=2)
+        self.gleam_state("reserved", True)
+
+    def test_gleam_suspend_preserves_bound_uncertainty_but_does_not_bind_again(self):
+        self.arm_gleam()
+        self.cmd("arm")
+        self.scheduled_ordinary(TimeoutError())
+        request, = self.status()["pending"]
+        self.cmd("suspend-gleam-handoff")
+        self.gleam_state("pending")
+        self.assertEqual(self.status()["pending"], [request])
+        self.cmd("recover", request["id"], "--evidence",
+                 self.evidence(request, outcome="not_applied"))
+        self.gleam_state("suspended")
+        self.scheduled_ordinary(reply(proof_receipt(1)))
+        self.assertEqual(self.status()["undispatched"], ["L-meta-1"])
+        self.gleam_state("suspended")
 
     def test_gleam_selects_only_scheduled_unqualified_supported_ordinary(self):
         self.arm_gleam()
@@ -1705,14 +1741,17 @@ class DeskCommands(unittest.TestCase):
         self.arm_gleam()
         self.cmd("arm")
         now = self.now
-        self.run_schedule(jumps=[now + desk.POLL_INTERVAL], requests=[
+        log = self.run_schedule(jumps=[now + desk.POLL_INTERVAL], requests=[
             (now, "next", self.ordinary_params(), reply({"error": desk.heartbeat.RESTARTED}, status=503)),
             (now + desk.POLL_INTERVAL, "next", self.ordinary_params(another=True), reply(proof_receipt(1))),
         ])
+        self.assertEqual(log.count("gleam handoff unresolved;"), 1)
+        self.assertNotIn(REGISTRY_ID, log)
         request, = self.status()["pending"]
         self.assertEqual(request["status"], 503)
         self.assertEqual(self.status()["fenced_intake"], [request["id"]])
         self.gleam_state("pending")
+        self.cmd("cancel-gleam-handoff", code=2)
         self.now += 3600
         self.cmd("recover", request["id"], code=2)
         self.gleam_state("pending")
