@@ -20,6 +20,16 @@ After every coordinator code or guidance commit, push it immediately to its bran
 
 On EC2, the coordinator `origin` SSH key is read-only. Push to the same verified private GitHub repository over HTTPS using the existing GitHub CLI login: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push https://github.com/sheganinans/pnp-coordinator.git HEAD:refs/heads/BRANCH`. Substitute the exact destination branch. Verify it with `git ls-remote origin refs/heads/BRANCH`; do not change global credentials.
 
+## Gleam production
+
+Gleam is the sole live desk, worker, checker and PR flow on EC2. Omp's desk, dispatch and publication authority is retired. Keep the old records and evidence readers; never start its writers or import an old receipt as a new grant. Start at the [Gleam operating procedure](../README.md#gleam-production-on-ec2) and the native shipment's runbook, not the historical Omp commands below.
+
+- Resume from the two live services and their journals, not from a chat session. Verify the native desk gate, fresh trusted STOP input, active managed generation, approved provider and registered proof pin. Observe the real worker and exact lease generation before reporting dispatch, expiry or release.
+- Let the sole desk owner poll and manage lease effects. `pause` stops new takes, not held work; leave the owner running for renewal and reconciliation. Keep STOP, rate limits, capacity and exact unknown effects intact. GitHub Discussions are guidance and alerts, not authority for a poll or retry.
+- Use the owning generation's `status`, `events`, `trace` and `inbox`; send pinned evidence only to the exact active worker. Use a new generation for incompatible host/config changes and keep old routes alive through settlement. A loop hot-load does not change desk pacing or move leases.
+- Report exact publication stages separately. Proof Ops follows native confirmed PRs by number, public head and checked blob. The GitHub feedback observer is read-only; on actionable feedback delegate the exact PR/head to a repair worker, without desk or publication credentials. Never replay an uncertain write or use the old Omp publisher for native repairs.
+- Recover rebooted services from the last approved persistent bundle on the same native state. Restore fresh trusted STOP and the exact provider/scratch route before resuming; adopt durable arm or pause, never infer authorization from a restart, and do not replay interrupted effects. Verify the affected path before reporting recovery.
+
 ## Project Lead coordination
 
 Proof Ops owns the live desk, leases, checker, PRs, dispatch and services. Project Lead owns research priorities, reusable methods and escalated decisions, not routine grant approval or live operations (`lead-handoff-v1`, `ops-handoff-v1`).
@@ -28,9 +38,9 @@ Use `python3 /usr/local/lib/pnp-coordination/coord_mail.py ops` for the durable 
 
 Send Project Lead material findings proactively: pinned evidence, what was checked, limits, and the smallest next action. Send one message per changed premise, reusable result, discriminating check, or repeatable routing failure. Route applicable findings to the exact active leads without delaying dispatch.
 
-## Resume and desk decisions
+## Legacy Omp reference — evidence only
 
-EC2 `pnp-live` is the current sole owner. Use the [resume checklist](../README.md#resume-after-compaction) and [EC2 worker recovery](../README.md#ec2-worker-recovery). An [isolated standby](../README.md#ec2-standby-terminal) has no live authority; never infer a handoff from local activation or copy live state to rehearse.
+The remaining Omp desk, worker and publication procedures are historical. Do not execute them against the live desk or fork. An isolated standby and a retained transcript have no production authority.
 
 - **Resume:** Reconcile `desk.py status`, `dispatch_sweep.py status`, actual omp jobs, and each grant's `$RUN/work.md`. Adopt the healthy authorized scheduler; neither `intake_armed` nor a dispatch marker proves liveness. A same-owner scheduler restart retains the durable arm and drain state; fresh ledgers remain disarmed. Reconcile unknown grants and active jobs before a deliberate restart or arm; do not dispatch expired leases. Honor disarm, drain, and trusted STOP. For a full owner pause, stop the scheduler, lifecycle runner and preparation sweep and reconcile interrupted requests.
 - **Updates:** For dispatch ordering, prior-note limits and lead method guidance, [atomically replace the native policy](../README.md#native-live-terminal) without a drain. A [scheduler-only update](../README.md#ec2-worker-recovery) gates new requests only at the transport swap; never wait for held leads. Drain held work only for a planned replacement of native Main, its SDK or mounted tools: preserve fences, reattach the exact transcript, verify the owner and workers, then `desk.py undrain`.

@@ -1,0 +1,18 @@
+[Unit]
+Description=Register confirmed Gleam proof PRs with the read-only observer
+After=pnp-ec2-repair.service
+Wants=pnp-ec2-repair.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/src/pnp
+Environment=PYTHONPATH=%h/src/pnp
+EnvironmentFile=%h/.config/pnp/gleam-feedback.env
+ExecStart=/usr/bin/env python3 -B -u ${PNP_GLEAM_FEEDBACK_TOOL} watch --native-db ${PNP_GLEAM_NATIVE_DB} --work %h/src/pnp/.workdir
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=8s
+
+[Install]
+WantedBy=pnp-gleam-production.target

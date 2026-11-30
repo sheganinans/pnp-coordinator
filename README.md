@@ -1,8 +1,26 @@
 # PNP coordinator
 
-`pnp/` is the operator repository. Omp runs here. The public proof repository is a **separate checkout** at `.workdir/proofs/`; a public PR must never contain coordinator code, receipts, notes or setup files. No external daemon, Linear integration, Pi installation or global configuration is needed. Start with `python3 desk.py status`. A fresh install is **standby**, not permission to join or start the supervised scheduler.
+`pnp/` is the private operator repository. Gleam runs the live EC2 proof system; Omp can be an operator console and evidence reader, not another writer. The public proof repository is a **separate checkout** at `.workdir/proofs/`; a public PR must never contain coordinator code, receipts, notes or setup files. A fresh installation has no live authority.
+
+## Gleam production on EC2
+
+Proof Ops owns the live desk, exact leases, native worker supervision, checker and PR flow. Project Lead owns priorities and reusable research. The desk owner (`pnp-gleam-desk-owner.service`) alone takes, beats, releases and publishes. The managed worker (`pnp-gleam-managed-candidate.service`) owns routed proof scopes, not credentials or desk authority. The accepted STOP timer and provider broker are independent dependencies. Leave the retired Omp desk, dispatch and lifecycle services stopped.
+
+On resume, inspect user systemd's actual processes and logs, then use the exact approved shipment: `proof-runtime desk-owner STATE status` shows the arm, STOP, capacity and pending operations; `handoff ROUTER status` shows the active generation; `status NODE`, `events NODE AFTER`, and `trace NODE SCOPE AFTER` show worker state. Save the event cursor. Use `send NODE AGENT_ID TEXT` to reach the exact worker; don't start a duplicate if its original admission is unconfirmed. `provider-status NODE` distinguishes configured routing from provider eligibility. A journal entry alone does not establish a live process or lease.
+
+Normal intake polls on the native policy, not GitHub Discussions. Use `desk-owner ... pause` to stop new takes while renewals, reconciliation and eligible releases continue. A recorded retry floor is not a reopening signal. Trusted STOP, exhaustion of the five total slots, and exact unknown operations still govern eligibility. Never replay a missing response, clear on age, recreate a missing journal, or send `next` alongside the owner.
+
+The [desk's advisory clarification](https://github.com/open-goat/pequalnp-proofs/discussions/74051#discussioncomment-20036335) identifies a read-only pause field: `/desk/status`, `/desk/card` and `/desk/board` report `issuing: paused` while granting is held. Absence does not prove a grant is available for this handle. Use this for diagnosis, not as another live poller or permission to write.
+
+The worker freezes one exact candidate and runs the pinned checker. The owner alone publishes it after the final confirmed beat and verifies the upstream PR/head/blob before releasing as submitted. A native confirmed receipt feeds the read-only PR observer; post-PR feedback is not a second publishing path. Confirm the specific head and checked bytes before escalating repair. Preserve enough local evidence to distinguish a kernel pass, confirmed PR, upstream acceptance, and merge.
+
+`pnp-gleam-feedback.service` reads the native confirmed receipt and validates the exact PR head and single added blob before registering it in the existing feedback inbox. The inbox observer owns later GitHub reads. It never restores Omp desk or publication access.
+
+For host recovery, stage the approved user-systemd bundle with `ops/gleam_boot.py` in a fresh private directory. Review and verify the units, then enable the production target without replacing active processes. The target runs only the approved Gleam desk/managed/STOP units and the read-only GitHub observer. Restore the same native journals and registry, retain original gates and floors, and require this boot's trusted STOP observation before desk startup. If recovery fails, inspect the exact services and mount/broker dependencies; never restore Omp write authority as a fallback. Validate a deliberate owner-only restart against the same journal. A hot-load only replaces compatible worker policy, not desk-owner code.
 
 ## Resume after compaction
+
+The steps below describe the retired Omp workflow. For live operation use [Gleam production on EC2](#gleam-production-on-ec2); Omp's status and archived runs are read-only evidence.
 
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. A same-owner scheduler restart retains the ledger's arm state; neither a saved job ID nor that flag proves the process is alive.
    On EC2, use `bash ops/ec2-workers.sh status` and the [EC2 recovery procedure](#ec2-worker-recovery). The workers run under user systemd, not Omp. `proc://` still shows native leads; don't mistake exited Omp services for stopped replacements. The private `.workdir/ec2-live-cutover.json` records the handoff, not current liveness.
