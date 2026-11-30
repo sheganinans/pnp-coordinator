@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Attach read-only Proof Ops alerts to an Omp session; never start a producer."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import time
+from contextlib import closing
+
+OWNER = 'pnp-gleam-desk-owner.service'
+WORKERS = 'pnp-gleam-managed-candidate.service'
+STOP = 'pnp-gleam-accepted-stop-feed.service'
+FEEDBACK = 'pnp-gleam-feedback.service'
+PATTERNS = {
+    OWNER: r'^native (?:desk owner ready|intake .*(?:held:|STOP))',
+    WORKERS: r'^Starting proof daemon:',
+    STOP: r'(?!)',  # Native snapshot watches STOP presence and staleness.
+    STOP.removesuffix('.service') + '.timer': r'(?!)',
+    FEEDBACK: r'^native feedback discovery(?: ready|:| \{.*"unverified": [1-9])',
+    'pnp-ec2-repair.service': r'^(?:repair (?:pending |inbox health )|github feedback (?:pending |incomplete ))',
+    'pnp-ec2-github-alerts.service': r'^github inbox (?:alert |fault |ready;)',
+    'pnp-ec2-github-discussions.service': r'^priority discussion (?:alert |fault |ready;)',
+    'pnp-ec2-github-gap-alerts.service': r'^github gap (?:alert |fault |ready;)',
+    'pnp-ec2-upstream-status.service': r'^upstream status ',
+    'pnp-ec2-policy.service': r'^upstream policy (?:review |source |fault|ready)',
+    'pnp-ec2-proof-recovery.service': r'^(?:proof recovery|checked proof) ',
+}
+UNIT_FAILURE = re.compile(r'^(?:Failed to |.*(?:Main process exited|Failed with result|Scheduled restart job|Deactivated successfully))')
+GAP = re.compile(r'L-[A-Za-z0-9-]+')
+SHA = re.compile(r'[0-9a-f]{40}')
+
+
+def emit(topic, message):
+    print(f'ops alert {topic} {message}', flush=True)
+
+
+def journal_signal(entry):
+    manager_unit = entry.get('USER_UNIT') or entry.get('UNIT')
+    unit = manager_unit or entry.get('_SYSTEMD_USER_UNIT')
+    message = entry.get('MESSAGE')
+    if unit not in PATTERNS or not isinstance(message, str):
+        return None
+    if manager_unit == unit and UNIT_FAILURE.match(message):
+        if unit == STOP and 'Deactivated successfully' in message:
+            return None  # successful completion is normal for this oneshot
+        return unit, 'unit changed state; inspect its systemd journal'
+    if not re.search(PATTERNS[unit], message):
+        return None
+    if unit == WORKERS:
+        return unit, 'managed proof daemon started'
+    if unit == OWNER and message != 'native desk owner ready':
+        return unit, 'native owner reported a hold or STOP fault; inspect its exact journal event'
+    if unit == FEEDBACK and message != 'native feedback discovery ready':
+        return unit, 'native publication discovery incomplete; inspect the observer journal'
+    return unit, ' '.join(message.split())[:512]
+
+
+def watch_journal(since, once):
+    command = ['journalctl', '--user', '--since', since, '--no-pager', '-o', 'json']
+    for unit in PATTERNS:
+        command.extend(('-u', unit))
+    if not once:
+        command += ['--follow', '--no-tail']
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdout is not None
+        emit('journal', 'attached to native and upstream producer units')
+        owner_holds = {}
+        try:
+            for line in proc.stdout:
+                entry = json.loads(line)
+                event = journal_signal(entry)
+                if event is None:
+                    continue
+                unit, message = event
+                if unit == OWNER and 'reported a hold' in message:
+                    now = time.monotonic()
+                    owner_holds = {key: last for key, last in owner_holds.items() if now - last < 60}
+                    key = entry['MESSAGE']
+                    if key in owner_holds:
+                        continue
+                    owner_holds[key] = now
+                stamp = entry.get('__REALTIME_TIMESTAMP', '')
+                if isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal() and len(stamp) > 6:
+                    message = f'@{stamp[:-6]}.{stamp[-6:]} {message}'
+                emit(unit, message)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+        if proc.wait() != 0 or not once:
+            raise RuntimeError('journal follower ended')
+
+
+def stop_health(directory, now):
+    try:
+        stamp = (directory / 'checked-at').lstat()
+        if not stat.S_ISREG(stamp.st_mode) or stamp.st_size != 0 or not 0 <= now - stamp.st_mtime <= 120:
+            return 'accepted STOP feed is stale or invalid'
+        try:
+            (directory / 'STOP').lstat()
+        except FileNotFoundError:
+            return None
+        return 'accepted STOP marker present'
+    except OSError:
+        return 'accepted STOP feed unavailable'
+
+
+def native_snapshot(path, now_ms):
+    issues, confirmed, ended = set(), set(), set()
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        db.execute('BEGIN')
+        (armed, stopped), = db.execute('SELECT armed,stopped FROM intake_control WHERE singleton=1 AND version=1')
+        leases = list(db.execute('SELECT gap,terminal,halted,admitted,issued_at,expires_at FROM intake_leases WHERE closed=0'))
+        counts = {'armed': bool(armed), 'stopped': bool(stopped), 'held': 0, 'admitted': 0}
+        for gap, terminal, halted, admitted, issued, expiry in leases:
+            gap = gap if GAP.fullmatch(gap) else 'unknown gap'
+            counts['held'] += not terminal
+            counts['admitted'] += bool(admitted and not halted and not terminal)
+            if not halted and (terminal or expiry <= now_ms):
+                issues.add(f'{gap}: ended or expired scope awaiting scoped halt')
+            elif not (halted or terminal or admitted) and now_ms - issued >= 20_000:
+                issues.add(f'{gap}: live grant still unadmitted')
+        for attempt, kind in db.execute('SELECT id,kind FROM intake_attempts WHERE outcome IS NULL AND sent<=?', (now_ms - 20_000,)):
+            issues.add(f'desk {kind} attempt {attempt}: awaiting exact readback')
+        for gap, take in db.execute('SELECT gap,take_attempt FROM intake_leases WHERE terminal=1'):
+            ended.add((take, gap if GAP.fullmatch(gap) else 'unknown gap'))
+        for gap, number, head, phase in db.execute('SELECT gap,pr_number,commit_sha,phase FROM intake_publication'):
+            if not GAP.fullmatch(gap) or not SHA.fullmatch(head):
+                raise ValueError('unexpected native publication identity')
+            if phase == 'confirmed' and number > 0:
+                confirmed.add((number, head, gap))
+            elif phase in ('push', 'fork', 'pull'):
+                issues.add(f'{gap}: publication awaiting exact confirmation')
+            else:
+                raise ValueError('unexpected native publication phase')
+    return counts, issues, confirmed, ended
+
+
+def watch_native(state, stop_dir, once):
+    old_counts, old_issues, old_confirmed, healthy = None, set(), None, True
+    publication_since = {}
+    old_ended = None
+    while True:
+        now = time.time()
+        stop_fault = stop_health(stop_dir, now)
+        try:
+            counts, issues, confirmed, ended = native_snapshot(state / 'intake.sqlite3', int(now * 1000))
+            if stop_fault:
+                issues.add(stop_fault)
+            publications = {issue for issue in issues if issue.endswith('publication awaiting exact confirmation')}
+            publication_since = {issue: publication_since.get(issue, now) for issue in publications}
+            if not once:
+                issues -= {issue for issue, first in publication_since.items() if now - first < 20}
+            if counts != old_counts or not healthy:
+                emit('native', json.dumps(dict(counts, confirmed_prs=len(confirmed)), sort_keys=True))
+            for issue in sorted(issues - old_issues):
+                emit('native', issue)
+            for issue in sorted(old_issues - issues):
+                emit('native', f'no longer listed: {issue}; reconcile the exact outcome')
+            if old_confirmed is not None:
+                for number, head, gap in sorted(confirmed - old_confirmed):
+                    emit('publication', f'{gap} https://github.com/open-goat/pequalnp-proofs/pull/{number} head={head}')
+            if old_ended is not None:
+                for take, gap in sorted(ended - old_ended):
+                    emit('native', f'{gap}: exact grant ended (take attempt {take}); confirm scoped closure')
+            old_ended = ended
+            old_counts, old_issues, old_confirmed, healthy = counts, issues, confirmed, True
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            if healthy:
+                emit('native', 'journal unavailable or incompatible; check the bound owner and state path')
+            healthy = False
+        if once:
+            return 0 if healthy and not stop_fault else 1
+        time.sleep(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='source', required=True)
+    journal = commands.add_parser('journal')
+    journal.add_argument('--since', default='now')
+    journal.add_argument('--once', action='store_true')
+    native = commands.add_parser('native')
+    native.add_argument('state', type=Path, help='bound desk-owner STATE, not a managed registry')
+    native.add_argument('stop_dir', type=Path, help='trusted directory containing checked-at and optional STOP')
+    native.add_argument('--once', action='store_true')
+    args = parser.parse_args()
+    try:
+        if args.source == 'journal':
+            watch_journal(args.since, args.once)
+        else:
+            return watch_native(args.state, args.stop_dir, args.once)
+    except BrokenPipeError:
+        return 1
+    except (OSError, ValueError, RuntimeError):
+        emit(args.source, 'attachment failed; inspect the source before retrying')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

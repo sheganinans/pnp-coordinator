@@ -312,6 +312,20 @@ Confirm the accepted refresher, provider, scratch, checker and publisher against
 
 `pnp-gleam-feedback.service` reads confirmed native publication receipts; it verifies the exact own PR/head/blob before enrolling it with the read-only PR observer. Discovery does not authorize checking, pushing or replaying a repair. Watch exact feedback and confirmed publication separately from public Discussion and policy signals. Preserve the pinned pre-Gleam checkout while any read-only feed or observer still references it. Do not pull the new `main` into the live checkout; use a separate worktree for builds and documentation.
 
+### Attach alerts to an Omp session
+
+Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one job for each row if already running. These commands tail existing systemd and SQLite sources or wait for durable mail; they never start a second poller, touch the desk, or launch proof work.
+
+| Source | Command from the worktree | Omp Bash job |
+|---|---|---|
+| Systemd journals: native owner, workers, STOP feed, confirmed-PR observer, exact own-PR feedback, GitHub inbox, authorized new upstream Discussions, gap mentions, upstream status/policy, checked recovery | `exec python3 tools/ops-alerts.py journal` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
+| Native occupancy, exact scope endings, overdue desk readback, publication, STOP freshness | `exec python3 tools/ops-alerts.py native "$STATE" "$STOP_DIR"` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
+| Durable Project Lead mailbox | `exec python3 tools/coord-mail.py ops wait` | `async: true`, `timeout: 0`, **no** `notify`; job completion returns the exact message IDs |
+
+`STATE` is the running desk owner's bound state directory; `STOP_DIR` contains the trusted `checked-at` file and optional `STOP` marker. Derive both from the deployed owner configuration, not a development tree. The mailbox tool uses the shared on-host spool at `/var/lib/pnp-coordination/mailbox`; keep messages and acknowledgements out of Git. On resume run `tools/coord-mail.py ops inbox`. For each returned ID, use `tools/coord-mail.py ops read ID`, record the decision with `tools/coord-mail.py ops ack ID DECISION`, and rearm exactly one waiter. Reply with `--reply-to ID` when needed. A wakeup does not authorize an action.
+
+If Omp marks notification delivery **stopped**, restore it immediately: preserve the last handled event, stop only the affected session reader, and start its replacement from this table. Do not restart any producer, clear a fence, or wait for the operator just to reattach. For journal catch-up use `journal --since '@SECONDS.MICROSECONDS' --once` with the timestamp printed on the last handled event; reconcile the inclusive boundary before following from the same point. For native catch-up use `native "$STATE" "$STOP_DIR" --once`, then reconcile any missed exact publication or release against the journal. `proc://JOB/streams` retains reader output after live notices stop. Read durable pending PR/policy/Discussion records on resume; a silent follower does not prove there are no pending items.
+
 ### Isolated verification
 
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
