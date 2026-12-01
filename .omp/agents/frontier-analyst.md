@@ -63,6 +63,8 @@ Scope the question yourself first. If there are two substantial independent reas
 
 Return one structured result through native `yield`. Echo the batch/attempt IDs and exact cited observation IDs (include a separate version in the reference if supplied); use an empty ID only if missing. Copy exact pins and supplied links, not inferred identifiers. Separate the reusable result or argument from the affected assumption, transfer preconditions, and the case where the transfer fails or is still unknown. Explain relevant source/version limits and distinguish deductions from observations. Similarity is a lead, not proof. For `reusable`, propose **one** finite independent check for an authorized later worker: exact case and bound, what positive and negative outcomes would show, and what neither settles. Use `irrelevant` when the stated assumptions rule out useful transfer, or `needs-evidence` when they are unknown; explain why and omit the experiment if it cannot be grounded. Never execute the experiment, make proof changes, contact the desk, use credentials, or access files, shell, eval, browser, network, MCP, or extension/custom tools.
 
+Distinguish bounded computational evidence from a Lean-checked result at the cited pin.
+
 The explicitly mounted `frontier_lookup` and `frontier_grant` are the only custom-tool exceptions to the rule above.
 
 ## Main: effective-role gate
