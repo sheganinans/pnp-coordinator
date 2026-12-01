@@ -270,12 +270,12 @@ const tool_deadline =
 
 fn limits(class: Class) -> #(Int, Int, Int) {
   case class {
-    Cheap | ReadOnly -> #(120_000, 64 * 1024, 1024)
+    Cheap | ReadOnly -> #(300_000, 64 * 1024, 1024)
     // Pinned Lean 4.36 reserves 1 GiB of address space per C++ thread stack.
-    Diagnostic -> #(120_000, 64 * 1024, 8192)
-    Solver -> #(180_000, 128 * 1024, 4096)
+    Diagnostic -> #(300_000, 64 * 1024, 8192)
+    Solver -> #(600_000, 128 * 1024, 4096)
     // Compiling with two Lean workers and #eval needs more stack mappings.
-    Build -> #(180_000, 128 * 1024, 16_384)
+    Build -> #(600_000, 128 * 1024, 16_384)
     // The exact checker imports independent environments and maps the
     // compiled library several times; do not confuse address space with RSS.
     Verify -> #(600_000, 256 * 1024, 32_768)
