@@ -425,6 +425,15 @@ Use `python3 github_discussion_alerts.py add-comment PERMALINK` to follow only r
 
 Use `bash ops/ec2-workers.sh plan github-gap-alerts` for the separate read-only `pnp-ec2-github-gap-alerts.service` and adopt one Main follower for `^github gap (alert |fault |ready;)`. It scans recently updated public upstream Discussion titles, posts, comments, and replies every 30 seconds under normal conditions. It matches exact public gap IDs and Lean spellings against the live lease history and retained predecessor receipts and releases. The first pass looks back 30 minutes; subsequent passes resume with overlap. It stores only public links, timestamps, and matching gap IDs, not text or lease credentials. Recover with `python3 github_alerts.py recent --state .workdir/github-alerts/gap-mentions.sqlite3 --after SEQUENCE`. This is discovery, not automatic enrollment, reply, or proof dispatch. After reading the context, choose whether to follow the whole thread, a comment, or neither. Discovery depends on GitHub surfacing a thread as updated; retain direct listeners for time-sensitive replies.
 
+Bind the observer to the authoritative native intake SQLite journal with `github_gap_alerts.py --active-journal PATH`. The observer reads admitted, unexpired, non-closed, non-terminal, non-halted gaps without writing to the desk journal. It alerts active matches individually first, even if not in retained records. Two or more newly recorded ordinary matches on one comment or reply produce a single summary; singleton matches and top-level threads keep individual notices. A missing or unavailable active journal leaves individual notices enabled for known gaps and reports a fault if a journal was configured.
+
+The summary gives the exact comment permalink and inclusive outbox sequence range. To recover its exact matches, including individually alerted active gaps, query the alert journal read-only:
+
+```sh
+sqlite3 -readonly .workdir/github-alerts/gap-mentions.sqlite3 \
+  "SELECT seq, at, revision FROM event WHERE url='PERMALINK' AND seq BETWEEN FIRST AND LAST ORDER BY seq;"
+```
+
 ## Replaying a proof family
 
 Use the posted statement, not its title or leaderboard credit, to define the family. Pick an accepted proof by its hypotheses and method; record the exact SHA and path. An open PR can flag a race or an obstruction, not supply trusted source.

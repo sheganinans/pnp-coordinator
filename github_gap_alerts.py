@@ -26,6 +26,8 @@ DISCUSSION = f'{COMMENT} number title comments(first:30) {COMMENT_PAGE}'
 POLL = 30
 OVERLAP = 180
 INITIAL_LOOKBACK = 1800
+COMMENT_PERMALINK = re.compile(rf'https://github\.com/{re.escape(REPO)}/discussions/[1-9][0-9]*#discussioncomment-[1-9][0-9]*')
+SUMMARY_URL_LIMIT = 160
 
 
 def canonical(value):
@@ -64,6 +66,18 @@ def held_gaps(work):
     uri = (work/'desk/state.sqlite3').resolve().as_uri()+'?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
         return {key for (value,) in db.execute('SELECT DISTINCT gap FROM lease') if (key := canonical(value))}
+
+
+def _active_gaps(journal, now_ms):
+    try:
+        uri = journal.resolve().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            return {key for (value,) in db.execute(
+                '''SELECT DISTINCT gap FROM intake_leases
+                   WHERE closed=0 AND terminal=0 AND admitted=1 AND halted=0 AND expires_at>?''',
+                (now_ms,)) if (key := canonical(value))}
+    except (OSError, ValueError, sqlite3.Error):
+        return None
 
 
 def changed_threads(since):
@@ -114,44 +128,80 @@ def matches(entries, gaps, since):
                 yield at, entry['url'], key
 
 
-def observe(db, gaps, now, emit):
+def observe(db, gaps, now, emit, *, active_journal=None):
     last, = db.execute('SELECT MAX(last_scan) FROM coverage').fetchone()
     since = datetime.fromtimestamp((last-OVERLAP) if last is not None else (now-INITIAL_LOOKBACK),
                                   timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     already = dict(db.execute('SELECT number,updated FROM scanned'))
     pending = {n: at for n, at in changed_threads(since) if already.get(n) != at}
     numbers = tuple(pending)
+    # No journal read this scan is distinct from a successful empty snapshot.
+    active_unavailable = None
     for pos in range(0, len(numbers), 4):
+        active = None
+        if active_journal is not None:
+            active = _active_gaps(active_journal, time.time_ns() // 1_000_000)
+            active_unavailable = active_unavailable or active is None
+        candidates = gaps if active is None else gaps | active
         for n, entries in read_threads(numbers[pos:pos+4]):
             found = []
             with db:
-                for at, url, gap in matches(entries, gaps, since):
+                for at, url, gap in matches(entries, candidates, since):
                     record = db.execute('INSERT OR IGNORE INTO event(at,url,revision,signal) VALUES (?,?,?,?)',
                                         (at, url, gap, f'gap mention {gap}'))
                     if record.rowcount:
                         found.append((record.lastrowid, at, gap, url))
                 db.execute('INSERT OR REPLACE INTO scanned VALUES (?,?)', (n, pending[n]))
-            for event in found:
-                emit(*event)
+            _emit_committed(found, active, emit)
     with db:
         db.execute('DELETE FROM coverage')
         db.execute('INSERT INTO coverage VALUES (?)', (max(last or now, now),))
+    return active_unavailable
 
 
 def emit(seq, at, gap, url):
     print(f'github gap alert #{seq} {at} {gap}: {url}', flush=True)
 
 
-def watch(db, work):
+def _emit_committed(found, active, emit):
+    if active is None:
+        for event in found:
+            emit(*event)
+        return
+
+    by_source = {}
+    for event in found:
+        if event[2] in active:
+            emit(*event)
+        by_source.setdefault(event[3], []).append(event)
+
+    for url, events in by_source.items():
+        ordinary = [event for event in events if event[2] not in active]
+        if len(ordinary) < 2 or len(url) > SUMMARY_URL_LIMIT or not COMMENT_PERMALINK.fullmatch(url):
+            for event in ordinary:
+                emit(*event)
+            continue
+        # Bound the source's committed cohort, including separately alerted active rows.
+        first, last = events[0][0], events[-1][0]
+        print(f'github gap alert outbox #{first}..#{last}: {len(ordinary)} ordinary gaps '
+              f'({len(events)} total): {url}', flush=True)
+
+
+def watch(db, work, *, active_journal=None):
     legacy = retired_gaps(work)
     previous = None
     gaps = set()
+    active_unavailable = False
     while True:
+        failed = False
         try:
             gaps = legacy | held_gaps(work)
-            observe(db, gaps, int(time.time()), emit)
-            state = ''
+            batch_unavailable = observe(db, gaps, int(time.time()), emit, active_journal=active_journal)
+            if batch_unavailable is not None:
+                active_unavailable = batch_unavailable
+            state = 'active intake journal unavailable; delivering individual gap alerts' if active_unavailable else ''
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            failed = True
             state = type(exc).__name__
         if state != previous:
             if state:
@@ -159,7 +209,7 @@ def watch(db, work):
             else:
                 print(f'github gap ready; matching {len(gaps)} retained public gaps every {POLL}s', flush=True)
             previous = state
-        time.sleep(60 if state else POLL)
+        time.sleep(60 if failed else POLL)
 
 
 def setup(db):
@@ -170,6 +220,8 @@ def setup(db):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, default=WORK)
+    parser.add_argument('--active-journal', type=Path,
+                        help='authoritative native intake SQLite journal for active-gap delivery')
     args = parser.parse_args()
     state = args.work / STATE.relative_to(WORK)
     os.umask(0o077)
@@ -178,7 +230,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(open_state(state)) as db:
             setup(db)
-            watch(db, args.work)
+            watch(db, args.work, active_journal=args.active_journal)
 
 
 if __name__ == '__main__':
