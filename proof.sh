@@ -72,8 +72,10 @@ case ${1:-help} in
     # Preparation and publication share the same accepted ref. Serialize only fetch/ref updates.
     exec 8>>"$work/upstream-fetch.lock"
     flock -x 8
-    git -C "$base" fetch --no-write-fetch-head --no-tags upstream refs/heads/main:refs/remotes/upstream/main
-    git -C "$base" rev-parse --verify refs/remotes/upstream/main;;
+    # Keep the lock in this shell, never in Git helpers that can outlive it.
+    git -C "$base" fetch --no-auto-maintenance --no-write-fetch-head --no-tags upstream refs/heads/main:refs/remotes/upstream/main 8>&-
+    git -C "$base" rev-parse --verify refs/remotes/upstream/main 8>&-
+    exec 8>&-;;
   compatible)
     [[ $# == 3 ]] || fail 'compatible needs two exact accepted commits'
     compatible "$2" "$3";;

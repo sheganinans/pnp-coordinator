@@ -495,6 +495,8 @@ Use `python3 upstream_policy.py inbox`, `diff ID`, and `review ID baseline|no-ac
 
 Pyright serves the coordinator's root Python files; `pyrightconfig.json` excludes private runs and proof checkouts. To recreate the repo-local server, run `npm install --prefix .workdir/python-lsp --no-save --package-lock=false --ignore-scripts --no-audit --no-fund pyright@1.1.414` from the repo root, then `lsp reload --file '*'`. No global install is required.
 
+`proof.sh fetch` holds the shared accepted-ref lock until fresh SHA readback. It does not pass the lock descriptor to Git or run automatic Git maintenance. A preparation fetch deadline stops that fetch's process group, including any `flock` waiter; it does not substitute the prior accepted pin. Run Git maintenance explicitly outside this locked path.
+
 ### Storage and cleanup authority
 
 | Location | Owner and retention |

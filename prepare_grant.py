@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -110,8 +111,23 @@ def _checkout(base, tree, ref, gap, remaining):
 
 
 def _fetch_pin(timeout):
-    ref = subprocess.check_output(['bash', ROOT / 'proof.sh', 'fetch'], text=True, stderr=subprocess.DEVNULL,
-                                  timeout=timeout).strip()
+    command = ['bash', ROOT / 'proof.sh', 'fetch']
+    with subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as child:
+        try:
+            stdout, _ = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Killing bash alone can leave its flock waiter alive and able to
+            # acquire the shared lock after this preparation already failed.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command, output=stdout)
+    ref = stdout.strip()
     if not lifecycle.BASE_SHA.fullmatch(ref):
         raise ValueError('fetch did not return an exact accepted SHA')
     return ref

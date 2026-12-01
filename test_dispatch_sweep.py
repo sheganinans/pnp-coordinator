@@ -2,12 +2,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
+import fcntl
 import io
 import json
 from hashlib import sha256
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Event
 import unittest
@@ -627,6 +630,73 @@ class PreparedWorkspace(unittest.TestCase):
         self.git('add', 'lean')
         self.git('commit', '-qm', 'accepted fixture')
         return self.git('rev-parse', 'HEAD').decode().strip()
+
+    def test_fetch_pin_releases_shared_lock_while_detached_git_child_is_alive(self):
+        accepted = self.commit_example('2 = 2')
+        work = self.root / '.workdir'
+        work.mkdir()
+        cache = work / 'proofs'
+        cache.mkdir()
+        self.git('init', '-q', '--object-format=sha1', tree=cache)
+        self.git('update-ref', 'refs/heads/main', accepted)
+        self.git('remote', 'add', 'upstream', self.base, tree=cache)
+        shutil.copyfile(prepare_grant.ROOT / 'proof.sh', self.root / 'proof.sh')
+
+        # A helper that outlives Git and inherits any open descriptors, while
+        # the actual file-transport fetch still updates the exact accepted ref.
+        trap_lock = self.root / 'helper-live.lock'
+        fifo = self.root / 'helper-stop'
+        os.mkfifo(fifo)
+        gate = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        git = shutil.which('git')
+        proxy = self.root / 'git'
+        proxy.write_text(f'#!{sys.executable}\n'
+                         'import subprocess, sys, os\n'
+                         "if 'fetch' in sys.argv[1:]:\n"
+                         "    code = 'import fcntl,sys; gate=open(sys.argv[2]); lock=open(sys.argv[1],\"w\"); fcntl.flock(lock,fcntl.LOCK_EX); print(\"ready\",flush=True); gate.readline()'\n"
+                         '    child = subprocess.Popen([sys.executable, "-c", code, '
+                         f'{str(trap_lock)!r}, {str(fifo)!r}], stdout=subprocess.PIPE, '
+                         'stderr=subprocess.DEVNULL, start_new_session=True, close_fds=False)\n'
+                         '    assert child.stdout.readline() == b"ready\\n"\n'
+                         f'os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n')
+        proxy.chmod(0o700)
+        try:
+            with patch.object(prepare_grant, 'ROOT', self.root), patch.dict(os.environ, {
+                    'PATH': f'{self.root}:{os.environ["PATH"]}', 'GIT_ALLOW_PROTOCOL': 'file'}):
+                self.assertEqual(prepare_grant._fetch_pin(10), accepted)
+            with trap_lock.open() as helper, (work / 'upstream-fetch.lock').open() as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(helper, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.git('rev-parse', 'refs/remotes/upstream/main', tree=cache).decode().strip(),
+                             accepted)
+        finally:
+            os.write(gate, b'stop\n')
+
+    def test_fetch_deadline_reaps_owned_lock_holder_but_preserves_child_exit(self):
+        fifo = self.root / 'fetch-child-stop'
+        os.mkfifo(fifo)
+        gate = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        lock = self.root / 'fetch-child.lock'
+        proof = self.root / 'proof.sh'
+        proof.write_text(
+            f'"{sys.executable}" -c \'import fcntl,sys; gate=open(sys.argv[2]); f=open(sys.argv[1],"w"); '
+            'fcntl.flock(f,fcntl.LOCK_EX); print("lock holder ready",flush=True); '
+            f'gate.readline()\' "{lock}" "{fifo}"\n')
+        try:
+            with patch.object(prepare_grant, 'ROOT', self.root):
+                with self.assertRaises(subprocess.TimeoutExpired) as expired:
+                    prepare_grant._fetch_pin(1)
+                self.assertIn(b'lock holder ready', expired.exception.output or b'')
+                subprocess.run(['flock', '-w', '2', lock, 'true'], check=True, timeout=3)
+                proof.write_text('exit 124\n')
+                with self.assertRaises(subprocess.CalledProcessError) as child_exit:
+                    prepare_grant._fetch_pin(3)
+                self.assertEqual(child_exit.exception.returncode, 124)
+        finally:
+            os.write(gate, b'stop\n')
 
     def test_sparse_workspace_preserves_pin_and_candidate_and_full_imports_keep_sources(self):
         first = self.commit_example('2 = 2')
