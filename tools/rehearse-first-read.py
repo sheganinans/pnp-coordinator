@@ -102,6 +102,21 @@ def turn_budget_fixture(top, base, start, intake, cli, document, registry):
     _, request = intake(31, module='PEqualNP.FixtureManual')
     manual = cli('handoff', registry, 'admit', request)  # Lease-shaped, not native proof memory.
     peer = cli('persistent', state, 'budget-peer', 'Synthetic threshold peer.')
+
+    def research_peer(scope):
+        # Seed waiting research scopes at the same durable boundary used by
+        # operator research and temporary timer/rule launches.
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO scopes(id,kind) VALUES (?,'research')", (scope,))
+            db.execute('INSERT INTO scope_inputs VALUES (?,?)', (scope, PIN))
+            return db.execute(
+                """INSERT INTO agents(scope,parent,role,prompt,phase,since)
+                   VALUES (?,?,'research_lead','Synthetic threshold research.','waiting',?) RETURNING id""",
+                (scope, peer, time.time_ns() // 1_000_000),
+            ).fetchone()[0]
+
+    research = research_peer('research:101')
+    temporary = research_peer('research:timer:fixture:102')
     wait_for(lambda: all(agent_phase(state, agent) == 'waiting'
                          for agent in (lead, specialist, manual, peer)))
 
@@ -121,14 +136,13 @@ def turn_budget_fixture(top, base, start, intake, cli, document, registry):
                     (agent,),
                 ).fetchone() == ('model turn budget exhausted',)
 
-    for agent in (lead, specialist):
-        check(agent, 50, True)
+    for agent in (peer, research):
+        check(agent, 3000, True)
+        check(agent, 50_000, True)
+    for agent in (lead, specialist, manual, temporary):
         check(agent, 2999, True)
         check(agent, 3000, False)
-    for agent in (peer, manual):
-        check(agent, 49, True)
-        check(agent, 50, False)
-    print('PASS: ABI13 leased lead/specialist get 3000; persistent and lease-shaped manual work retain 50')
+    print('PASS: ABI13 persistent and ordinary research uncapped; proof, manual and temporary agents cap at 3000')
 
 
 def memory_fixture(top, base, start, intake, cli, document, registry):

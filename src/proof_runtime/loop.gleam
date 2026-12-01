@@ -580,14 +580,10 @@ fn next_claim(state: State, lane: String, eligible: List(Int)) {
 }
 
 fn model_turn_available(db: store.Db, a: store.Agent) -> Bool {
-  // Keep the ordinary peer and manual-grant envelope. A lease-shaped name
-  // alone does not authorize the larger budget.
-  a.turns < 50 || {
-    a.turns < 3_000 && store.ordinary_scope(a.scope)
-    && { a.role == "lead" && a.parent == 0 || a.role == "specialist" && a.parent > 0 }
+  a.turns < 3_000 || {
+    peer_owned(a) && !string.starts_with(a.scope, timer_peer_prefix)
     && journal.query(
-      "SELECT 1 FROM ordinary_proof_memory m
-       JOIN admission_receipts r ON r.grant_id=m.scope WHERE m.scope=?",
+      "SELECT 1 FROM scopes WHERE id=? AND kind IN ('persistent','research')",
       db,
       [sqlight.text(a.scope)],
       decode.field(0, decode.int, decode.success),
