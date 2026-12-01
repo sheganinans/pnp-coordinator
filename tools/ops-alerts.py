@@ -254,6 +254,11 @@ def main():
     native.add_argument('--tool-diagnostics', action='store_true',
                         help='read committed native tool diagnostic codes')
     native.add_argument('--once', action='store_true')
+    pending = commands.add_parser('tool-pending', help='list one page of redacted unhandled tool alerts')
+    pending.add_argument('alert_state', type=Path)
+    ack = commands.add_parser('tool-ack', help='acknowledge exact handled tool alert IDs')
+    ack.add_argument('alert_state', type=Path)
+    ack.add_argument('ids', nargs='+')
     args = parser.parse_args()
     if args.source == 'native' and bool(args.registry) != bool(args.alert_state):
         native.error('--registry and --alert-state must be provided together')
@@ -266,6 +271,10 @@ def main():
     try:
         if args.source == 'journal':
             watch_journal(args.since, args.once)
+        elif args.source == 'tool-pending':
+            print(json.dumps(provider_error_alerts.pending_tools(args.alert_state)))
+        elif args.source == 'tool-ack':
+            print(json.dumps({'removed': provider_error_alerts.ack_tools(args.alert_state, args.ids)}))
         else:
             os.umask(0o077)
             return watch_native(args.state.resolve(), args.stop_dir, args.once,
@@ -273,7 +282,7 @@ def main():
                                 args.evidence_state, args.provider_errors, args.tool_diagnostics)
     except BrokenPipeError:
         return 1
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
         emit(args.source, 'attachment failed; inspect the source before retrying')
         return 1
     return 0

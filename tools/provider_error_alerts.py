@@ -3,6 +3,7 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+import re
 import sqlite3
 import time
 
@@ -23,6 +24,8 @@ TOOL_KIND = 'native_tool_diagnostic_v1'
 TOOL_CODES = ('deadline', 'output_limit', 'runtime_refused')
 PAGE_SIZE = 64
 ALERTS_PER_SCOPE = 2
+PENDING_PAGE = 24
+TOOL_ID = re.compile(r'[a-f0-9]{64}\Z')
 
 
 def _page_query(codes, lane_predicate, end_predicate=''):
@@ -105,7 +108,7 @@ def _page(db, registry, router, scope, gap, take, route, tools):
                 if not (seen & bit):
                     if len(codes) >= ALERTS_PER_SCOPE:
                         break  # Leave the next diagnostic for the following scan.
-                    codes.append(code)
+                    codes.append((event_seq, code))
                     seen |= bit
             end = event_seq
         return database, files, receipt, binding, end, _anchor(worker, scope, end), codes, seen
@@ -117,6 +120,46 @@ def scan(owner, registry, state, now_ms, safe):
 
 def scan_tools(owner, registry, state, now_ms, safe):
     return _scan(owner, registry, state, now_ms, safe, tools=True)
+
+def pending_tools(state):
+    """Return one ordered redacted page without advancing or acknowledging it."""
+    with _read(state) as db:
+        if not _tool_outbox(db):
+            return []
+        rows = db.execute(
+            'SELECT id, code FROM tool_diagnostic_pending ORDER BY rowid LIMIT ?', (PENDING_PAGE,),
+        ).fetchall()
+        if any(not TOOL_ID.fullmatch(event_id) or code not in TOOL_CODES for event_id, code in rows):
+            raise ValueError('invalid pending tool diagnostic')
+        return [{'id': event_id, 'code': code} for event_id, code in rows]
+
+
+def ack_tools(state, ids):
+    """Forget only exact handled IDs; retries never affect another event."""
+    if (not 0 < len(ids) <= PENDING_PAGE or len(set(ids)) != len(ids)
+            or any(not TOOL_ID.fullmatch(event_id) for event_id in ids)):
+        raise ValueError('invalid tool diagnostic acknowledgment batch')
+    with closing(sqlite3.connect(state.resolve().as_uri() + '?mode=rw', uri=True, timeout=0.05)) as db, db:
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('BEGIN IMMEDIATE')
+        if not _tool_outbox(db):
+            raise ValueError('missing tool diagnostic outbox')
+        placeholders = ','.join('?' for _ in ids)
+        return db.execute(f'DELETE FROM tool_diagnostic_pending WHERE id IN ({placeholders})', ids).rowcount
+
+
+def _tool_outbox(db):
+    tables = {name for name, in db.execute('''SELECT name FROM sqlite_schema WHERE type='table' AND name IN
+        ('tool_diagnostic_pending','intake_control','handoff_registry','scopes')''')}
+    if tables - {'tool_diagnostic_pending'}:
+        raise ValueError('alert state is a source database')
+    return 'tool_diagnostic_pending' in tables
+
+
+def _tool_event_id(scope, binding, seq, code):
+    return sha256(json.dumps(('native_tool_alert_v1', scope, binding, seq, code),
+                             separators=(',', ':')).encode()).hexdigest()
+
 
 
 def _scan(owner, registry, state, now_ms, safe, *, tools):
@@ -139,15 +182,18 @@ def _scan(owner, registry, state, now_ms, safe, *, tools):
     router, routes = _routes(registry, admitted)
     pending, incomplete = {}, False
     with closing(sqlite3.connect(state, timeout=0.05)) as db, db:
+        if tools:
+            db.execute('PRAGMA synchronous=FULL')
         db.execute('BEGIN IMMEDIATE')
         # Never write observer state into a source database, even through an alias.
-        if db.execute('''SELECT 1 FROM sqlite_schema WHERE name IN
-                         ('intake_control','handoff_registry','scopes') LIMIT 1''').fetchone():
-            raise ValueError('alert state is a source database')
+        _tool_outbox(db)
         if tools:
             db.execute('''CREATE TABLE IF NOT EXISTS tool_diagnostic_cursor (
                 scope TEXT PRIMARY KEY, binding TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq>=0),
                 anchor TEXT NOT NULL, seen INTEGER NOT NULL CHECK (seen BETWEEN 0 AND 7)
+            )''')
+            db.execute('''CREATE TABLE IF NOT EXISTS tool_diagnostic_pending (
+                id TEXT NOT NULL UNIQUE, code TEXT NOT NULL
             )''')
             # A scope is the hash of a particular grant. Retain dedup for all held
             # grants (even if not admitted), with at most five rows and three bits
@@ -186,11 +232,15 @@ def _scan(owner, registry, state, now_ms, safe, *, tools):
                 db.execute('''INSERT INTO tool_diagnostic_cursor VALUES (?,?,?,?,?)
                     ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq,anchor=excluded.anchor,seen=excluded.seen
                     WHERE binding=excluded.binding AND seq<excluded.seq''', (scope, binding, seq, anchor, seen))
+                db.executemany('INSERT INTO tool_diagnostic_pending VALUES (?,?)', (
+                    (_tool_event_id(scope, binding, event_seq, code), code)
+                    for event_seq, code in codes
+                ))
             else:
                 db.execute('''INSERT INTO provider_error_cursor VALUES (?,?,?,?)
                     ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq,anchor=excluded.anchor
                     WHERE binding=excluded.binding AND seq<excluded.seq''', (scope, binding, seq, anchor))
-            alerts.extend(codes)
+            alerts.extend(code for _, code in codes)
         finalized_at = now_ms + int((time.monotonic() - started) * 1000)
         if (_leases(owner, finalized_at) != rows or _routes(registry, admitted) != (router, routes)
                 or (tools and _leases(owner, 0) != held_rows)
@@ -199,6 +249,6 @@ def _scan(owner, registry, state, now_ms, safe, *, tools):
         if not safe():
             db.rollback()
             return [], False
-        # Commit before handing off to stdout. A crash or broken pipe after this point
-        # may lose an alert; it must not cause that diagnostic to be emitted again.
+        # Keep the coalescing cursor and pending records in one commit. Stdout
+        # is advisory; only a receiver's exact acknowledgment drains pending.
     return alerts, incomplete

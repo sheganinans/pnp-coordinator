@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 import time
 from unittest import TestCase
 
+from provider_error_alerts import PENDING_PAGE, TOOL_CODES, scan_tools
+
 
 WATCHER = Path(__file__).with_name('ops-alerts.py').resolve()
 KIND = 'native_provider_diagnostic_v1'
@@ -345,3 +347,54 @@ class ProviderErrorAlerts(TestCase):
         self.assertEqual(self.watch(tool_opt_in=True), [])
         with closing(sqlite3.connect(self.state)) as db:
             self.assertEqual(db.execute('SELECT scope FROM tool_diagnostic_cursor').fetchall(), [(scope,)])
+
+    def pending_command(self, command, *ids):
+        done = subprocess.run([sys.executable, str(WATCHER), command, str(self.state), *ids],
+                              text=True, capture_output=True, timeout=8, check=True)
+        return json.loads(done.stdout)
+
+    def test_tool_pending_commits_with_cursor_and_survives_lost_stdout_and_stop(self):
+        self.commit_attempt('deadline', lane='cheap', kind=TOOL_KIND)
+        safety = iter([True, False])
+        self.assertEqual(scan_tools(self.owner, self.registry, self.state, self.now,
+                                    safety.__next__), ([], False))
+        self.assertEqual(self.pending_command('tool-pending'), [])
+        scan_tools(self.owner, self.registry, self.state, self.now, lambda: True)
+        # Simulate losing the result before the first console write.
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        [record] = self.pending_command('tool-pending')
+        self.assertEqual(set(record), {'id', 'code'})
+        self.assertRegex(record['id'], r'^[a-f0-9]{64}$')
+        self.assertEqual(record['code'], 'deadline')
+        (self.stop / 'STOP').touch()
+        sql(self.owner, 'UPDATE intake_leases SET terminal=1 WHERE lease=?', LEASE)
+        self.assertEqual(self.pending_command('tool-pending'), [record])
+        self.assertEqual(self.pending_command('tool-ack', 'a' * 64), {'removed': 0})
+        self.assertEqual(self.pending_command('tool-ack', record['id']), {'removed': 1})
+        self.assertEqual(self.pending_command('tool-ack', record['id']), {'removed': 0})
+        self.assertEqual(self.pending_command('tool-pending'), [])
+
+    def test_tool_pending_drains_257_exact_observed_ids_over_bounded_pages(self):
+        for i in range(86):
+            agent = AGENT + i
+            lease = f'bulk-fixture-{i}' if i else LEASE
+            scope = self.admit(lease, f'L-bulk-fixture-{i}', 1 + i, agent) if i else self.scope
+            for j, code in enumerate(TOOL_CODES[:2] if i == 85 else TOOL_CODES):
+                self.commit_attempt(code, attempt=ATTEMPT + 3 * i + j, agent=agent, scope=scope,
+                                    lane='cheap', kind=TOOL_KIND)
+            for _ in range(2):
+                _, incomplete = scan_tools(self.owner, self.registry, self.state, self.now, lambda: True)
+                self.assertFalse(incomplete)
+            sql(self.owner, 'UPDATE intake_leases SET terminal=1 WHERE lease=?', lease)
+        ids, sizes, codes = set(), [], []
+        while page := self.pending_command('tool-pending'):
+            batch = [row['id'] for row in page]
+            self.assertEqual(len(set(batch)), len(batch))
+            self.assertFalse(ids.intersection(batch))
+            sizes.append(len(batch))
+            ids.update(batch)
+            codes.extend(row['code'] for row in page)
+            self.assertEqual(self.pending_command('tool-ack', *batch), {'removed': len(batch)})
+        self.assertEqual(sizes, [PENDING_PAGE] * 10 + [17])
+        self.assertEqual(codes, [*TOOL_CODES] * 85 + list(TOOL_CODES[:2]))
+        self.assertEqual(self.watch(tool_opt_in=True), [])
