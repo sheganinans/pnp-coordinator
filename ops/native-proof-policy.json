@@ -2,5 +2,5 @@
   "version": 1,
   "order": "ledger",
   "retained_notes": 3,
-  "guidance": "The brief is the source of proof guidance. You choose the proof route."
+  "guidance": "The brief is the source of proof guidance. You choose the proof route. For scoped completion action finish, use exactly one honest reason: hypothesis_too_weak, missing_lemma, statement_seems_false, does_not_elaborate, out_of_time, or other. Example arguments when the missing lemma is the actual blocker: {\"action\":\"finish\",\"reason\":\"missing_lemma\",\"evidence\":\"The induction step lacks a bound for all inputs.\"} Use your actual first blocker and evidence; do not guess a reason or wait for review."
 }
