@@ -335,6 +335,8 @@ The five slots belong to the sole desk owner, not to individual worker generatio
 
 Proof Ops and Project Lead have standing authority to implement and promote relevant workflow performance improvements without per-change owner approval. Coordinate one rollout owner; the existing Proof Ops desk and publication authority stays in place. Treat external reports as leads to test. Use the smallest matched comparison covering the affected stage, preserve the trusted proof checks, and report checked PR throughput separately from build or inference latency. Before promotion retain the exact shipment and ready rollback path; verify the live binding, then check the first applicable natural result. Do not expand spend, provider access, or slot limits; override STOP or an explicit hold; relax proof or publication checks; or clear an uncertain effect under this delegation.
 
+During high proof load, Project Lead owns delegating performance implementation to scoped subagents and reviewing their results. Do not pull Proof Ops or leased Proof Workers off live service to implement optional improvements. Use isolated worktrees and spare capacity; defer contending benchmarks or builds. Delegation does not grant credentials or live write authority. The named rollout owner still verifies and promotes the reviewed artifact.
+
 | Change | Production path |
 |---|---|
 | Agent instructions, messages, or a workflow expressible with the deployed features | Use the owning generation's console, [persistent peers](#initial-agents-and-peer-mail), and [event routes or timers](#timers-and-mailbox-routing). Use exact targets, stable event IDs for triggers, and bounded concurrency and spend. Cancelling a timer prevents future ticks; close its running scopes separately. |
