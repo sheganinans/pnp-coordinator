@@ -11,6 +11,7 @@ import _upstream_controls as upstream
 import desk
 import lifecycle
 import lifecycle_publish as publisher
+import own_publication
 
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
@@ -144,6 +145,15 @@ class Runner:
         desk._guard_stop(self.work)
         if upstream.terminal_step(job['gap']):
             self.settle(job, STEP_TERMINAL)
+            return
+        try:
+            prior = own_publication.find_open(self.work, job['receipt'])
+        except own_publication.Unverified as exc:
+            raise publisher.PublishError('Earlier own publication unverified; no fork write attempted.') from exc
+        if prior is not None:
+            desk._guard_stop(self.work)
+            desk.require_unfenced_publication(self.work, job['gap'])
+            self.settle(job, f'Exact earlier own PR #{prior.pr} remains open at {prior.head}; no new fork write.')
             return
         desk._guard_stop(self.work)
         desk.require_unfenced_publication(self.work, job['gap'])

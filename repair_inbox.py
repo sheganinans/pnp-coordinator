@@ -70,14 +70,15 @@ class ObservationError(RuntimeError):
     """The available evidence could not be checked without guessing."""
 
 
-def get(route, *, log=False, missing=False):
+def get(route, *, log=False, missing=False, deadline=None):
     label = 'GitHub read'
     argv = [publish._tool('gh'), 'api', '--hostname', 'github.com', '--method', 'GET']
     if missing:
         argv.append('--include')
     code, output, _ = publish._exec([*argv, f'repos/{publish.REPO}/{route}'], label,
                                     publish._network_env(github=True), cwd=publish.ROOT,
-                                    deadline=publish.GH_TIMEOUT, output_limit=4 * 1024 * 1024)
+                                    deadline=publish.GH_TIMEOUT if deadline is None else deadline,
+                                    output_limit=4 * 1024 * 1024)
     if missing:
         headers, separator, body = output.partition(b'\r\n\r\n')
         if not separator:

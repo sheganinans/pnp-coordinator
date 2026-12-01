@@ -187,6 +187,10 @@ class Sweep:
             else:
                 if result['state'] == 'settled':
                     self.outcomes[lease] = ('settled', _run_fields(self.work, result['run'], result['ref']))
+                elif result['state'] == 'own-pr-queued':
+                    self.outcomes[lease] = ('own-pr-queued', {
+                        **_run_fields(self.work, result['run']), 'pr': result['pr'], 'head': result['head'],
+                    })
                 # Success is announced only from the committed lead_job row.
 
     def step(self):

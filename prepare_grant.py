@@ -13,6 +13,7 @@ import time
 import desk
 import lifecycle
 import native_dispatch
+import own_publication
 from brief import UnsupportedCheckerMode, add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
@@ -99,7 +100,7 @@ def _eligible_receipt(work, db, gap, expected_lease, now):
     return row['id'], row['receipt']
 
 
-def _queue_accepted_release(work, gap, token, clock):
+def _queue_undispatched_other(work, gap, token, clock):
     _guard_stop(work)
     with desk._local_writer(work) as db:
         now = clock()
@@ -228,6 +229,22 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             phase = 'workspace'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
+            if expected_lease is not None:
+                phase = 'own_pr'
+                try:
+                    prior = own_publication.find_open(work, receipt_data)
+                except own_publication.Unverified:
+                    # Unknown is not a closeout. Recheck before any new fork effect.
+                    prior = None
+                if prior is not None:
+                    desk.require_unfenced_publication(work, gap)
+                    prior_evidence = prior.evidence()
+                    (run / 'own-pr-preflight.json').write_text(json.dumps(prior_evidence, indent=2) + '\n')
+                    note.write_text(f'# {gap}\n\nExact prior own PR #{prior.pr} remains open; do not dispatch. '
+                                    '[Head and blob](own-pr-preflight.json).\n')
+                    _queue_undispatched_other(work, gap, token, clock)
+                    return {'gap': gap, 'run': str(run), 'state': 'own-pr-queued', **prior_evidence}
+            phase = 'workspace'
             ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
         phase = 'bind'
         if not present or expected_lease is None:
@@ -240,7 +257,7 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                             '[Exact brief](brief.md), `tree/`, `scratch/`. Prepared; lead not yet dispatched.\n'))
         if present and expected_lease is not None:
             phase = 'settle'
-            _queue_accepted_release(work, gap, token, clock)
+            _queue_undispatched_other(work, gap, token, clock)
         result = {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
         if not present:
             _guard_stop(work)
