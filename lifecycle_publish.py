@@ -18,6 +18,7 @@ import unicodedata
 
 import desk
 from brief import checker_mode, only_core_imports, receipt_fields
+from check import BUILD_TIMEOUT_CAP
 from desk import uuid_ok
 from verdict import REPO
 
@@ -36,7 +37,7 @@ GIT_LOCAL = 45
 GIT_FETCH = 90
 GIT_COLD_CACHE_FETCH = 1800
 GH_TIMEOUT = 15
-CHECK_TIMEOUT = 15 * 60
+CHECK_TIMEOUT = BUILD_TIMEOUT_CAP
 LOG_LIMIT = 128 * 1024
 SOURCE_LIMIT = 512 * 1024
 READY_FIELDS = {'ready_at', 'base', 'gap', 'mode', 'verifier', 'path', 'git_blob', 'statement_sha256'}
@@ -472,6 +473,12 @@ def verify(work, job, stage):
         _save(stage / 'check.log', log.encode())
         if code is None:
             raise CheckTimedOut(f'isolated checker exceeded {CHECK_TIMEOUT}s; no verdict, see check.log')
+        if code == 124 and output:
+            timeout = _json(output, 'isolated checker deadline')
+            seconds = timeout.get('build_timeout_s')
+            _require(type(seconds) is int and 0 < seconds <= CHECK_TIMEOUT
+                     and timeout.keys() == {'build_timeout_s'}, 'invalid isolated checker deadline response')
+            raise CheckTimedOut(f'isolated build exceeded {seconds}s; no verdict, see check.log')
         if code:
             if reason := _rejection(code, log):
                 raise Rejected(reason)

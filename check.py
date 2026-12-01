@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -17,6 +18,18 @@ from brief import receipt_fields
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / '.workdir'
 BASE = WORK / 'proofs'
+
+# First-run budget from upstream authoritative.yml. Reruns/reductions are not
+# part of this build-only path. The outer cap also bounds the sandbox preamble.
+BUILD_TIMEOUT_BASE = 1200
+BUILD_TIMEOUT_PER_OUTSIDE = 240
+BUILD_TIMEOUT_CAP = 2700
+
+
+def _build_budget(out):
+    with (out / 'outside-imports.txt').open('rb') as modules:
+        return min(BUILD_TIMEOUT_BASE + BUILD_TIMEOUT_PER_OUTSIDE * sum(line != b'\n' for line in modules),
+                   BUILD_TIMEOUT_CAP)
 
 
 def git(tree, *args):
@@ -29,16 +42,31 @@ def _build_only(gap, source, out, env, lock):
     errors = (b'error: ' + relative + b':', b'error: ./' + relative + b':',
               b'error: ' + os.fsencode(source) + b':')
     command = ['bash', ROOT / 'proof.sh', 'build', '+' + gap['module']]
+    deadline = _build_budget(out)
     with tempfile.TemporaryFile(dir=out) as log:
-        result = subprocess.run(command, env={**env, 'LAKE_ARTIFACT_CACHE': 'false'},
-                                stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock.fileno(),))
+        with subprocess.Popen(command, env={**env, 'LAKE_ARTIFACT_CACHE': 'false'},
+                              stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock.fileno(),),
+                              start_new_session=True) as proc:
+            try:
+                code = proc.wait(timeout=deadline)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                code = None
         log.seek(0)
         shutil.copyfileobj(log, sys.stderr.buffer)
-        if result.returncode:
+        if code is None:
+            print(f'pinned build timed out after {deadline}s', file=sys.stderr)
+            print(json.dumps({'build_timeout_s': deadline}))
+            sys.exit(124)
+        if code:
             log.seek(0)
-            if result.returncode == 1 and any(line.startswith(errors) for line in log):
+            if code == 1 and any(line.startswith(errors) for line in log):
                 sys.exit(f"REJECTED (does-not-compile): {gap['module']} did not build at its pinned source")
-            sys.exit(f'check: pinned build failed before readiness (exit {result.returncode})')
+            sys.exit(f'check: pinned build failed before readiness (exit {code})')
 
 
 def main():

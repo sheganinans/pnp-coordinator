@@ -10,6 +10,7 @@ import sys
 import unittest
 from unittest.mock import call, patch
 
+import check
 import lifecycle_publish as publish
 import race
 
@@ -127,6 +128,49 @@ class PublicationBoundaries(unittest.TestCase):
                 with self.assertRaisesRegex(publish.PublishError, r'exit 124') as result:
                     publish.verify(work, candidate(), stage)
             self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
+
+    def test_build_deadline_uses_guard_closure_not_direct_import_count(self):
+        root = self.work()
+        closure = root / 'outside-imports.txt'
+        closure.write_text('')
+        self.assertEqual(check._build_budget(root), 1200)
+        closure.write_text('PEqualNP.Outside.L_meta_1\nPEqualNP.Outside.L_meta_2\n')
+        self.assertEqual(check._build_budget(root), 1680)
+        closure.write_text(''.join(f'PEqualNP.Outside.L_meta_{i}\n' for i in range(16)))
+        self.assertEqual(check._build_budget(root), 2700)
+
+    def test_isolated_build_reports_real_deadline_not_literal_exit_124(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        # Run the real build wrapper in a child process with a one-second
+        # budget and a shell stand-in for Lake; no Lean or network is needed.
+        script = work / 'proof.sh'
+        script.write_text(f"exec {quote(sys.executable)} -c 'import time; time.sleep(30)'\n")
+        (work / 'outside-imports.txt').touch()
+        path = str(Path(shutil.which('bash')).parent)
+        program = f'''
+from pathlib import Path
+import check
+check.ROOT = Path({str(work)!r})
+check.BUILD_TIMEOUT_BASE = 1
+with (check.ROOT / 'test.lock').open('ab') as lock:
+    check._build_only({{'file': {PATH!r}, 'module': {MODULE!r}}}, check.ROOT / 'source',
+                      check.ROOT, {{'PATH': {path!r}}}, lock)
+'''
+        sandbox = [sys.executable, '-B', '-c', f'import sys; sys.path.insert(0, {str(race.ROOT)!r});\n' + program]
+        stage = work / 'verify' / 'build-deadline'
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', return_value=(PIN, None, None, None)),
+              patch.object(publish, '_sandbox', return_value=sandbox),
+              patch.object(publish, 'CHECK_TIMEOUT', 5)):
+            with self.assertRaisesRegex(publish.CheckTimedOut, 'isolated build exceeded 1s; no verdict'):
+                publish.verify(work, candidate(), stage)
+            self.assertIn('pinned build timed out after 1s', (stage / 'check.log').read_text())
+            script.write_text('exit 124\n')
+            with self.assertRaisesRegex(publish.PublishError, 'did not produce readiness') as result:
+                publish.verify(work, candidate(), stage)
+            self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
+            self.assertFalse((stage / 'publisher-ready.json').exists())
 
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):
