@@ -625,23 +625,31 @@ def brief(args):
             "Pass relevant excerpts and their limits to specialists, not the tool.",
         ])
         search_tools = Path(__file__).resolve().parent / ".workdir" / "search-tools"
-        solver_bin = search_tools / "pysat-1.9.dev25-r1" / "bin"
+        pysat = Path(os.environ.get("PNP_PYSAT_PYTHON", ""))
+        # Keep the venv entrypoint, not the resolved interpreter behind its symlink.
+        if not (pysat.is_absolute() and pysat.is_file() and os.access(pysat, os.X_OK)):
+            pysat = None
         proof_bin = search_tools / "nix-21a67dc47014" / "bin"
         if replay is not None and all(note_blobs.get(path) == blob for path, blob in pair_promise.ANCHORS.items()):
             script = Path(pair_promise.__file__).resolve()
             command = 'timeout 15s prlimit --as=536870912: -- ' + shlex.join(
                 [sys.executable, str(script), *map(str, replay)])
-            shared_command = 'timeout 15s prlimit --as=536870912: -- ' + shlex.join(
-                [str(solver_bin / "python"), str(script), *map(str, replay), "--shared-dag"])
             sections.extend([
                 "## Optional pair-promise witness replay",
                 f"Accepted example: `{pair_promise.EXAMPLE}` at the proof pin above. "
                 "The posted statement matches its singleton/pair evaluator shape and the pinned definitions match. "
                 "Run from assigned scratch if this is a new route for this run:",
                 fence(command, "sh"),
-                "If formula synthesis misses and a second search is warranted, try bounded shared-DAG synthesis "
-                "with the shared SAT Python:",
-                fence(shared_command, "sh"),
+            ])
+            if pysat is not None:
+                shared_command = 'timeout 15s prlimit --as=536870912: -- env -u LD_LIBRARY_PATH ' + shlex.join(
+                    [str(pysat), str(script), *map(str, replay), "--shared-dag"])
+                sections.extend([
+                    "If formula synthesis misses and a second search is warranted, try bounded shared-DAG synthesis "
+                    "with the selected PySAT Python:",
+                    fence(shared_command, "sh"),
+                ])
+            sections.extend([
                 "A `witness` includes an explicit Lean circuit and a replay of every ordered pair. "
                 "Use the example's proof pattern and submit only the exact Lean-checked candidate. "
                 "`no_witness` or a timeout is not a circuit lower bound. ",
@@ -650,14 +658,24 @@ def brief(args):
         sections.extend([
             "## Optional local search tools",
             "Use search only when it can resolve a specific blocker on a viable proof route; it is not a required step.",
-            "Leads and specialists may use these shared tools from scratch without asking Main. "
-            "Pass the relevant path and scratch limits to any specialist who needs them. "
-            "Do not modify these installations or wait for a missing tool.",
-            fence(f"SAT_BIN={shlex.quote(str(solver_bin))}\n"
-                  f"PROOF_TOOLS_BIN={shlex.quote(str(proof_bin))}", "sh"),
-            "`SAT_BIN`: CaDiCaL and PySAT (CaDiCaL/Glucose). `PROOF_TOOLS_BIN`: "
-            "`yosys`/`yosys-abc` for candidate circuits, `z3`/`cvc5` for bit-vector or arithmetic constraints, "
-            "nauty `labelg`/`bliss` for graph canonicalization, and `drat-trim`/`lrat-check` for CNF certificates.",
+            "Use the available shared tools from assigned scratch without asking Main. Pass the exact path and "
+            "scratch limits to specialists. Do not modify these installations or wait for a missing tool. "
+            "Do not fall back to the raw Lean-bundled CaDiCaL CLI; it requires separate runtime qualification.",
+        ])
+        if pysat is not None:
+            sections.extend([
+                fence(f"PYSAT_PYTHON={shlex.quote(str(pysat))}", "sh"),
+                "Use `env -u LD_LIBRARY_PATH \"$PYSAT_PYTHON\"` with `python-sat` 1.9.dev25 and the "
+                "`cadical195` or `glucose4` Python backend. These are not the Lean-bundled CaDiCaL 2.1.2 CLI.",
+            ])
+        if proof_bin.is_dir() and os.access(proof_bin, os.X_OK):
+            sections.extend([
+                fence(f"PROOF_TOOLS_BIN={shlex.quote(str(proof_bin))}", "sh"),
+                "`PROOF_TOOLS_BIN`: `yosys`/`yosys-abc` for candidate circuits, `z3`/`cvc5` for bit-vector "
+                "or arithmetic constraints, nauty `labelg`/`bliss` for graph canonicalization, "
+                "and `drat-trim`/`lrat-check` for CNF certificates.",
+            ])
+        sections.extend([
             "Replay synthesized witnesses under the exact gate basis, size rule and posted semantics. "
             "Preserve marked vertices, colors and input roles when reducing graph symmetries.",
             "Run searches in assigned scratch with time, memory and trace-size bounds. Use `prlimit` on the "

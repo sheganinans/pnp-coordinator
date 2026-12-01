@@ -150,7 +150,7 @@ Use the same regex for `notify`. Check the existing journal and live status firs
 
 ### Shared search tools
 
-Leads and their specialists may use the optional local tools from assigned scratch without asking Main. New briefs list `SAT_BIN` and `PROOF_TOOLS_BIN`; pass the paths and bounds to specialists. Main provisions the cache once, outside grant preparation, dispatch and the trusted checker. Never install packages per grant or modify a shared environment. If a tool is missing, continue without it.
+Leads and their specialists may use optional local tools from assigned scratch without asking Main. Future briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` when the local suite directory is accessible. Pass the available paths and bounds to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
 
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 
@@ -181,7 +181,9 @@ PY
 done
 ```
 
-Before passing `SAT_BIN` to leads, run the CLI and exercise `CardEnc.atmost` with both advertised backends with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. Preserve older versioned setups for active runs and retained replays.
+Before selecting a PySAT environment, exercise `CardEnc.atmost` and SAT/UNSAT with the `cadical195` and `glucose4` backends with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. These are Python backends, not the Lean-bundled CaDiCaL 2.1.2 CLI. CLI use (including the provisioning smoke below) requires a separately runnable CLI; do not fall back to the raw Lean executable.
+
+Set `PNP_PYSAT_PYTHON` to the exact approved absolute venv `bin/python` path in the preparation environment. To print the existing EC2 dispatch recipe with this selection, run `PNP_PYSAT_PYTHON="$SAT_ENV/bin/python" bash ops/ec2-workers.sh plan dispatch`; only the dispatch service receives it. An unset, relative, missing or non-executable path is omitted from new briefs and does not block preparation. Keep the venv entrypoint even if it is a symlink, and preserve older versioned setups while active runs or retained replays use them.
 
 On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` after the SAT setup above. It GC-roots the pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after running solver, canonicalization, synthesis and certificate smoke checks. No executable is copied into a proof worktree.
 
@@ -192,11 +194,10 @@ On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `ba
 | nauty `labelg`, `bliss` | Isomorphic graph cases recur. Preserve colors, pinned vertices and input roles; do not collapse distinct hypotheses. |
 | `drat-trim`, `lrat-check` | Verify a concrete UNSAT trace, or convert DRAT to LRAT with `drat-trim INPUT.cnf TRACE.drat -L TRACE.lrat` and independently check it with `lrat-check INPUT.cnf TRACE.lrat`. This proves only the CNF result; a Lean proof must also justify the encoding and use an accepted certificate proof path. |
 
-Example from assigned scratch, using `SAT_BIN` from the brief:
+Example from assigned scratch, using `PYSAT_PYTHON` from the brief:
 
 ```sh
-timeout 60s prlimit --as=268435456: --fsize=67108864: -- "$SAT_BIN/cadical" input.cnf
-"$SAT_BIN/python" -c 'from importlib.metadata import version; print(version("python-sat"))'
+timeout 60s prlimit --as=268435456: --fsize=67108864: -- env -u LD_LIBRARY_PATH "$PYSAT_PYTHON" search.py
 ```
 
 Set search limits on the command (`prlimit`) or in a subshell (`(ulimit -v …; exec command)`). A bare `ulimit` in a persistent tool shell also caps later Lean builds and can make Lake fail to create threads.
@@ -454,7 +455,7 @@ Use the posted statement, not its title or leaderboard credit, to define the fam
 
 Reuse the invariant or certificate construction, not an unrelated conclusion. An exactly applicable helper from pinned accepted source can be ported into the assigned file's helper namespace; independent reimplementation is not required. Port only its necessary dependencies, retain applicable notices, identify adaptations and cite the source commit and path in checker-safe comments. Verify the posted statement and dependency list through the pinned checker. Preserve generators, replay commands, per-instance assumptions, bounds and failure evidence outside the PR. Value submissions are a separate upstream mode and not supported by this ordinary-proof loop.
 
-Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS MASK GATE_BOUND` from scratch, with the pinned example [`L_meta_24157.lean`](https://github.com/open-goat/pequalnp-proofs/pull/34154). The brief requires the exact statement shape and unchanged evaluator, gate-count, and example blobs at the grant pin. The tool first offers bounded formula synthesis on care signatures for up to six inputs. If that misses and the route warrants a second check, run the brief's `--shared-dag` command with the shared PySAT Python. It searches circuits that can share gates, capped at 30,000 conflicts. Both commands have wall-clock and memory limits and independently check topology, size and every ordered input before emitting a Lean circuit. Use the usual pinned Lean checker; `no_witness`, `encoding_unsat`, or a timeout is not a circuit lower bound. Record which route found a witness and whether it led to a frozen candidate.
+Matching ordinary singleton/pair `FanInTwo` briefs offer `pair_promise.py INPUTS MASK GATE_BOUND` from scratch, with the pinned example [`L_meta_24157.lean`](https://github.com/open-goat/pequalnp-proofs/pull/34154). The brief requires the exact statement shape and unchanged evaluator, gate-count, and example blobs at the grant pin. The tool first offers bounded formula synthesis on care signatures for up to six inputs. If that misses and a second check is warranted, use the brief's `--shared-dag` command when it lists a selected `PYSAT_PYTHON`. It searches circuits that can share gates, capped at 30,000 conflicts. Both commands have wall-clock and memory limits and independently check topology, size and every ordered input before emitting a Lean circuit. Use the usual pinned Lean checker; `no_witness`, `encoding_unsat`, or a timeout is not a circuit lower bound. Record which route found a witness and whether it led to a frozen candidate.
 
 ## Frontier knowledge
 

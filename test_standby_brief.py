@@ -1,6 +1,9 @@
 import argparse
 import json
+import os
 from pathlib import Path
+import shlex
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -51,6 +54,30 @@ class StandbyBriefTests(unittest.TestCase):
             self.assertIn("## Optional pair-promise witness replay", witness)
             self.assertNotIn("**Reduction-first lead:**", witness)
             self.assertEqual(anchors, set(pair_promise.ANCHORS))
+
+            entrypoint = root / "approved env" / "bin" / "python"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.symlink_to(sys.executable)
+            blocked = root / "nonexecutable"
+            blocked.touch(mode=0o600)
+            without_opt_in = os.environ.copy()
+            without_opt_in.pop("PNP_PYSAT_PYTHON", None)
+            for selection in (None, root / "missing", "relative/python", entrypoint.parent, blocked, entrypoint):
+                with self.subTest(pysat=selection):
+                    env = (without_opt_in if selection is None else
+                           {**without_opt_in, "PNP_PYSAT_PYTHON": str(selection)})
+                    with patch.dict(os.environ, env, clear=True):
+                        rendered, _ = render(PAIR)
+                    self.assertNotIn("SAT_BIN=", rendered)
+                    self.assertIn("## Optional pair-promise witness replay", rendered)
+                    if selection == entrypoint:
+                        self.assertIn(f"PYSAT_PYTHON={shlex.quote(str(entrypoint))}", rendered)
+                        self.assertIn(f"env -u LD_LIBRARY_PATH {shlex.quote(str(entrypoint))} ", rendered)
+                        self.assertIn("--shared-dag", rendered)
+                        self.assertIn("`cadical195` or `glucose4`", rendered)
+                    else:
+                        self.assertNotIn("PYSAT_PYTHON=", rendered)
+                        self.assertNotIn("--shared-dag", rendered)
 
             lower, anchors = render(f"¬ ({PAIR})")
             self.assertIn("**Reduction-first lead:**", lower)

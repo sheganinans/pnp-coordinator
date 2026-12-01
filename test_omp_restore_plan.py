@@ -23,7 +23,7 @@ class OmpRestorePlanTests(unittest.TestCase):
         shutil.copyfile(Path(__file__).resolve().parent / 'ops/ec2-workers.sh', self.script)
         home = Path(stage.name) / 'home'
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith('XDG_') and key != 'PNP_BWRAP'}
+                    if not key.startswith('XDG_') and key not in ('PNP_BWRAP', 'PNP_PYSAT_PYTHON')}
         self.env.update(HOME=str(home), XDG_STATE_HOME=str(home / 'live state'),
                         XDG_RUNTIME_DIR=str(home / 'live runtime'))
 
@@ -63,6 +63,18 @@ class OmpRestorePlanTests(unittest.TestCase):
                     self.assertEqual(unit[unit.index(python):], [python, '-u', *argv])
         self.assertFalse((self.root / '.workdir').exists())
         self.assertFalse(runtime.exists())
+
+    def test_selected_pysat_environment_flows_only_to_preparation(self):
+        python = self.root / 'approved solver/bin/python'
+        self.env['PNP_PYSAT_PYTHON'] = str(python)
+        flag = f'--setenv=PNP_PYSAT_PYTHON={python}'
+        plan = self.plan('plan', 'dispatch')
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(flag, shlex.split(plan.stdout))
+        restore = self.plan('plan-restore')
+        self.assertEqual(restore.returncode, 0, restore.stderr)
+        commands = [shlex.split(line) for line in restore.stdout.splitlines()]
+        self.assertEqual([line[2] for line in commands if flag in line], ['--unit=pnp-ec2-dispatch.service'])
 
     def test_runtime_preflight_rejects_missing_or_old_checkout_runtime(self):
         work = self.root / '.workdir'

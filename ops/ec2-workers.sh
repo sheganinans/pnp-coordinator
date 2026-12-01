@@ -84,10 +84,14 @@ case ${1:-status} in
                 [[ -z ${2:-} || $name == "$2" ]] || continue
             fi
             matched=1
+            dispatch_env=()
+            if [[ $name == dispatch && -v PNP_PYSAT_PYTHON ]]; then
+                dispatch_env+=("--setenv=PNP_PYSAT_PYTHON=$PNP_PYSAT_PYTHON")
+            fi
             printf '%q ' systemd-run --user "--unit=pnp-ec2-$name.service" "--working-directory=$root" \
                 --property=Type=exec --property=Restart=on-failure --property=RestartSec=5s \
                 --property=TimeoutStopSec=90s --property=KillMode=control-group \
-                "${unit_env[@]}" \
+                "${unit_env[@]}" "${dispatch_env[@]}" \
                 "$runtime/python/bin/python3" -u "${entry[@]:1}"
             printf '\n'
         done
