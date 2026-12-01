@@ -103,12 +103,16 @@ def render(module, statement):
     return f'''import Mathlib
 import PEqualNP.Defs
 
-private def generated : PEqualNP.CircuitLowerBounds.Circuit :=
+namespace {module}
+
+def generated : PEqualNP.CircuitLowerBounds.Circuit :=
   ⟨[{lines}], {output}⟩
 
+end {module}
+
 theorem {module} : {term} := by
-  refine ⟨generated, ?_, by decide, by decide, by decide⟩
-  simp [PEqualNP.MetaComplexity.Monotone2, generated]
+  refine ⟨{module}.generated, ?_, by decide, by decide, by decide⟩
+  simp [PEqualNP.MetaComplexity.Monotone2, {module}.generated]
 '''
 
 
