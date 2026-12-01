@@ -1,5 +1,5 @@
 import { truncateToWidth, wrapTextWithAnsi } from '@oh-my-pi/pi-tui';
-import type { AgentView, DashboardSnapshot, SlotView } from './gleam-dashboard-types';
+import type { AgentView, AttemptView, CandidateView, DashboardSnapshot, SlotView } from './gleam-dashboard-types';
 
 export interface DashboardViewState {
   snapshot: DashboardSnapshot | null;
@@ -104,7 +104,7 @@ function leadSummary(slot: SlotView, now: number): string {
   if (roots.length !== 1) return 'Lead state unknown / unavailable';
   const lead = roots[0];
   const attempt = lead.attempt;
-  return `Lead #${lead.id} ${displayText(lead.phase)} | latest ${attempt
+  return `Lead #${lead.id} ${displayText(lead.phase)} | pending lane=${lead.phase === 'ready' ? text(lead.lane) : 'not ready'} | latest ${attempt
     ? `#${attempt.id} ${displayText(attempt.lane)}/${displayText(attempt.phase)} | ${attempt.endedAt === null
       ? `started ${age(attempt.startedAt, now)}` : `ended ${age(attempt.endedAt, now)}`}`
     : 'no attempt recorded'}`;
@@ -122,13 +122,108 @@ function publicationSummary(slot: SlotView): string {
     ? ` PR=${slot.publication.pr}` : slot.publication.state === 'confirmed' ? ' PR=?' : ''} | checked candidates=${count(slot.publication.checkedCandidates)}`;
 }
 
+function agentCounts(agents: AgentView[]): string {
+  let live = 0, running = 0, uncertain = 0, other = 0;
+  for (const agent of agents) {
+    if (['ready', 'waiting', 'running'].includes(agent.phase)) live++;
+    else if (agent.phase === 'uncertain') uncertain++;
+    else if (!['done', 'failed', 'cancelled'].includes(agent.phase)) other++;
+    if (agent.phase === 'running' && agent.attempt?.phase === 'running' && agent.attempt.endedAt === null) running++;
+  }
+  return `live/nonterminal=${live} running=${running} uncertain=${uncertain} other=${other} total=${agents.length}`;
+}
+
+function treeCounts(slot: SlotView): string {
+  if (!slot.available) return 'Agent / child counts unknown (original source unavailable)';
+  return `Agents ${agentCounts(slot.agents)} | children ${agentCounts(slot.agents.filter(agent => agent.parent !== null))}`;
+}
+
+function attemptSummary(attempt: AttemptView | null): string {
+  if (!attempt) return 'unknown / not recorded';
+  return `#${attempt.id} ${displayText(attempt.lane)}/${displayText(attempt.phase)}`;
+}
+
+function attemptMetrics(attempt: AttemptView): string {
+  const queue = attempt.queueMs === null ? '?' : `${attempt.queueMs}ms`;
+  const run = attempt.runMs === null ? '?' : `${attempt.runMs}ms`;
+  const peak = attempt.peakKiB === null ? '?' : `${attempt.peakKiB}KiB`;
+  return `queue=${queue} run=${run} peak=${peak}`;
+}
+
+function candidateLines(candidate: CandidateView, detail: boolean): string[] {
+  const diagnostic = candidate.diagnostic;
+  const lines = [
+    `Candidate #${candidate.attemptId} state=${displayText(candidate.state)} | freeze ${attemptSummary(candidate.freeze)} | verification ${attemptSummary(candidate.verification)}`,
+    diagnostic ? `  Diagnostic kind=${displayText(diagnostic.kind)} source=${displayText(diagnostic.source)} at=${timestamp(diagnostic.at)}`
+      : '  Diagnostic unknown / not recorded',
+  ];
+  if (detail) for (const [stage, attempt] of [['Freeze', candidate.freeze], ['Verification', candidate.verification]] as const) {
+    if (attempt) lines.push(`  ${stage} started ${timestamp(attempt.startedAt)} | ended ${timestamp(attempt.endedAt)} | ${attemptMetrics(attempt)}`);
+  }
+  return lines;
+}
+
+function evidenceLines(slot: SlotView, detail: boolean): string[] {
+  if (!detail) {
+    const states = new Map<string, number>();
+    const outcomes = new Map<string, number>();
+    const faults: { at: number | null; lines: string[] }[] = [];
+    for (const candidate of slot.candidates) {
+      states.set(candidate.state, (states.get(candidate.state) ?? 0) + 1);
+      if (candidate.diagnostic || ['infrastructure_fault', 'rejected'].includes(candidate.state) ||
+          [candidate.freeze, candidate.verification].some(attempt => attempt && ['failed', 'uncertain'].includes(attempt.phase))) {
+        const metrics = [['freeze', candidate.freeze], ['verification', candidate.verification]] as const;
+        faults.push({at:candidate.diagnostic?.at ?? candidate.verification?.endedAt ?? candidate.freeze?.endedAt ?? null,
+          lines:[...candidateLines(candidate, false),
+            ...metrics.flatMap(([stage, attempt]) => attempt ? [`  ${stage} ${attemptMetrics(attempt)}`] : [])]});
+      }
+    }
+    for (const outcome of slot.outcomes) {
+      outcomes.set(outcome.outcome, (outcomes.get(outcome.outcome) ?? 0) + 1);
+      if (outcome.diagnostic || ['infrastructure_fault', 'rejected'].includes(outcome.outcome) ||
+          ['failed', 'uncertain'].includes(outcome.attempt.phase)) {
+        const diagnostic = outcome.diagnostic;
+        faults.push({at:diagnostic?.at ?? outcome.attempt.endedAt,
+          lines:[`Attempt outcome ${attemptSummary(outcome.attempt)} outcome=${displayText(outcome.outcome)} | ${attemptMetrics(outcome.attempt)}`,
+            diagnostic ? `  Diagnostic kind=${displayText(diagnostic.kind)} source=${displayText(diagnostic.source)} at=${timestamp(diagnostic.at)}`
+              : '  Diagnostic unknown / not recorded']});
+      }
+    }
+    const lines = [
+      `Candidates observed=${slot.candidates.length}: ${states.size ? [...states].map(([state, n]) => `${displayText(state)}=${n}`).join(' ') : 'outcomes unknown / not recorded'} | unlinked freeze/verify outcomes=${slot.outcomes.length}${outcomes.size ? `: ${[...outcomes].map(([state, n]) => `${displayText(state)}=${n}`).join(' ')}` : ''}`,
+    ];
+    let latest = faults[0];
+    for (const fault of faults) if (fault.at !== null && (!latest || latest.at === null || fault.at > latest.at)) latest = fault;
+    if (latest) lines.push(`Fault evidence (${latest.at === null ? 'time unknown' : 'latest recorded time'}; full bounded records in detail):`, ...latest.lines);
+    return lines;
+  }
+  const lines = [`Candidates: ${slot.candidates.length} bounded records observed${slot.candidates.length === 0 ? '; candidate outcomes unknown / not recorded' : ''}`,
+    ...slot.candidates.flatMap(candidate => candidateLines(candidate, detail)),
+    `Unlinked freeze/verification attempts: ${slot.outcomes.length} bounded records observed${slot.outcomes.length === 0 ? '; outcomes unknown / not recorded' : ''} (no candidate association asserted)`];
+  for (const outcome of slot.outcomes) {
+    const { attempt, diagnostic } = outcome;
+    lines.push(`Attempt outcome ${attemptSummary(attempt)} outcome=${displayText(outcome.outcome)} | ${attemptMetrics(attempt)}`,
+      diagnostic ? `  Diagnostic kind=${displayText(diagnostic.kind)} source=${displayText(diagnostic.source)} at=${timestamp(diagnostic.at)}`
+        : '  Diagnostic unknown / not recorded');
+    if (detail) lines.push(`  Started ${timestamp(attempt.startedAt)} | ended ${timestamp(attempt.endedAt)}`);
+  }
+  return lines;
+}
+
+function owningGenerationLines(snapshot: DashboardSnapshot, slot: SlotView): string[] {
+  const generation = snapshot.generations.find(generation => generation.name === slot.generation);
+  return [`Original owning generation ${text(slot.generation)} | ${generation?.available ? 'available' : 'UNAVAILABLE'} | paused=${fact(generation?.paused ?? null, 'yes', 'no')} | ABI ${count(generation?.abi ?? null)}`,
+    `  boot ${text(generation?.bootSha256 ?? null)} | active ${text(generation?.activeSha256 ?? null)}`];
+}
+
 function agentLines(agent: AgentView, now: number): string[] {
-  const lines = [`Agent #${agent.id} ${displayText(agent.role)} | parent ${agent.parent === null ? 'none / root' : `#${agent.parent}`} | ${displayText(agent.phase)} | activity ${age(agent.lastActivityAt, now)}`];
+  const lines = [`Agent #${agent.id} ${displayText(agent.role)} | parent ${agent.parent === null ? 'none / root' : `#${agent.parent}`} | phase=${displayText(agent.phase)} | pending lane=${agent.phase === 'ready' ? text(agent.lane) : 'not ready'} | activity ${age(agent.lastActivityAt, now)}`];
   const attempt = agent.attempt;
   if (!attempt) return [...lines, '  Latest attempt: unknown / not recorded (admission does not prove model success)'];
   const end = attempt.endedAt ?? now;
   lines.push(`  Latest attempt #${attempt.id} lane=${displayText(attempt.lane)} state=${displayText(attempt.phase)} elapsed=${attempt.startedAt === null ? '?' : elapsed(end - attempt.startedAt)}`,
     `  Started ${timestamp(attempt.startedAt)} | ended ${timestamp(attempt.endedAt)} | first token ${attempt.firstTokenMs === null ? '?' : `${attempt.firstTokenMs}ms`}`,
+    `  Observed ${attemptMetrics(attempt)}`,
     `  Tokens input=${count(attempt.inputTokens)} output=${count(attempt.outputTokens)} cached input=${count(attempt.cachedInputTokens)}`);
   return lines;
 }
@@ -144,7 +239,8 @@ function slotLines(slot: SlotView, now: number): string[] {
     `${releaseSummary(slot)}${slot.release.at === null ? '' : ` | observed at ${timestamp(slot.release.at)}`}`,
     'A queued, sent, or uncertain release is not confirmed closure; owner charge remains authoritative.',
     publicationSummary(slot),
-    `Agent tree: ${slot.agents.length} observed; specialists do not consume additional proof slots.`,
+    ...evidenceLines(slot, true),
+    `${treeCounts(slot)}; specialists do not consume additional proof slots.`,
     ...slot.agents.flatMap(agent => agentLines(agent, now)),
     ...(slot.agents.length === 0 ? ['No agent rows observed; this does not establish idle or healthy.'] : []),
     ...slot.issues.map(issue => `Unknown / limitation: ${displayText(issue)}`)];
@@ -155,29 +251,38 @@ export function renderDashboard(state: DashboardViewState, width: number, page =
   const snapshot = state.snapshot;
   const lines = [observation(state, now), `ObservedAt ${snapshot ? timestamp(snapshot.observedAt) : '?'} | read-only observer`];
   if (state.detail) lines.push(displayText(state.detail));
+  if (snapshot) lines.push(stopLine(snapshot),
+    `STOP checked ${timestamp(snapshot.stop.checkedAt)} | persisted reason ${text(snapshot.stop.reason)} (not proof of upstream cause)`);
   if (!snapshot) {
     lines.push('No snapshot. /gleam connect [ssh|local] starts the reader explicitly.', 'No missing value is interpreted as zero or healthy.');
   } else if (page > 0 && snapshot.slots[page - 1]) {
-    lines.push(...slotLines(snapshot.slots[page - 1], now));
+    const slot = snapshot.slots[page - 1];
+    lines.push(...owningGenerationLines(snapshot, slot), ...slotLines(slot, now));
   } else {
     const totals = dashboardCounts(snapshot);
     const owner = snapshot.owner;
     lines.push('OVERVIEW',
       `Executing trees ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known (others uncertain)' : ''}; held ${count(totals.held)}; charged ${count(owner.available ? owner.charged : null)}/${count(owner.available ? owner.capacity : null)}; unknown ${count(totals.unknown)}; headroom ${count(totals.headroom)}`,
       `Owner ${owner.available ? 'available' : 'UNAVAILABLE'} | PID ${count(owner.available ? owner.pid : null)} | pending takes ${count(owner.available ? owner.pendingTakes : null)} | pending operations ${count(owner.available ? owner.pendingOperations : null)}`,
-      stopLine(snapshot), `STOP checked ${timestamp(snapshot.stop.checkedAt)} | persisted reason ${text(snapshot.stop.reason)} (not proof of upstream cause)`,
       `Future admission route ${snapshot.route.available ? text(snapshot.route.active) : 'UNKNOWN'} (never replaces an existing grant\'s original generation)`,
       'HELD GRANTS (one charge per tree; Tab opens each tree)');
     for (const slot of snapshot.slots) {
       lines.push(slotLabel(slot, now), `  ${leadSummary(slot, now)}`,
-        `  ${text(slot.scopePhase)} | activity ${age(slot.lastActivityAt, now)} | ${slot.agents.length} agents | expiry ${timestamp(slot.lease.expiresAt)} | ACK ${slot.lease.lastAcknowledgedBeatAt === null ? 'not observed' : age(slot.lease.lastAcknowledgedBeatAt, now)}`,
-        `  ${releaseSummary(slot)} | ${publicationSummary(slot)}`);
+        `  ${text(slot.scopePhase)} | activity ${age(slot.lastActivityAt, now)} | expiry ${timestamp(slot.lease.expiresAt)} | ACK ${slot.lease.lastAcknowledgedBeatAt === null ? 'not observed' : age(slot.lease.lastAcknowledgedBeatAt, now)}`,
+        `  ${treeCounts(slot)}`,
+        `  ${releaseSummary(slot)} | ${publicationSummary(slot)}`,
+        ...evidenceLines(slot, false).map(line => `  ${line}`));
     }
     if (snapshot.slots.length === 0) lines.push(totals.held === 0 ? 'No held grants reported by owner.' : 'Held grants unknown / not visible.');
     if (totals.headroom !== null) lines.push(`Empty admission slots: ${totals.headroom} (capacity minus charged, which already includes pending takes; not proof of eligibility).`);
-    lines.push('GENERATIONS');
-    for (const generation of snapshot.generations) lines.push(`${displayText(generation.name)} | ${generation.available ? 'available' : 'UNAVAILABLE'} | paused=${fact(generation.paused, 'yes', 'no')} | ABI ${count(generation.abi)}`,
-      `  boot ${text(generation.bootSha256)} | active ${text(generation.activeSha256)}`);
+    lines.push('ORIGINAL OWNING GENERATIONS');
+    const shown = new Set<string | null>();
+    for (const slot of snapshot.slots) {
+      if (shown.has(slot.generation)) continue;
+      shown.add(slot.generation);
+      lines.push(...owningGenerationLines(snapshot, slot));
+    }
+    if (snapshot.slots.length === 0) lines.push('No held generation bindings observed.');
     lines.push(...snapshot.issues.map(issue => `Unknown / limitation: ${displayText(issue)}`));
   }
   lines.push('Source: tools/gleam-dashboard-snapshot.js; read-only owner socket and original-generation journals.',

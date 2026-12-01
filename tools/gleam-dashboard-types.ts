@@ -9,14 +9,37 @@ export interface AttemptView {
   inputTokens: number | null;
   outputTokens: number | null;
   cachedInputTokens: number | null;
+  queueMs: number | null;
+  runMs: number | null;
+  peakKiB: number | null;
 }
 export interface AgentView {
   id: number;
   parent: number | null;
   role: string;
   phase: string;
+  // Persisted dispatcher lane. Only a ready agent makes this a pending lane.
+  lane: string | null;
   lastActivityAt: number | null;
   attempt: AttemptView | null;
+}
+export interface DiagnosticView {
+  kind: string;
+  source: string;
+  at: number | null;
+}
+export interface AttemptOutcomeView {
+  attempt: AttemptView;
+  outcome: string;
+  diagnostic: DiagnosticView | null;
+}
+export interface CandidateView {
+  attemptId: number;
+  state: string;
+  freeze: AttemptView | null;
+  verification: AttemptView | null;
+  // Only attributed, allowlisted producer classes; never raw command output.
+  diagnostic: DiagnosticView | null;
 }
 export interface SlotView {
   gap: string;
@@ -38,6 +61,9 @@ export interface SlotView {
   release: { state: string; replyStatus: number | null; at: number | null };
   publication: { state: string; pr: number | null; checkedCandidates: number | null };
   agents: AgentView[];
+  candidates: CandidateView[];
+  // Typed outcomes not linked to a displayed candidate; no artifact claim.
+  outcomes: AttemptOutcomeView[];
   issues: string[];
 }
 export interface GenerationView {

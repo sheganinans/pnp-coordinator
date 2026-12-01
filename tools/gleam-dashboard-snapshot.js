@@ -11,6 +11,7 @@ import { createConnection } from 'node:net';
 const OWNER_UNIT = 'pnp-gleam-desk-owner.service';
 const MAX_SLOTS = 16; // Display bound, not admission capacity.
 const MAX_AGENTS = 200;
+const MAX_CANDIDATES = 8;
 const MAX_GENERATIONS = MAX_SLOTS + 1;
 const MAX_FRAME = 4 * 1024 * 1024;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -27,6 +28,7 @@ const AGENT_PHASES = ['ready', 'waiting', 'running', 'done', 'failed', 'cancelle
 const ATTEMPT_PHASES = ['running', 'finished', 'failed', 'cancelled', 'uncertain'];
 const LANES = ['model', 'control', 'cheap', 'diagnostic', 'solver', 'build', 'freeze', 'discussion', 'verify'];
 const ROLE_NAMES = ['lead', 'specialist', 'persistent', 'research_lead'];
+const CANDIDATE_STATES = ['queued', 'kernel_checked', 'rejected', 'infrastructure_fault', 'cancelled', 'uncertain'];
 const maximum = values => {
   const known = values.filter(value => value !== null);
   return known.length ? Math.max(...known) : null;
@@ -95,6 +97,131 @@ export function readJournal(path, label, issues, project) {
       db.close();
     }
   }
+}
+
+// Typed event columns only. In particular, detail is never returned as a
+// diagnostic or tool output. Missing/ambiguous producer events mean unknown.
+function attemptView(journal, scope, agent, row, issues) {
+  if (!row || !integer(row.id)) return null;
+  const eventKnown = journal.has('events', ['seq', 'scope', 'agent', 'attempt', 'kind']);
+  const metricEvent = kind => {
+    if (!eventKnown) return null;
+    const rows = journal.select('events', kind === 'started'
+      ? ['queue_ms'] : ['run_ms', 'peak_kib', 'input_tokens', 'output_tokens'],
+    'WHERE scope=? AND agent=? AND attempt=? AND kind=? ORDER BY seq LIMIT 2', [scope, agent, row.id, kind]);
+    if (rows.length > 1) issues.push('duplicate typed attempt events; metrics unknown');
+    return rows.length === 1 ? rows[0] : null;
+  };
+  const started = metricEvent('started'), finished = metricEvent('finished');
+  const model = journal.has('model_metrics', ['attempt']) ? journal.select('model_metrics',
+    ['first_token_ms', 'cached_input_tokens'], 'WHERE attempt=? LIMIT 2', [row.id]) : null;
+  const metrics = model?.length === 1 ? model[0] : null;
+  return { id: row.id, lane: enumValue(row.lane, LANES), phase: enumValue(row.phase, ATTEMPT_PHASES),
+    startedAt: integer(row.started), endedAt: integer(row.ended),
+    firstTokenMs: integer(metrics?.first_token_ms), cachedInputTokens: integer(metrics?.cached_input_tokens),
+    inputTokens: integer(finished?.input_tokens), outputTokens: integer(finished?.output_tokens),
+    queueMs: integer(started?.queue_ms), runMs: integer(finished?.run_ms), peakKiB: integer(finished?.peak_kib) };
+}
+
+function candidateViews(journal, scope, issues) {
+  if (!journal.has('candidates', ['scope', 'digest', 'attempt', 'state'])) {
+    issues.push('candidate outcomes unavailable; empty page does not establish no candidates');
+    return [];
+  }
+  const rows = journal.select('candidates', ['digest', 'attempt', 'state'],
+    'WHERE scope=? ORDER BY attempt DESC,digest LIMIT ?', [scope, MAX_CANDIDATES + 1]);
+  if (rows.length > MAX_CANDIDATES) issues.push('recent candidate page truncated; older outcomes omitted');
+  const attemptsKnown = journal.has('attempts', ['id', 'agent', 'lane', 'phase', 'started', 'ended'])
+    && journal.has('agents', ['id', 'scope']);
+  const relationKnown = attemptsKnown
+    && journal.has('events', ['seq', 'scope', 'agent', 'at', 'attempt', 'kind', 'detail']);
+  const results = [];
+  for (const candidate of rows.slice(0, MAX_CANDIDATES)) {
+    const id = integer(candidate.attempt);
+    if (!id) { issues.push('candidate freeze attempt invalid; outcome unavailable'); continue; }
+    const view = { attemptId: id, state: enumValue(candidate.state, CANDIDATE_STATES),
+      freeze: null, verification: null, diagnostic: null };
+    if (view.state === 'unknown') issues.push(`candidate freeze #${id}: unrecognized state; outcome unknown`);
+    const frozen = attemptsKnown ? journal.all(
+      "SELECT t.id,t.agent,t.lane,t.phase,t.started,t.ended FROM attempts AS t JOIN agents AS a ON a.id=t.agent WHERE t.id=? AND t.lane='freeze' AND a.scope=? LIMIT 2",
+      [id, scope]) : [];
+    if (frozen.length === 1) {
+      view.freeze = attemptView(journal, scope, frozen[0].agent, frozen[0], issues);
+      // console_facts.attempt_sql / store.checked_candidate: the dispatcher
+      // commits verdict -> inbox delivery -> finished in this exact sequence.
+      // The candidate digest stays inside the query, never in the projection.
+      const verified = relationKnown && digest(candidate.digest) ? journal.all(`
+        SELECT v.id,v.agent,v.lane,v.phase,v.started,v.ended,
+          verdict.kind AS diagnostic_kind,verdict.at AS diagnostic_at
+        FROM events AS verdict
+        JOIN events AS delivery ON delivery.seq=verdict.seq+1
+          AND delivery.scope=verdict.scope AND delivery.agent=verdict.agent
+          AND delivery.kind='message' AND delivery.detail='from 0'
+        JOIN events AS finished ON finished.seq=delivery.seq+1
+          AND finished.scope=verdict.scope AND finished.agent=verdict.agent
+          AND finished.kind='finished'
+          AND verdict.kind='candidate_' || finished.detail
+        JOIN attempts AS v ON v.id=finished.attempt AND v.id>?
+          AND v.agent=verdict.agent AND v.lane='verify'
+          AND v.phase='finished' AND v.ended IS NOT NULL
+        JOIN agents AS a ON a.id=v.agent AND a.scope=verdict.scope
+        WHERE verdict.scope=? AND verdict.agent=? AND verdict.detail=?
+          AND verdict.attempt IN (0,v.id)
+          AND verdict.kind IN ('candidate_kernel_checked','candidate_rejected','candidate_infrastructure_fault')
+        ORDER BY v.id DESC LIMIT 2`, [id, scope, frozen[0].agent, candidate.digest]) : [];
+      if (verified.length === 1) {
+        view.verification = attemptView(journal, scope, verified[0].agent, verified[0], issues);
+        const kind = verified[0].diagnostic_kind;
+        if (['candidate_rejected', 'candidate_infrastructure_fault'].includes(kind)) {
+          view.diagnostic = { kind: kind.slice('candidate_'.length), source: `events.${kind}`,
+            at: integer(verified[0].diagnostic_at) };
+          if (kind === 'candidate_infrastructure_fault')
+            issues.push(`candidate freeze #${id}: infrastructure fault cause unknown; no typed durable cause projected`);
+        }
+      }
+    } else issues.push(`candidate freeze #${id}: matching freeze attempt in exact scope unavailable`);
+    if (!view.verification)
+      issues.push(`candidate freeze #${id}: unique digest/agent/scope verification relation not observed; verification unknown`);
+    results.push(view);
+  }
+  return results;
+}
+
+// Attempt outcomes do not assert that an artifact exists or that a verify
+// belongs to a candidate. Keep them separate from the digest-bound page.
+function outcomeViews(journal, scope, candidates, issues) {
+  if (!journal.has('attempts', ['id', 'agent', 'lane', 'phase', 'started', 'ended'])
+    || !journal.has('agents', ['id', 'scope'])) {
+    issues.push('recent freeze/verify attempt outcomes unavailable');
+    return [];
+  }
+  const rows = journal.all(`SELECT t.id,t.agent,t.lane,t.phase,t.started,t.ended
+    FROM attempts AS t JOIN agents AS a ON a.id=t.agent
+    WHERE a.scope=? AND t.lane IN ('freeze','verify') ORDER BY t.id DESC LIMIT ?`,
+  [scope, MAX_CANDIDATES + 1]);
+  if (rows.length > MAX_CANDIDATES) issues.push('recent freeze/verify attempt page truncated; older outcomes omitted');
+  const represented = new Set(candidates.flatMap(candidate => [candidate.attemptId, candidate.verification?.id]));
+  const eventsKnown = journal.has('events', ['seq', 'scope', 'agent', 'attempt', 'kind', 'detail', 'at']);
+  const results = [];
+  for (const row of rows.slice(0, MAX_CANDIDATES)) {
+    if (represented.has(row.id)) continue;
+    const attempt = attemptView(journal, scope, row.agent, row, issues);
+    if (!attempt) { issues.push('invalid freeze/verify attempt identity; outcome unavailable'); continue; }
+    // CASE is the allowlist boundary: no raw detail leaves SQLite.
+    const events = eventsKnown ? journal.all(`SELECT at,
+      CASE WHEN detail IN ('kernel_checked','rejected','infrastructure_fault','candidate frozen','failed','uncertain','cancelled')
+        THEN detail ELSE NULL END AS outcome
+      FROM events WHERE scope=? AND agent=? AND attempt=? AND kind='finished'
+      ORDER BY seq LIMIT 2`, [scope, row.agent, row.id]) : [];
+    const event = events.length === 1 ? events[0] : null;
+    const outcome = event?.outcome ?? (['running', 'cancelled', 'uncertain', 'failed'].includes(attempt.phase) ? attempt.phase : 'unknown');
+    const diagnostic = event?.outcome && ['infrastructure_fault', 'rejected', 'failed', 'uncertain', 'cancelled'].includes(outcome)
+      ? { kind: outcome, source: 'events.finished', at: integer(event.at) } : null;
+    if (outcome === 'unknown') issues.push(`attempt #${attempt.id}: typed freeze/verify result not recorded; cause unknown`);
+    if (outcome === 'infrastructure_fault') issues.push(`attempt #${attempt.id}: infrastructure fault cause unknown; no typed durable cause projected`);
+    results.push({ attempt, outcome, diagnostic });
+  }
+  return results;
 }
 
 function blank(now) {
@@ -242,7 +369,7 @@ function readRuntime(endpoint, grants, issues) {
     const result = new Map();
     for (const grant of grants) {
       const scope = grant.scope;
-      const item = { phase: null, agents: [], checked: null, activity: null, complete: true,
+      const item = { phase: null, agents: [], candidates: [], outcomes: [], checked: null, activity: null, complete: true,
         fenced: grant.endpoint.admission_sha256?.startsWith('fenced:') === true, issues: [] };
       let receiptLead = null;
       if (journal.has('admission_receipts', ['grant_id', 'fingerprint', 'response'])) {
@@ -266,13 +393,11 @@ function readRuntime(endpoint, grants, issues) {
       if (!journal.has('agents', ['id', 'scope', 'parent', 'role', 'phase', 'since'])) {
         item.complete = false; result.set(scope, item); continue;
       }
-      const agents = journal.select('agents', ['id', 'parent', 'role', 'phase', 'since'],
+      const agents = journal.select('agents', ['id', 'parent', 'role', 'phase', 'lane', 'since'],
         'WHERE scope=? ORDER BY id LIMIT ?', [scope, MAX_AGENTS + 1]);
       if (agents.length > MAX_AGENTS) { item.complete = false; item.issues.push('agent page truncated; tree incomplete'); }
       const attemptKnown = journal.has('attempts', ['id', 'agent', 'lane', 'phase', 'started', 'ended']);
       const eventsKnown = journal.has('events', ['scope', 'agent', 'at']);
-      const tokenKnown = journal.has('events', ['attempt', 'input_tokens', 'output_tokens']);
-      const metricsKnown = journal.has('model_metrics', ['attempt', 'first_token_ms', 'cached_input_tokens']);
       if (!attemptKnown) item.complete = false;
       for (const agent of agents.slice(0, MAX_AGENTS)) {
         if (!integer(agent.id) || integer(agent.parent) === null) { item.complete = false; continue; }
@@ -281,16 +406,11 @@ function readRuntime(endpoint, grants, issues) {
           const latest = journal.select('attempts', ['id', 'lane', 'phase', 'started', 'ended'],
             'WHERE agent=? ORDER BY id DESC LIMIT 1', [agent.id])?.[0];
           if (latest) {
-            const metrics = metricsKnown ? journal.select('model_metrics', ['first_token_ms', 'cached_input_tokens'], 'WHERE attempt=? LIMIT 1', [latest.id])?.[0] : null;
-            // The completion event carries usage; no event detail or body is read.
-            const tokens = tokenKnown && journal.has('events', ['seq']) ? journal.all('SELECT input_tokens,output_tokens FROM events WHERE attempt=? AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL) ORDER BY seq DESC LIMIT 1', [latest.id])[0] : null;
-            attempt = { id: integer(latest.id), lane: enumValue(latest.lane, LANES), phase: enumValue(latest.phase, ATTEMPT_PHASES),
-              startedAt: integer(latest.started), endedAt: integer(latest.ended), firstTokenMs: integer(metrics?.first_token_ms),
-              inputTokens: integer(tokens?.input_tokens), outputTokens: integer(tokens?.output_tokens), cachedInputTokens: integer(metrics?.cached_input_tokens) };
+            attempt = attemptView(journal, scope, agent.id, latest, item.issues);
+            if (!attempt) { item.complete = false; item.issues.push('invalid latest attempt identity'); continue; }
             if (attempt.startedAt === null || (latest.ended !== null && attempt.endedAt === null)) {
               item.complete = false; item.issues.push('attempt timestamp invalid; execution unknown');
             }
-            if (attempt.id === null) { attempt = null; item.complete = false; }
             if (attempt && (attempt.lane === 'unknown' || attempt.phase === 'unknown'))
               item.issues.push('unrecognized latest attempt lane/phase; value unknown');
           }
@@ -298,7 +418,9 @@ function readRuntime(endpoint, grants, issues) {
         const eventAt = eventsKnown ? journal.all('SELECT max(at) AS at FROM events WHERE scope=? AND agent=?', [scope, agent.id])[0]?.at : null;
         item.agents.push({ id: agent.id, parent: agent.parent === 0 ? null : agent.parent,
           role: enumValue(agent.role, ROLE_NAMES), phase: enumValue(agent.phase, AGENT_PHASES),
+          lane: LANES.includes(agent.lane) ? agent.lane : null,
           lastActivityAt: maximum([integer(agent.since), integer(eventAt), attempt?.startedAt ?? null, attempt?.endedAt ?? null]), attempt });
+        if (!LANES.includes(agent.lane)) item.issues.push('persisted agent lane missing/unrecognized; pending lane unknown');
       }
       const roots = item.agents.filter(agent => agent.parent === null && agent.role === 'lead');
       if (roots.length !== 1 || roots[0].id !== receiptLead) {
@@ -309,6 +431,8 @@ function readRuntime(endpoint, grants, issues) {
       if (journal.has('candidates', ['scope', 'state'])) {
         item.checked = integer(journal.all("SELECT count(*) AS n FROM candidates WHERE scope=? AND state='kernel_checked'", [scope])[0]?.n);
       }
+      item.candidates = candidateViews(journal, scope, item.issues);
+      item.outcomes = outcomeViews(journal, scope, item.candidates, item.issues);
       result.set(scope, item);
     }
     return result;
@@ -368,7 +492,7 @@ function slotView(row) {
       admitted: bit(row.admitted), terminal: bit(row.terminal), halted: bit(row.halted), closed: bit(row.closed) },
     release: { state: releaseState, replyStatus: integer(release?.reply_status), at: integer(release?.received) ?? integer(release?.sent) },
     publication: { state: row.publication ? enumValue(row.publication.phase, ['push', 'fork', 'pull', 'confirmed']) : row.publicationKnown ? 'none' : 'unknown',
-      pr: integer(row.publication?.pr_number), checkedCandidates: null }, agents: [], issues: [],
+      pr: integer(row.publication?.pr_number), checkedCandidates: null }, agents: [], candidates: [], outcomes: [], issues: [],
   };
 }
 
@@ -419,6 +543,7 @@ export async function readLoopStatus({ state }) {
 export async function collect({ ownerState, ownerPid = null, now = Date.now(), status = null } = {}) {
   now = integer(now) ?? Date.now();
   let snapshot = blank(now), discovery = null, binding;
+  snapshot.issues.push('SQLite opened-file inode stability not established; marker/route/MainPID rechecks do not prove journal identity');
   try {
     if (ownerState === undefined) { discovery = discoverOwner(); ownerState = discovery.state; ownerPid = discovery.pid; }
     binding = readBinding(ownerState);
@@ -473,7 +598,7 @@ export async function collect({ ownerState, ownerPid = null, now = Date.now(), s
     if (!admissionDigest(endpoint?.admission_sha256) && endpoint) slot.issues.push('original admission fingerprint unavailable');
     if (runtime) {
       slot.available = runtime.complete;
-      slot.scopePhase = runtime.phase; slot.agents = runtime.agents;
+      slot.scopePhase = runtime.phase; slot.agents = runtime.agents; slot.candidates = runtime.candidates; slot.outcomes = runtime.outcomes;
       slot.lastActivityAt = runtime.activity; slot.publication.checkedCandidates = runtime.checked;
       slot.issues.push(...runtime.issues);
     }
@@ -505,6 +630,7 @@ export async function collect({ ownerState, ownerPid = null, now = Date.now(), s
   } catch {
     snapshot = blank(now);
     snapshot.issues.push('owner/generation/original-grant binding changed or became unreadable during snapshot; all claims discarded');
+    snapshot.issues.push('SQLite opened-file inode stability not established; marker/route/MainPID rechecks do not prove journal identity');
   }
   snapshot.issues = [...new Set(snapshot.issues)].slice(0, 128);
   for (const slot of snapshot.slots) slot.issues = [...new Set(slot.issues)].slice(0, 32);

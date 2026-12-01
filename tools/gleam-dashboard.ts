@@ -25,6 +25,12 @@ const label = (value: unknown): value is string => typeof value === 'string' && 
 const nullableLabel = (value: unknown) => value === null || label(value);
 const time = (value: unknown) => value === null || integer(value) && value <= 8_640_000_000_000_000;
 const messages = (value: unknown) => Array.isArray(value) && value.length <= 256 && value.every(label);
+const attemptView = (value: unknown): boolean => value === null || object(value) && integer(value.id)
+  && label(value.lane) && label(value.phase) && time(value.startedAt) && time(value.endedAt)
+  && ['firstTokenMs', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'queueMs', 'runMs', 'peakKiB']
+    .every(key => nullableNumber(value[key]));
+const diagnosticView = (value: unknown): boolean => value === null || object(value)
+  && label(value.kind) && label(value.source) && time(value.at);
 
 /** Check every displayed field before accepting an untrusted NDJSON frame. */
 export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot {
@@ -46,19 +52,23 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
     if (!object(slot) || !label(slot.gap) || !nullableLabel(slot.generation) || !nullableLabel(slot.scopePhase)
       || typeof slot.available !== 'boolean' || !nullableBoolean(slot.working) || !time(slot.lastActivityAt)
       || !messages(slot.issues)) return false;
-    const { lease, release, publication, agents } = slot;
+    const { lease, release, publication, agents, candidates, outcomes } = slot;
     if (!object(lease) || !['issuedAt', 'expiresAt', 'lastAcknowledgedBeatAt'].every(key => time(lease[key]))
       || !['admitted', 'terminal', 'halted', 'closed'].every(key => nullableBoolean(lease[key]))) return false;
     if (!object(release) || !label(release.state) || !nullableNumber(release.replyStatus) || !time(release.at)) return false;
     if (!object(publication) || !label(publication.state) || !nullableNumber(publication.pr) || !nullableNumber(publication.checkedCandidates)) return false;
     if (!Array.isArray(agents) || (agentCount += agents.length) > 4096) return false;
+    if (!Array.isArray(candidates) || candidates.length > 32 || !candidates.every(candidate => object(candidate)
+      && integer(candidate.attemptId) && label(candidate.state)
+      && attemptView(candidate.freeze) && attemptView(candidate.verification)
+      && diagnosticView(candidate.diagnostic))) return false;
+    if (!Array.isArray(outcomes) || outcomes.length > 32 || !outcomes.every(outcome => object(outcome)
+      && object(outcome.attempt) && attemptView(outcome.attempt) && label(outcome.outcome)
+      && diagnosticView(outcome.diagnostic))) return false;
     return agents.every(agent => {
       if (!object(agent) || !integer(agent.id) || !nullableNumber(agent.parent) || !label(agent.role)
-        || !label(agent.phase) || !time(agent.lastActivityAt)) return false;
-      const attempt = agent.attempt;
-      return attempt === null || object(attempt) && integer(attempt.id) && label(attempt.lane) && label(attempt.phase)
-        && time(attempt.startedAt) && time(attempt.endedAt)
-        && ['firstTokenMs', 'inputTokens', 'outputTokens', 'cachedInputTokens'].every(key => nullableNumber(attempt[key]));
+        || !label(agent.phase) || !nullableLabel(agent.lane) || !time(agent.lastActivityAt)) return false;
+      return attemptView(agent.attempt);
     });
   });
 }
