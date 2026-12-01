@@ -102,6 +102,15 @@ The recipe uses that checkout's `.workdir`, the dedicated `pnp-live` profile and
 
 Do not start the disarmed scheduler on stale predecessor state: disarm blocks new grants, not queued releases or renewals. Keep old journals and quarantines as evidence; the restored active state must have reconciled effect custody and the latest retry floor. For each new ordinary take the exact level is recorded with the send intent and checked against the captured prove grant before admission. The selector does not change reconciliation of older requests with no recorded level.
 
+Render the authority candidate from the exact standalone native journal snapshot, archived four-field Omp authority, and original native owner config. The command prints private data; do not put it in a transcript:
+
+```sh
+(umask 077; set -C; python3 ops/omp-reverse-authority.py "$NATIVE_SNAPSHOT" "$RETIRED_AUTHORITY" \
+    --native-config "$NATIVE_OWNER_CONFIG" > "$AUTHORITY_CANDIDATE")
+```
+
+The candidate carries all three `legacy_fences` fields. `another` keeps the capacity selector on even with no local leases; exact fenced lease IDs cannot be admitted. A fresh grant on a publication-fenced gap is recorded and queued for exact release in the same transaction, before preparation. Fenced gaps cannot push or open PRs; read-only reconciliation stays available. Applying the candidate is part of Proof Ops' single-owner transfer, not an effect of rendering it.
+
 If the original plain Omp Main still owns the exact JSONL, attach to its existing tmux pane; do not rerun Omp:
 
 ```sh

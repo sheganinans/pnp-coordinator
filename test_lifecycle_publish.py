@@ -54,6 +54,13 @@ class PublicationBoundaries(unittest.TestCase):
         self.addCleanup(fixture.cleanup)
         return Path(fixture.name)
 
+    def authority(self, work, gap):
+        path = work / 'authority.json'
+        path.write_text(json.dumps({'handle': publish.desk.HANDLE, 'not_before': 0, 'retired': [],
+                                    'handoff': 'offline publication fixture',
+                                    'legacy_fences': {'another': False, 'leases': [], 'publication_gaps': [gap]}}))
+        path.chmod(0o600)
+
     def test_receipt_projection_drops_all_nonchecker_metadata(self):
         self.assertEqual(publish._gap(candidate()), {'id': GAP, 'module': MODULE, 'file': PATH, 'kind': 'check',
                                                      'statement': STATEMENT, 'imports': []})
@@ -118,6 +125,7 @@ class PublicationBoundaries(unittest.TestCase):
     @patch.object(publish, '_ssh_git')
     def test_unconfirmed_push_reads_only_exact_ref_and_never_retries(self, ssh, _assert_commit):
         work = self.work()
+        self.authority(work, GAP + '0')
         ref = f'refs/heads/{BRANCH}'
         absent = (2, b'', b'')
         ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
@@ -133,6 +141,7 @@ class PublicationBoundaries(unittest.TestCase):
     @patch.object(publish, '_ssh_git')
     def test_push_timeout_can_be_reconciled_but_wrong_existing_ref_blocks(self, ssh, _assert_commit):
         work = self.work()
+        self.authority(work, GAP + '0')
         ref = f'refs/heads/{BRANCH}'
         ssh.side_effect = [(2, b'', b''), (124, b'', b''), (0, f'{COMMIT}\t{ref}\n'.encode(), b'')]
         publish.push(work, candidate(), COMMIT)
@@ -155,6 +164,28 @@ class PublicationBoundaries(unittest.TestCase):
             publish.push(work, candidate(), COMMIT)
         ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
                                     f'refs/heads/{BRANCH}', deadline=publish.GH_TIMEOUT)
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git')
+    def test_fence_observed_after_ref_lookup_prevents_push_but_allows_exact_readback(self, ssh, _assert_commit):
+        work = self.work()
+        self.authority(work, GAP + '0')
+        ref = f'refs/heads/{BRANCH}'
+
+        def ref_absent(*_, **_options):
+            self.authority(work, GAP)
+            return 2, b'', b''
+
+        ssh.side_effect = ref_absent
+        with self.assertRaises(publish.desk.DeskError):
+            publish.push(work, candidate(), COMMIT)
+        read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
+        self.assertEqual(ssh.call_args_list, [read])
+
+        ssh.reset_mock(side_effect=True)
+        ssh.return_value = (0, f'{COMMIT}\t{ref}\n'.encode(), b'')
+        publish.push(work, candidate(), COMMIT)
+        self.assertEqual(ssh.call_args_list, [read])
 
     @patch.object(publish, '_gh')
     def test_ambiguous_creation_is_one_fixed_post(self, gh):

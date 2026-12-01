@@ -621,6 +621,7 @@ def push(work, job, commit):
     # operation, a newly observed STOP leaves it for reconciliation, not replay.
     desk._guard_stop(work)
     ref = f'refs/heads/{_branch(job)}'
+    desk.require_unfenced_publication(work, job['gap'])
     try:
         _ok(_ssh_git(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', FORK_SSH,
                      f'{commit}:{ref}', deadline=GIT_FETCH), 'fixed fork push')

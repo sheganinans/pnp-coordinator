@@ -13,6 +13,7 @@ HANDLE = "sheganinans"
 OLD = "00000000-0000-0000-0000-000000000001"
 TAKEN = "00000000-0000-0000-0000-000000000002"
 HARD = "00000000-0000-0000-0000-000000000003"
+FENCED = "deadbeef-0000-0000-0000-000000000004"
 GAP = "L-meta-one"
 ISSUED = "1970-01-01T00:00:01Z"
 EXPIRES = "1970-01-01T00:00:10Z"
@@ -133,11 +134,20 @@ class ReverseAuthorityTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.native = self.root / "intake.sqlite3"
+        self.config = self.root / "native-owner.json"
         self.authority = self.root / "authority.json"
         self.native.touch(mode=0o600)
         self.authority.touch(mode=0o600)
+        self.config.touch(mode=0o600)
         self.old = {"handle": HANDLE, "not_before": 12.5, "handoff": "retired exact Omp", "retired": [OLD, TAKEN]}
         self.authority.write_text(json.dumps(self.old))
+        self.fences = {"another": True, "leases": [FENCED, OLD], "publication_gaps": ["L-zeta-two", GAP]}
+        self.owner = {"router": "/fixture/router", "origin": "production", "handle": HANDLE,
+                      "model": "fixture", "proof_pin": "a" * 40, "stop_source": "/fixture/stop",
+                      "initial_floor_ms": 99_000, "authority": "exclusive-reconciled",
+                      "publisher_config": "/fixture/publisher.json", "publisher_sha256": "b" * 64,
+                      "legacy_fences": self.fences}
+        self.config.write_text(json.dumps(self.owner))
         db = sqlite3.connect(self.native)
         try:
             with db:
@@ -177,11 +187,13 @@ class ReverseAuthorityTest(unittest.TestCase):
         self.sql("INSERT INTO intake_attempts(id,kind,another,sent,reply_status,reply_body,received,outcome) "
                  "VALUES(3,'take',0,3000,200,?,4000,?)", (raw, json.dumps(outcome)))
 
-    def invoke(self):
+    def invoke(self, *, include_config=True):
         names = sorted(self.root.iterdir())
         before = {path: path.read_bytes() for path in names}
-        result = subprocess.run([sys.executable, str(TOOL), str(self.native), str(self.authority)],
-                                capture_output=True, text=True)
+        args = [sys.executable, str(TOOL), str(self.native), str(self.authority)]
+        if include_config:
+            args.extend(("--native-config", str(self.config)))
+        result = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(sorted(self.root.iterdir()), names)
         self.assertEqual({path: path.read_bytes() for path in names}, before)
         return result
@@ -191,7 +203,7 @@ class ReverseAuthorityTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertIn(reason, result.stderr)
-        for private in (OLD, TAKEN, HARD, GAP, self.old["handoff"], str(self.root)):
+        for private in (OLD, TAKEN, HARD, FENCED, GAP, self.old["handoff"], str(self.root)):
             self.assertNotIn(private, result.stderr)
 
     def test_unions_original_and_persisted_quarantine_in_private_candidate(self):
@@ -200,14 +212,85 @@ class ReverseAuthorityTest(unittest.TestCase):
         self.hard()
         result = self.invoke()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(json.loads(result.stdout), {**self.old, "not_before": 17, "retired": [OLD, TAKEN, HARD]})
+        self.assertEqual(json.loads(result.stdout), {
+            **self.old, "not_before": 17, "retired": [OLD, TAKEN, HARD, FENCED], "legacy_fences": self.fences,
+        })
 
     def test_preserves_older_fence_and_higher_original_floor(self):
         self.old["not_before"] = 30
         self.authority.write_text(json.dumps(self.old))
         result = self.invoke()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(json.loads(result.stdout), self.old)
+        self.assertEqual(json.loads(result.stdout), {
+            **self.old, "retired": [OLD, TAKEN, FENCED], "legacy_fences": self.fences,
+        })
+
+    def test_preserves_explicit_disabled_another_and_empty_lists(self):
+        fences = {"another": False, "leases": [], "publication_gaps": []}
+        self.config.write_text(json.dumps({**self.owner, "origin": "https://pequalnp.com", "legacy_fences": fences}))
+        result = self.invoke()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), {**self.old, "not_before": 17, "legacy_fences": fences})
+
+    def test_requires_native_config_argument(self):
+        result = self.invoke(include_config=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("--native-config", result.stderr)
+
+    def test_refuses_using_candidate_as_archived_authority(self):
+        self.authority.write_text(json.dumps({**self.old, "legacy_fences": self.fences}))
+        self.rejects("invalid retired Omp authority")
+
+    def test_refuses_incompatible_native_authority(self):
+        for change in ({"origin": "https://localhost:443"}, {"authority": "fixture"}, {"handle": "other-holder"}):
+            with self.subTest(change=change):
+                self.config.write_text(json.dumps({**self.owner, **change}))
+                self.rejects("incompatible native owner authority")
+
+    def test_refuses_missing_or_malformed_native_schema(self):
+        for field in ("router", "legacy_fences"):
+            with self.subTest(missing=field):
+                self.config.write_text(json.dumps({key: value for key, value in self.owner.items() if key != field}))
+                self.rejects("invalid native owner configuration")
+        for change in ({"initial_floor_ms": True}, {"initial_floor_ms": 0},
+                       {"proof_pin": "bogus"}, {"router": "/fixture/../router"}, {"proof_pin": 17}):
+            with self.subTest(change=change):
+                self.config.write_text(json.dumps({**self.owner, **change}))
+                self.rejects("invalid native owner configuration")
+
+    def test_refuses_malformed_legacy_fence_shape(self):
+        for fences in (None, [], {"another": False, "leases": []},
+                       {**self.fences, "another": 1}, {**self.fences, "extra": []}):
+            with self.subTest(fences=fences):
+                self.config.write_text(json.dumps({**self.owner, "legacy_fences": fences}))
+                self.rejects("invalid native legacy fences")
+
+    def test_refuses_malformed_or_duplicate_fence_identities(self):
+        for change in ({"leases": "any"}, {"leases": [FENCED.upper()]}, {"leases": [FENCED, FENCED]},
+                       {"leases": [{}]}, {"publication_gaps": None}, {"publication_gaps": ["L-meta-*"]},
+                       {"publication_gaps": ["L-" + "a" * 157 + "-z"]}, {"publication_gaps": [GAP, GAP]}):
+            with self.subTest(change=change):
+                self.config.write_text(json.dumps({**self.owner, "legacy_fences": {**self.fences, **change}}))
+                self.rejects("invalid native legacy fence identities")
+
+    def test_refuses_duplicate_fence_fields_and_nonprivate_config(self):
+        raw = json.dumps(self.owner)
+        self.config.write_text(raw.replace('"another": true', '"another": false, "another": true'))
+        self.rejects("duplicate JSON field")
+        self.config.write_text(raw)
+        self.config.chmod(0o644)
+        self.rejects("owner-only")
+
+    def test_refuses_symlink_to_native_config(self):
+        target = self.config.with_name("target.json")
+        self.config.rename(target)
+        self.config.symlink_to(target)
+        self.rejects("unreadable or inconsistent private input")
+
+    def test_fenced_lease_does_not_make_an_unknown_native_outcome_settled(self):
+        self.sql("UPDATE intake_attempts SET outcome=? WHERE id=1", (json.dumps(["unknown", FENCED]),))
+        self.rejects("inconsistent native evidence")
 
     def test_transport_floor_dominates_without_rounding_down(self):
         milliseconds = (1 << 63) - 1
@@ -222,7 +305,7 @@ class ReverseAuthorityTest(unittest.TestCase):
         self.sql("UPDATE intake_leases SET release_reason=NULL")
         result = self.invoke()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(json.loads(result.stdout)["retired"], self.old["retired"])
+        self.assertEqual(json.loads(result.stdout)["retired"], [OLD, TAKEN, FENCED])
 
     def test_accepts_lazy_stopped_handback_table_with_correlated_receipt(self):
         self.sql("CREATE TABLE IF NOT EXISTS intake_stopped_handbacks ( "

@@ -82,7 +82,7 @@ class Runner:
             self.change(job, 'blocked', message='Verifier infrastructure or local state failed; inspect the stage check log.')
 
     def _can_write_remote(self, db, job, reserve=0):
-        a = desk.authority(self.work)
+        a = desk.require_unfenced_publication(self.work, job['gap'])
         if desk._latched_stop(db) or not db.execute('SELECT armed FROM intake').fetchone()[0]:
             return None
         current = db.execute(
@@ -146,6 +146,7 @@ class Runner:
             self.settle(job, STEP_TERMINAL)
             return
         desk._guard_stop(self.work)
+        desk.require_unfenced_publication(self.work, job['gap'])
         commit = self.publish.make_commit(self.work, job, job['ready'], stage)
         desk._guard_stop(self.work)
         # Journal before a potentially ambiguous remote write. A restart only looks up the ref.
@@ -186,6 +187,7 @@ class Runner:
         pending = {**job, 'phase': 'pr_pending'}
         try:
             desk._guard_stop(self.work)
+            desk.require_unfenced_publication(self.work, job['gap'])
             number = self.publish.create_pr(self.work, pending, pending['commit_sha'])
             if self.change(pending, 'pr_pending', pr=number):
                 self._confirm(pending, number)

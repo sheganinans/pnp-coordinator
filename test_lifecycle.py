@@ -112,7 +112,11 @@ class Lifecycle(unittest.TestCase):
         with desk._journal(self.work / "desk") as db:
             return db.execute(statement, args).fetchall()
 
-    def ready_runner(self):
+    def publication_fence(self, gap):
+        self.auth["legacy_fences"] = {"another": False, "leases": [], "publication_gaps": [gap]}
+        (self.work / "authority.json").write_text(json.dumps(self.auth))
+
+    def ready_runner(self, *, ready_only=False):
         lease, _, run, cap = self.issue()
         with desk._local_writer(self.work) as db:
             db.execute("UPDATE intake SET armed=1")
@@ -130,6 +134,9 @@ class Lifecycle(unittest.TestCase):
             200, None, json.dumps({"lease": {"id": lease, "expires_at": expiry}}).encode())
         runner = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
         runner.verify(self.job())
+        if ready_only:
+            self.assertEqual(self.inspect(cap)["phase"], "ready")
+            return runner, calls, lease, cap
         runner.advance(self.job())
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
@@ -187,6 +194,7 @@ class Lifecycle(unittest.TestCase):
                          [('candidate-ready', GAP), ('converting', GAP)])
         self.assertEqual([json.loads(data) for _, _, _, data in signals],
                          [{'run': Path(self.job()['run']).name, 'revision': 1}] * 2)
+        self.publication_fence(GAP + "0")  # A different exact gap must not fence this publication.
         with desk._desk_lock(self.work, "lifecycle.lock", "runner active"):
             plan = desk._schedule_plan(desk.status(self.work, self.now), self.now)
             self.assertIsNone(plan.blocker)
@@ -232,11 +240,53 @@ class Lifecycle(unittest.TestCase):
         timings = lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]
         self.assertEqual(timings, {"queue": 0, "checker": 0, "pass_to_pr": 5})
 
+    def test_runner_does_not_reserve_push_for_previously_staged_fenced_gap(self):
+        runner, calls, _, cap = self.ready_runner(ready_only=True)
+        self.publication_fence(GAP)
+        runner.advance(self.job())
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        self.assertIsNone(self.query("SELECT commit_sha FROM lead_job")[0][0])
+
+    def test_runner_does_not_reserve_pr_for_previously_pushed_fenced_gap(self):
+        runner, calls, _, cap = self.ready_runner()
+        self.publication_fence(GAP)
+        runner.advance(self.job())
+        calls.find_pr.assert_called_once()
+        calls.beat.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+
+    def test_runner_rechecks_publication_fence_after_final_beat(self):
+        runner, calls, _, cap = self.ready_runner()
+        reply = calls.beat.return_value
+
+        def beat(*_):
+            self.publication_fence(GAP)
+            return reply
+
+        calls.beat.side_effect = beat
+        runner.advance(self.job())
+        calls.beat.assert_called_once()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+
+    def test_runner_can_confirm_preexisting_pr_for_fenced_gap(self):
+        runner, calls, _, cap = self.ready_runner()
+        self.publication_fence(GAP)
+        calls.find_pr.return_value = 12345
+        runner.advance(self.job())
+        calls.beat.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "submitted")
+
     def test_runner_restarts_after_uncertain_pr_without_reposting(self):
         runner, calls, _, cap = self.ready_runner()
         calls.create_pr.side_effect = OSError("reply lost")
         runner.advance(self.job())
         self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
+        self.publication_fence(GAP)
         restarted = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
         restarted.advance(self.job())
         self.assertIsNone(self.inspect(cap)["release"])

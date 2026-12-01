@@ -142,6 +142,27 @@ def authority(work):
             and isinstance(a.get("handoff"), str) and a["handoff"].strip()
             and isinstance(retired, list) and all(map(uuid_ok, retired))
             and len(retired) == len(set(retired)), "standby: invalid handoff authority")
+    if "legacy_fences" in a:
+        fences = a["legacy_fences"]
+        require(isinstance(fences, dict) and set(fences) == {"another", "leases", "publication_gaps"}
+                and type(fences["another"]) is bool
+                and isinstance(fences["leases"], list) and all(map(uuid_ok, fences["leases"]))
+                and len(set(fences["leases"])) == len(fences["leases"])
+                and set(fences["leases"]).issubset(retired)
+                and isinstance(fences["publication_gaps"], list)
+                and all(map(valid_gap, fences["publication_gaps"]))
+                and len(set(fences["publication_gaps"])) == len(fences["publication_gaps"]),
+                "standby: invalid legacy handoff fences")
+    return a
+
+
+def _publication_fenced(a, gap):
+    return gap in a.get("legacy_fences", {}).get("publication_gaps", ())
+
+
+def require_unfenced_publication(work, gap):
+    a = authority(work)
+    require(not _publication_fenced(a, gap), "gap has an outstanding legacy publication fence")
     return a
 
 
@@ -613,16 +634,14 @@ def _selected_take(body, level, handle, *, empty, throttled=False):
                 and owner(bound), "selected take has a conflicting nested gap")
 
 
-def apply_reply(db, req, reply, received, a, now):
+def apply_reply(db, req, reply, received, a, now, *, level=None):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
-    selector = (db.execute("SELECT level FROM request_ordinary_level WHERE request=?", (req["id"],)).fetchone()
-                if action == "next" else None)
     if reply.status == 429:
         body = response_object(reply.body)
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
-        if selector:
-            _selected_take(body, selector[0], a["handle"], empty=True, throttled=True)
+        if level is not None:
+            _selected_take(body, level, a["handle"], empty=True, throttled=True)
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
         close_lease(db, req, "gone")
@@ -631,12 +650,13 @@ def apply_reply(db, req, reply, received, a, now):
     body = response_object(reply.body)
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
-        if selector:
+        if level is not None:
             require(reply.status == 200, "selected take did not return HTTP 200")
-            _selected_take(body, selector[0], a["handle"], empty="gap" in body and body["gap"] is None)
+            _selected_take(body, level, a["handle"], empty="gap" in body and body["gap"] is None)
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
             return "empty", 1
         gap, token, expiry = grant(body)
+        require(token not in a["retired"], "duplicate or retired lease identity")
         requested = req["gap"] if "gap" in req.keys() else None
         require(requested is None or gap == requested, "named next granted a different gap")
         existing = db.execute("SELECT receipt FROM lease WHERE id=? AND gap=? AND closed IS NULL",
@@ -647,7 +667,7 @@ def apply_reply(db, req, reply, received, a, now):
             if (all(old["gap"].get(k) == body["gap"].get(k) for k in assigned)
                     and all(old.get(k) == body.get(k) for k in ("shard", "shards"))):
                 return "already_held", 1
-        require(token not in a["retired"] and not db.execute(
+        require(not db.execute(
             "SELECT id FROM lease WHERE id=? UNION ALL SELECT id FROM retired WHERE id=?", (token, token)).fetchone(),
             "duplicate or retired lease identity")
         fences = _lease_fences(db)
@@ -669,6 +689,11 @@ def apply_reply(db, req, reply, received, a, now):
             changed = db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?",
                                  (token, req["id"])).rowcount
             require(changed == 1, "named request has no linked review")
+        if _publication_fenced(a, gap):
+            # Preserve the actual new lease and queue its exact release in
+            # the same transaction, before preparation can observe a grant.
+            _queue_release(db, gap, "other", None, received)
+            return "fenced grant queued for release " + gap, 1
         return "grant " + gap, 0 if expiry > now else 1
     if action == "beat":
         token, expiry = lease_info(body)
@@ -688,7 +713,9 @@ def apply_reply(db, req, reply, received, a, now):
 
 def finish(db, req, reply, received, a, now, evidence=None):
     with db:
-        outcome, code = apply_reply(db, req, reply, received, a, now)
+        selector = (db.execute("SELECT level FROM request_ordinary_level WHERE request=?", (req["id"],)).fetchone()
+                    if req["action"] == "next" else None)
+        outcome, code = apply_reply(db, req, reply, received, a, now, level=selector[0] if selector else None)
         delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
         floor = received + delay
         message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
@@ -710,9 +737,11 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
                 "five confirmed leases already held")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
-        require(not isolated or not args.hard, "only ordinary intake while a request is isolated")
+        carried = a.get("legacy_fences", {}).get("another", False)
+        require(not (isolated or carried) or not args.hard,
+                "only ordinary intake while legacy or isolated requests are fenced")
         params = {"handle": HANDLE}
-        if active or isolated:
+        if active or isolated or carried:
             params["another"] = "1"
         if args.hard:
             params["hard"] = "1"
@@ -940,6 +969,8 @@ def recover(db, args, a, now):
 
 
 def export_receipt(db, work, gap):
+    if os.path.lexists(work / "authority.json"):
+        require_unfenced_publication(work, gap)
     row = db.execute("SELECT receipt FROM lease WHERE gap=? AND closed IS NULL", (gap,)).fetchone()
     require(row is not None, "gap is not held")
     path = work / "desk" / (gap + ".json")
@@ -1028,7 +1059,9 @@ def _schedule_plan(state, now):
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard, level):
-    authority(work)
+    a = authority(work)
+    require(not with_hard or not a.get("legacy_fences", {}).get("another", False),
+            "legacy handoff fences require an ordinary-only scheduler")
     with (_desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"),
           ThreadPoolExecutor(max_workers=1) as fetcher):
         with writer(work, blocking=True) as db, db:
@@ -1176,6 +1209,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
             return 0
         if args.command == "check-step":
             require(valid_gap(args.gap), "invalid gap ID")
+            if os.path.lexists(work / "authority.json"):
+                require_unfenced_publication(work, args.gap)
             try:
                 _guard_stop(work, upstream.refresh(work))
                 terminal = upstream.terminal_step(args.gap)
@@ -1214,8 +1249,9 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                     db.execute("DELETE FROM intake_drain")
             code, message = 0, "new grants draining" if args.command == "drain" else "new grant drain cleared"
         elif args.command in ("dispatched", "queue-release"):
-            authority(work)
+            a = authority(work)
             if args.command == "dispatched":
+                require(not _publication_fenced(a, args.gap), "gap has an outstanding legacy publication fence")
                 _guard_stop(work)
             with _local_writer(work) as db:
                 if args.command == "dispatched":

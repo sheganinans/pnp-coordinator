@@ -190,6 +190,47 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
         self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
 
+    def test_legacy_capacity_and_lease_fence_survive_an_empty_successor(self):
+        token = str(UUID(int=1))
+        self.authorize(retired=[token], legacy_fences={
+            "another": True, "leases": [token], "publication_gaps": [],
+        })
+        self.cmd("schedule", code=2)  # No legacy ordinary-then-hard scheduler.
+        self.cmd("next", "--hard", code=2)
+        self.cmd("next", response=reply(receipt(1)), code=2)
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "another": "1", "level": "solid"})])
+        self.assertEqual(self.status()["active"], [])
+        [row] = self.status()["pending"]
+        self.assertEqual((row["action"], row["status"]), ("next", 200))
+        self.assertEqual(self.status()["queued_releases"], [])
+
+    def test_fresh_publication_fenced_grant_is_released_before_dispatch(self):
+        gap = "L-meta-1"
+        self.authorize(legacy_fences={"another": True, "leases": [], "publication_gaps": [gap]})
+        self.cmd("next", response=reply(receipt(1)), code=1)
+        self.assertEqual(self.status()["queued_releases"], [{"gap": gap, "reason": "other"}])
+        self.cmd("receipt", gap, code=2)
+        self.cmd("dispatched", gap, code=2)
+        with patch.object(desk.upstream, "terminal_step") as step:
+            self.cmd("check-step", gap, code=2)
+            step.assert_not_called()
+        self.run_schedule(arm=False, jumps=[], requests=[
+            (self.now, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+             reply({"released": gap, "reason": "other"})),
+        ])
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual(self.status()["queued_releases"], [])
+        self.advance()
+        self.assertEqual(self.cmd("next", response=reply(receipt(2))), "grant L-meta-2")
+        self.assertEqual(self.status()["undispatched"], ["L-meta-2"])
+
+    def test_missing_retired_id_in_an_inherited_fence_refuses_authority(self):
+        self.authorize(legacy_fences={
+            "another": True, "leases": [str(UUID(int=1))], "publication_gaps": [],
+        })
+        self.cmd("next", code=2)
+        self.assertEqual(self.calls, [])
+
     def test_explicit_disarm_survives_scheduler_restart(self):
         self.cmd("arm")
         self.cmd("disarm")

@@ -184,7 +184,7 @@ def private_file(path):
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
-                "expected an owner-only regular snapshot file")
+                "expected an owner-only regular input file")
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
@@ -295,7 +295,43 @@ def inspect(db):
     return retired, max(control["turn_at"], control["intake_at"])
 
 
-def render(native, retired_authority):
+def native_path(value):
+    return ("\n" not in value and "\0" not in value and value.startswith("/")
+            and all(part not in ("", ".", "..") for part in value[1:].split("/")))
+
+
+def read_fences(path):
+    # The Ops-supplied owner config is the evidence. None of the paths in
+    # the config (router, STOP source, publisher) are consulted here.
+    with private_file(path) as evidence:
+        raw = evidence.read(65_537)
+    require(len(raw) <= 65_536, "native owner configuration exceeds size limit")
+    config = obj(decode(raw.decode("utf-8")))
+    text_fields = ("router", "origin", "handle", "model", "proof_pin", "stop_source",
+                   "authority", "publisher_config", "publisher_sha256")
+    require(set(config) == {*text_fields, "initial_floor_ms", "legacy_fences"}
+            and all(isinstance(config[key], str) for key in text_fields)
+            and all(native_path(config[key]) for key in ("router", "stop_source", "publisher_config"))
+            and re.fullmatch(r"[a-f0-9]{40}", config["proof_pin"])
+            and SHA.fullmatch(config["publisher_sha256"])
+            and 0 < len(config["model"].encode("utf-8")) <= 80
+            and type(config["initial_floor_ms"]) is int and config["initial_floor_ms"] > 0,
+            "invalid native owner configuration")
+    require(config["origin"] in ("production", "https://pequalnp.com")
+            and config["authority"] == "exclusive-reconciled" and config["handle"] == HANDLE,
+            "incompatible native owner authority")
+    fences = config["legacy_fences"]
+    require(isinstance(fences, dict) and set(fences) == {"another", "leases", "publication_gaps"}
+            and type(fences["another"]) is bool, "invalid native legacy fences")
+    leases, gaps = fences["leases"], fences["publication_gaps"]
+    require(isinstance(leases, list) and all(map(uuid_ok, leases)) and len(leases) == len(set(leases))
+            and isinstance(gaps, list)
+            and all(isinstance(gap, str) and len(gap) <= 160 and GAP.fullmatch(gap) for gap in gaps)
+            and len(gaps) == len(set(gaps)), "invalid native legacy fence identities")
+    return fences
+
+
+def render(native, retired_authority, native_config):
     with private_file(retired_authority) as evidence:
         authority = obj(decode(evidence.read()))
     require(set(authority) == {"handle", "handoff", "retired", "not_before"} and authority["handle"] == HANDLE
@@ -305,30 +341,32 @@ def render(native, retired_authority):
     require(type(old_floor) in (int, float) and 0 <= old_floor <= sys.float_info.max
             and isinstance(old_retired, list) and all(map(uuid_ok, old_retired))
             and len(old_retired) == len(set(old_retired)), "invalid retired Omp floor or fence")
+    fences = read_fences(native_config)
     ended, milliseconds = read_native(native)
     floor = milliseconds / 1000
     numerator, denominator = floor.as_integer_ratio()
     if numerator * 1000 < milliseconds * denominator:
         floor = math.nextafter(floor, math.inf)
     authority["not_before"] = max(old_floor, floor)
-    authority["retired"] = old_retired + sorted(ended.difference(old_retired))
+    authority["retired"] = old_retired + sorted(ended.union(fences["leases"]).difference(old_retired))
+    authority["legacy_fences"] = fences
     return json.dumps(authority, allow_nan=False)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Use only the private, checkpointed a43acf1 intake.sqlite3 and retired Omp authority.json supplied "
-        "by Ops; keep redirected output private. This snapshot is not a lock, fencing, proof of "
-        "exclusivity, or activation. Only Ops may launch a service. Ops must retain the original Omp ledger "
-        "and unresolved quarantine, preserve any stronger old local pacing floor, and carry separately "
-        "the native owner config's external lease, publication-gap and another fences. Unsupported inputs: "
-        "live or sidecar-bearing SQLite, other schemas (including eb7a734), unjournaled receipts, the Omp "
-        "ledger, and the native owner config."))
+        "Use only the private, checkpointed a43acf1 intake.sqlite3, archived retired Omp authority.json, "
+        "and exact native owner config supplied by Ops; keep redirected output private. The candidate "
+        "carries the native config's legacy fences but is not a lock, proof of exclusivity, or activation. "
+        "Only Ops may launch a service. Ops must retain the original Omp ledger and unresolved quarantine "
+        "and preserve any stronger old local pacing floor. Unsupported inputs: live or sidecar-bearing "
+        "SQLite, other schemas (including eb7a734), unjournaled receipts, and the Omp ledger."))
     parser.add_argument("native_intake", type=Path, metavar="intake.sqlite3")
     parser.add_argument("retired_authority", type=Path, metavar="authority.json")
+    parser.add_argument("--native-config", required=True, type=Path, metavar="PRIVATE_NATIVE_OWNER_CONFIG")
     args = parser.parse_args()
     try:
-        candidate = render(args.native_intake, args.retired_authority)
+        candidate = render(args.native_intake, args.retired_authority, args.native_config)
     except Invalid as error:
         print(f"reverse authority: {error}", file=sys.stderr)
         return 1
