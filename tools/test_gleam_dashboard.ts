@@ -69,7 +69,7 @@ describe('read-only dashboard state',()=>{
     expect(dashboardCounts(s)).toMatchObject({working:1,unknown:1,headroom:0});
     s.owner.available=false;
     expect(dashboardCounts(s)).toMatchObject({working:null,held:null,unknown:null,headroom:null});
-    expect(renderDashboardWidget(view(s),140,NOW).join('\n')).not.toContain('Working 0');
+    expect(renderDashboardWidget(view(s),140,NOW).join('\n')).not.toContain('Executing 0');
   });
   test('each original route survives a different future intake pointer',()=>{
     const s=snapshot();
@@ -99,7 +99,52 @@ describe('read-only dashboard state',()=>{
     expect(renderDashboardWidget(view(s),160,NOW+16_000).join('\n')).toContain('STALE');
     expect(renderDashboardWidget(view(s,'unavailable'),160,NOW+16_000).join('\n')).toContain('UNAVAILABLE');
     const absent=renderDashboardWidget(view(null,'unavailable'),100,NOW).join('\n');
-    expect(absent).not.toMatch(/held 0|Working 0|healthy/);
+    expect(absent).not.toMatch(/held 0|Executing 0|healthy/);
+  });
+  test('the default view explains waiting and executing without inventing worker failures',()=>{
+    const s=snapshot();
+    const row=s.slots[0];
+    row.agents[0].phase='waiting';
+    row.agents[0].attempt!.lane='control';
+    row.agents[0].attempt!.phase='finished';
+    row.agents[0].attempt!.endedAt=NOW-1_000;
+    const out=renderDashboard(view(s),160,0,NOW).join('\n');
+    expect(out).toContain('LEAD WAITING');
+    expect(out).toContain(`Lead #${row.agents[0].id} waiting`);
+    expect(out).toContain('control/finished');
+    expect(out).toContain('EXECUTING model');
+    expect(out).not.toContain('NOT WORKING');
+    expect(out).not.toContain('reply=?');
+    expect(out).not.toContain('PR=?');
+  });
+  test('ready, failed, cancelled, uncertain and halted remain different visible states',()=>{
+    for(const phase of ['ready','failed','cancelled','uncertain']){
+      const s=snapshot();const row=s.slots[0];row.agents[0].phase=phase;
+      const out=renderDashboard(view(s),160,1,NOW).join('\n');
+      expect(out).toContain(phase.toUpperCase());
+      expect(out).not.toContain('NOT WORKING');
+    }
+    const s=snapshot();s.slots[0].lease.halted=true;
+    expect(renderDashboard(view(s),160,1,NOW).join('\n')).toContain('HALTED');
+  });
+  test('a missing direct renewal ACK is not displayed as a renewal failure',()=>{
+    const s=snapshot();s.slots[4].lease.lastAcknowledgedBeatAt=null;
+    const out=renderDashboard(view(s),160,5,NOW).join('\n');
+    expect(out).toContain('ACK not observed');
+    expect(out).not.toContain('renewal failed');
+    expect(out).toContain(new Date(s.slots[4].lease.expiresAt!).toISOString());
+  });
+  test('checked proofs awaiting the owner remain visible even without a publication row',()=>{
+    const s=snapshot();const row=s.slots[0];
+    row.agents[0].phase='waiting';row.publication.checkedCandidates=1;
+    for(const page of [0,1]){
+      const out=renderDashboard(view(s),160,page,NOW).join('\n');
+      expect(out).toContain('WAITING PUBLICATION (CHECKED)');
+      expect(out).toContain('checked candidates=1');
+      expect(out).toContain('preflight cause not recorded');
+      expect(out).not.toContain('NOT WORKING');
+      expect(out).not.toContain('FAILED');
+    }
   });
   test('boot and active code digests are not conflated',()=>{
     const s=snapshot();const out=renderDashboard(view(s),100,0,NOW).join('\n');

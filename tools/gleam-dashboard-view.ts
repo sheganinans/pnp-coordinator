@@ -66,17 +66,60 @@ export function renderDashboardWidget(state: DashboardViewState, width: number, 
   const lines = [observation(state, now)];
   if (snapshot) {
     const totals = dashboardCounts(snapshot);
-    lines.push(`Working ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known' : ''} | held ${count(totals.held)} | charged ${count(snapshot.owner.available ? snapshot.owner.charged : null)}/${count(snapshot.owner.available ? snapshot.owner.capacity : null)} | unknown ${count(totals.unknown)} | headroom ${count(totals.headroom)}`);
+    lines.push(`Executing ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known' : ''} | held ${count(totals.held)} | charged ${count(snapshot.owner.available ? snapshot.owner.charged : null)}/${count(snapshot.owner.available ? snapshot.owner.capacity : null)} | unknown ${count(totals.unknown)} | headroom ${count(totals.headroom)}`);
     lines.push(stopLine(snapshot));
     lines.push(`ObservedAt ${timestamp(snapshot.observedAt)} | /gleam details`);
-  } else lines.push('Working ? | held ? | unknown ? | /gleam connect');
+  } else lines.push('Executing ? | held ? | unknown ? | /gleam connect');
   if (state.detail) lines.push(displayText(state.detail));
   return lines.slice(0, 5).map(line => truncateToWidth(line, width));
 }
 
-function slotLabel(slot: SlotView): string {
-  const activity = !slot.available || slot.working === null ? 'UNCERTAIN' : slot.working ? 'WORKING' : 'NOT WORKING';
-  return `${displayText(slot.gap)} | ${activity} | original generation ${text(slot.generation)}`;
+function slotLabel(slot: SlotView, now: number): string {
+  let state: string;
+  if (slot.lease.closed === true) state = 'CLOSED';
+  else if (slot.lease.terminal === true) state = 'LEASE ENDED / CLOSE PENDING';
+  else if (slot.lease.halted === true) state = 'HALTED';
+  else if (slot.lease.expiresAt !== null && slot.lease.expiresAt <= now) state = 'EXPIRY ELAPSED';
+  else if (slot.release.state !== 'none' && slot.release.state !== 'unknown') state = `RELEASE ${displayText(slot.release.state).toUpperCase()}`;
+  else if (!slot.available) state = 'STATE UNAVAILABLE';
+  else if (slot.scopePhase === 'resolved' || slot.scopePhase === 'closed') state = 'SCOPE RESOLVED';
+  else if (slot.working === true) {
+    const lanes = [...new Set(slot.agents.filter(agent => agent.phase === 'running' &&
+      agent.attempt?.phase === 'running' && agent.attempt.endedAt === null).map(agent => displayText(agent.attempt!.lane)))];
+    state = `EXECUTING${lanes.length ? ` ${lanes.join('+')}` : ''}`;
+  } else if (slot.working === null) state = 'EXECUTION UNKNOWN';
+  else if (slot.agents.some(agent => agent.phase === 'uncertain' || agent.attempt?.phase === 'uncertain')) state = 'UNCERTAIN';
+  else {
+    const roots = slot.agents.filter(agent => agent.parent === null && agent.role === 'lead');
+    const phase = roots.length === 1 ? roots[0].phase : null;
+    state = phase === 'waiting' && (slot.publication.checkedCandidates ?? 0) > 0 && slot.publication.state === 'none'
+      ? 'WAITING PUBLICATION (CHECKED)'
+      : phase && ['waiting', 'ready', 'failed', 'cancelled', 'done'].includes(phase) ? `LEAD ${phase.toUpperCase()}` : 'NO EXECUTION CONFIRMED';
+  }
+  return `${displayText(slot.gap)} | ${state} | original generation ${text(slot.generation)}`;
+}
+
+function leadSummary(slot: SlotView, now: number): string {
+  const roots = slot.agents.filter(agent => agent.parent === null && agent.role === 'lead');
+  if (roots.length !== 1) return 'Lead state unknown / unavailable';
+  const lead = roots[0];
+  const attempt = lead.attempt;
+  return `Lead #${lead.id} ${displayText(lead.phase)} | latest ${attempt
+    ? `#${attempt.id} ${displayText(attempt.lane)}/${displayText(attempt.phase)} | ${attempt.endedAt === null
+      ? `started ${age(attempt.startedAt, now)}` : `ended ${age(attempt.endedAt, now)}`}`
+    : 'no attempt recorded'}`;
+}
+
+function releaseSummary(slot: SlotView): string {
+  return `release=${displayText(slot.release.state)}${slot.release.state === 'none' || slot.release.state === 'queued'
+    ? '' : ` reply=${slot.release.replyStatus === null ? 'unconfirmed' : slot.release.replyStatus}`}`;
+}
+
+function publicationSummary(slot: SlotView): string {
+  const state = slot.publication.state === 'none' && (slot.publication.checkedCandidates ?? 0) > 0
+    ? 'not started (checked candidate available; preflight cause not recorded)' : displayText(slot.publication.state);
+  return `publication=${state}${slot.publication.pr !== null
+    ? ` PR=${slot.publication.pr}` : slot.publication.state === 'confirmed' ? ' PR=?' : ''} | checked candidates=${count(slot.publication.checkedCandidates)}`;
 }
 
 function agentLines(agent: AgentView, now: number): string[] {
@@ -92,14 +135,15 @@ function agentLines(agent: AgentView, now: number): string[] {
 
 function slotLines(slot: SlotView, now: number): string[] {
   const lease = slot.lease;
-  return [slotLabel(slot),
+  return [slotLabel(slot, now),
     `Scope ${text(slot.scopePhase)} | source ${slot.available ? 'available' : 'UNAVAILABLE'} | last activity ${age(slot.lastActivityAt, now)}`,
     `Lease issued ${timestamp(lease.issuedAt)} | expires ${timestamp(lease.expiresAt)}${lease.expiresAt === null ? '' : lease.expiresAt <= now ? ' (EXPIRED)' : ` (in ${elapsed(lease.expiresAt - now)})`}`,
-    `Latest ACKed beat ${timestamp(lease.lastAcknowledgedBeatAt)} (${age(lease.lastAcknowledgedBeatAt, now)})`,
+    lease.lastAcknowledgedBeatAt === null ? 'Direct renewal ACK not observed; unknown is not a failed renewal.' :
+      `Latest ACKed beat ${timestamp(lease.lastAcknowledgedBeatAt)} (${age(lease.lastAcknowledgedBeatAt, now)})`,
     `Admitted=${fact(lease.admitted, 'yes', 'no')} terminal=${fact(lease.terminal, 'yes', 'no')} halted=${fact(lease.halted, 'yes', 'no')} closed=${fact(lease.closed, 'yes', 'no')}`,
-    `Release ${displayText(slot.release.state)} | reply ${count(slot.release.replyStatus)} | at ${timestamp(slot.release.at)}`,
+    `${releaseSummary(slot)}${slot.release.at === null ? '' : ` | observed at ${timestamp(slot.release.at)}`}`,
     'A queued, sent, or uncertain release is not confirmed closure; owner charge remains authoritative.',
-    `Publication ${displayText(slot.publication.state)} | PR ${count(slot.publication.pr)} | checked candidates ${count(slot.publication.checkedCandidates)}`,
+    publicationSummary(slot),
     `Agent tree: ${slot.agents.length} observed; specialists do not consume additional proof slots.`,
     ...slot.agents.flatMap(agent => agentLines(agent, now)),
     ...(slot.agents.length === 0 ? ['No agent rows observed; this does not establish idle or healthy.'] : []),
@@ -119,15 +163,15 @@ export function renderDashboard(state: DashboardViewState, width: number, page =
     const totals = dashboardCounts(snapshot);
     const owner = snapshot.owner;
     lines.push('OVERVIEW',
-      `Working trees ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known (others uncertain)' : ''}; held ${count(totals.held)}; charged ${count(owner.available ? owner.charged : null)}/${count(owner.available ? owner.capacity : null)}; unknown ${count(totals.unknown)}; headroom ${count(totals.headroom)}`,
+      `Executing trees ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known (others uncertain)' : ''}; held ${count(totals.held)}; charged ${count(owner.available ? owner.charged : null)}/${count(owner.available ? owner.capacity : null)}; unknown ${count(totals.unknown)}; headroom ${count(totals.headroom)}`,
       `Owner ${owner.available ? 'available' : 'UNAVAILABLE'} | PID ${count(owner.available ? owner.pid : null)} | pending takes ${count(owner.available ? owner.pendingTakes : null)} | pending operations ${count(owner.available ? owner.pendingOperations : null)}`,
       stopLine(snapshot), `STOP checked ${timestamp(snapshot.stop.checkedAt)} | persisted reason ${text(snapshot.stop.reason)} (not proof of upstream cause)`,
       `Future admission route ${snapshot.route.available ? text(snapshot.route.active) : 'UNKNOWN'} (never replaces an existing grant\'s original generation)`,
       'HELD GRANTS (one charge per tree; Tab opens each tree)');
     for (const slot of snapshot.slots) {
-      lines.push(slotLabel(slot),
-        `  ${text(slot.scopePhase)} | activity ${age(slot.lastActivityAt, now)} | ${slot.agents.length} agents | expiry ${timestamp(slot.lease.expiresAt)} | ACK ${age(slot.lease.lastAcknowledgedBeatAt, now)}`,
-        `  release=${displayText(slot.release.state)} reply=${count(slot.release.replyStatus)} | publication=${displayText(slot.publication.state)} PR=${count(slot.publication.pr)}`);
+      lines.push(slotLabel(slot, now), `  ${leadSummary(slot, now)}`,
+        `  ${text(slot.scopePhase)} | activity ${age(slot.lastActivityAt, now)} | ${slot.agents.length} agents | expiry ${timestamp(slot.lease.expiresAt)} | ACK ${slot.lease.lastAcknowledgedBeatAt === null ? 'not observed' : age(slot.lease.lastAcknowledgedBeatAt, now)}`,
+        `  ${releaseSummary(slot)} | ${publicationSummary(slot)}`);
     }
     if (snapshot.slots.length === 0) lines.push(totals.held === 0 ? 'No held grants reported by owner.' : 'Held grants unknown / not visible.');
     if (totals.headroom !== null) lines.push(`Empty admission slots: ${totals.headroom} (capacity minus charged, which already includes pending takes; not proof of eligibility).`);
