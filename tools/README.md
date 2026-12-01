@@ -77,3 +77,20 @@ the posted size cap and replays all 36 points. A refusal is not evidence against
 the theorem. Review a successful draft separately before saving it under the
 assigned basename and submitting through the normal scoped checker. The helper
 cannot request a lease, check, publish, or close work.
+
+## Advisory structural first move
+
+For an exact leased negative `RepSizeAtMost` statement over a literal
+row-major table, use the assigned proof pin and exact posted term:
+
+```sh
+python3 tools/monotone-first-move.py --pin "$PROOF_PIN" statement.lean
+```
+
+The report identifies forced inputs, an optional three-one corner with
+singletons ruled out, and eligible induced cores with the gate-saving
+calculation. A declined or inconclusive report leaves the normal first move
+available. These are proof ideas, not a Lean verdict or permission to import
+an outside theorem. Keep the normal checker and exact import rule. Do not
+enable this in worker routing until matched closed-case trials demonstrate
+better time to a complete candidate without losing trusted passes.

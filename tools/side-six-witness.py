@@ -100,8 +100,7 @@ def render(module, statement):
     # Do not echo unverified whitespace, comments, or tokens into proof source.
     term = ' '.join(statement.split())
     lines = ',\n    '.join(f'⟨.{op}, [{", ".join(map(str, args))}]⟩' for op, args in gates)
-    return f'''import Mathlib
-import PEqualNP.Defs
+    return f'''import PEqualNP.Defs
 
 namespace {module}
 
