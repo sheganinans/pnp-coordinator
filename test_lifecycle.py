@@ -774,7 +774,14 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(self.transition(snapshot, "ready"))
         checked = self.job()
         secret_hash = sha256(cap.encode()).hexdigest()
-        self.assertTrue(self.transition(checked, "repair", message=f"Obstruction {lease} {cap} {secret_hash}"))
+        runner = Runner(self.work, clock=lambda: self.now)
+        notices = StringIO()
+        with redirect_stdout(notices):
+            self.assertTrue(runner.change(checked, "repair", message=f"Obstruction {lease} {cap} {secret_hash}"))
+            self.assertFalse(runner.change(checked, "repair", message="duplicate obsolete event"))
+        prefix = f"lifecycle repair {GAP} "
+        self.assertTrue(notices.getvalue().startswith(prefix))
+        self.assertEqual(json.loads(notices.getvalue()[len(prefix):]), {"run": run.name, "revision": 1})
         self.assertEqual(self.jobs(), [])
         diagnostic = self.inspect(cap)
         self.assertEqual(diagnostic["message"], "Obstruction [redacted] [redacted] [redacted]")

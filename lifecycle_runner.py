@@ -34,15 +34,15 @@ class Runner:
 
     def change(self, job, phase, **fields):
         changed = lifecycle.transition(self.work, job, phase, now=self.clock(), **fields)
-        if changed and phase in ('repair', 'blocked'):
-            print(f'lifecycle {phase} {job["gap"]}', flush=True)
-        if changed and phase != job['phase'] and phase in ('ready', 'push_pending'):
-            signal = 'candidate-ready' if phase == 'ready' else 'converting'
+        if changed and phase == 'blocked':
+            print(f'lifecycle blocked {job["gap"]}', flush=True)
+        if changed and phase != job['phase'] and phase in ('repair', 'ready', 'push_pending'):
+            signal = {'repair': 'repair', 'ready': 'candidate-ready', 'push_pending': 'converting'}[phase]
             identity = {'run': Path(job['run']).name, 'revision': job['revision']}
             try:
                 print(f'lifecycle {signal} {job["gap"]} ' + json.dumps(identity, separators=(',', ':')), flush=True)
             except OSError:
-                pass  # The committed phase, not delivery of a notice, owns publication.
+                pass  # The committed phase, not delivery of a notice, owns the work.
         return changed
 
     def settle(self, job, evidence):
