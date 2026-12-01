@@ -61,15 +61,6 @@ const unconfirmed = "Desk response unconfirmed"
 
 const invalid_binding = "Invalid desk lease binding"
 
-@external(erlang, "proof_provider_ffi", "desk_request")
-fn request(
-  origin: String,
-  fixture: Bool,
-  action: String,
-  lease: String,
-  reason: String,
-) -> Result(#(Int, String), String)
-
 @external(erlang, "proof_provider_ffi", "desk_json")
 fn decode_json(body: String) -> Result(Dynamic, Nil)
 
@@ -155,22 +146,6 @@ fn terms_decoder() -> Decoder(Terms) {
   }
 }
 
-/// One read-only lookup. A non-200 reply or mismatched binding is unknown;
-/// neither may be used to retire a pending mutation.
-pub fn observe(
-  origin: Origin,
-  lease: String,
-  gap: String,
-  handle: String,
-) -> Result(Observation, String) {
-  use _ <- result.try(require(valid_gap(gap) && valid_handle(handle), invalid_binding))
-  use #(status, body) <- result.try(exchange(origin, "lease", lease, ""))
-  case status {
-    200 -> observation(body, lease, gap, handle)
-    _ -> Error(unconfirmed)
-  }
-}
-
 /// Exact readback shape qualified against the production ordinary lease
 /// endpoint. An intake receipt uses a different envelope.
 pub fn decode_observation(
@@ -222,13 +197,8 @@ fn observation(
   Ok(Observation(lease, gap, handle, expires_at, live, terms))
 }
 
-/// One heartbeat attempt. A valid renewal can carry an unchanged expiry
-/// near the maximum lease duration; its timestamp is not proof of extra time.
-pub fn beat(origin: Origin, lease: String) -> Result(Beat, String) {
-  use #(status, body) <- result.try(exchange(origin, "beat", lease, ""))
-  beat_reply(status, body, lease)
-}
-
+/// Decode one heartbeat reply. A valid renewal can carry an unchanged
+/// expiry near the maximum lease duration; it is not proof of extra time.
 pub fn decode_beat(status: Int, body: String, lease: String) -> Result(Beat, String) {
   use _ <- result.try(require(valid_lease(lease), invalid_binding))
   beat_reply(status, body, lease)
@@ -247,19 +217,8 @@ fn beat_reply(status: Int, body: String, lease: String) -> Result(Beat, String) 
   }
 }
 
-/// One release attempt. Only a 200 acknowledging the exact gap and reason
-/// confirms release. Neither 410 nor a subsequent ended readback does so.
-pub fn release(
-  origin: Origin,
-  lease: String,
-  gap: String,
-  reason: String,
-) -> Result(Release, String) {
-  use _ <- result.try(require(valid_gap(gap), invalid_binding))
-  use #(status, body) <- result.try(exchange(origin, "release", lease, reason))
-  release_reply(status, body, gap, reason)
-}
-
+/// Only a 200 acknowledging the exact gap and reason confirms release.
+/// Neither 410 nor a subsequent ended readback does so.
 pub fn decode_release(
   status: Int,
   body: String,
@@ -291,13 +250,6 @@ fn loss(body: String) -> Loss {
   case parse(body, decode.at(["withdrawn"], decode.bool), unconfirmed) {
     Ok(True) -> Withdrawn
     _ -> Lost
-  }
-}
-
-fn exchange(origin: Origin, action: String, lease: String, reason: String) -> Result(#(Int, String), String) {
-  case origin {
-    Production -> request("https://pequalnp.com", False, action, lease, reason)
-    Loopback(origin) -> request(origin, True, action, lease, reason)
   }
 }
 

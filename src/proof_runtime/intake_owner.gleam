@@ -24,8 +24,8 @@ import sqlight
 
 const owner_file = "/intake-owner.json"
 const journal_file = "/intake.sqlite3"
-// The native canary uses this same exclusive registry marker; the two
-// controllers cannot bind to one routing authority at the same time.
+// This marker exclusively binds the registry to its desk owner. Keep the
+// on-disk name and binding bytes compatible with existing production roots.
 const registry_marker = "/.ordinary-slot-owner"
 const local_tick_ms = 500
 const work_poll_ms = 1_000
@@ -217,6 +217,7 @@ fn initialize(root: String, path: String) -> Result(String, String) {
   use raw <- result.try(read_private(path, 65_536))
   use config <- result.try(configure(raw))
   use _ <- result.try(require(root != config.router, "desk owner and registry roots must be distinct"))
+  // Keep existing runtime and retired slot journals separate from desk state.
   use _ <- result.try(list.try_each([root <> owner_file, root <> journal_file, root <> "/runtime.sqlite3", root <> "/ordinary.sqlite3"], fn(file) {
     use exists <- result.try(path_exists(file))
     require(!exists, "desk owner init requires a new isolated state root")

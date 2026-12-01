@@ -13,7 +13,6 @@ import proof_runtime/github
 import proof_runtime/handoff
 import proof_runtime/intake_owner
 import proof_runtime/model
-import proof_runtime/ordinary_canary
 import proof_runtime/os
 import proof_runtime/proof_inputs
 import proof_runtime/protocol
@@ -186,7 +185,6 @@ fn run(args: List(String)) -> Result(String, String) {
       handoff.route(root, grant, body) |> checked_response
     }
     ["handoff", root, "status"] -> handoff.status(root) |> checked_response
-    ["ordinary", state, ..rest] -> ordinary_canary.run(state, rest)
     ["desk-owner", state, ..rest] -> intake_owner.run(state, rest)
     ["status", state] -> rpc(state, [#("command", json.string("status"))])
     ["peers", state] -> peers(state, "")
@@ -274,7 +272,7 @@ fn run(args: List(String)) -> Result(String, String) {
     }
     _ ->
       Error(
-        "usage: proof-runtime serve STATE CONFIG | serve-managed STATE GENERATION HANDOFF_ROOT CONFIG | handoff ROOT (init | enroll GENERATION STATE | cutover GENERATION | admit FILE | route GRANT FILE | status) | ordinary STATE COMMAND (one-slot handoff) | desk-owner STATE (init CONFIG | status | arm | pause | serve | clear-stop) | status STATE | events STATE [AFTER] | watch-reports STATE AFTER | peers STATE [AFTER_NAME] | persistent STATE NAME [INSTRUCTIONS] | attempt STATE ATTEMPT_ID | message STATE AGENT MESSAGE_ID | inbox STATE AGENT [AFTER] | provider-status STATE | provider-select STATE CREDENTIAL_ID | trace STATE SCOPE [AFTER] | send STATE AGENT MESSAGE | resolve STATE GRANT REASON | reload STATE ABSOLUTE_BEAM | rpc STATE FILE\nAGENT: numeric ID or persistent:NAME",
+        "usage: proof-runtime serve STATE CONFIG | serve-managed STATE GENERATION HANDOFF_ROOT CONFIG | handoff ROOT (init | enroll GENERATION STATE | cutover GENERATION | admit FILE | route GRANT FILE | status) | desk-owner STATE (init CONFIG | status | arm | pause | serve | clear-stop) | status STATE | events STATE [AFTER] | watch-reports STATE AFTER | peers STATE [AFTER_NAME] | persistent STATE NAME [INSTRUCTIONS] | attempt STATE ATTEMPT_ID | message STATE AGENT MESSAGE_ID | inbox STATE AGENT [AFTER] | provider-status STATE | provider-select STATE CREDENTIAL_ID | trace STATE SCOPE [AFTER] | send STATE AGENT MESSAGE | resolve STATE GRANT REASON | reload STATE ABSOLUTE_BEAM | rpc STATE FILE\nAGENT: numeric ID or persistent:NAME",
       )
   }
 }

@@ -151,20 +151,6 @@ fn reservation(root, router_identity, generation, identity, grant) {
   })
 }
 
-/// Permanently revoke the exact admission; retain its original digest and
-/// generation. The prefix cannot equal a SHA-256, so even an older host that
-/// only compares hashes will refuse a queued admission after this commits.
-@internal
-pub fn fence_admission(root: String, identity: String, grant: String, raw: String) -> Result(Bool, String) {
-  fence_reservation(root, identity, grant, os.sha256(raw))
-  |> result.map(fn(endpoint) {
-    case endpoint {
-      Some(_) -> True
-      None -> False
-    }
-  })
-}
-
 fn fence_reservation(root: String, identity: String, grant: String, original: String) -> Result(Option(Endpoint), String) {
   use _ <- result.try(require_identifier(grant, "grant"))
   let fenced = "fenced:" <> original

@@ -6,7 +6,6 @@ loopback TLS. No provider, Lean verification, or publisher is invoked here.
 """
 
 import datetime as dt
-import fcntl
 import hashlib
 import http.server
 import json
@@ -182,7 +181,7 @@ def run(root, legacy=False, cadence=False, closeout=False):
         return "lease-" + hashlib.sha256(lease_id(n).encode()).hexdigest()
 
     try:
-        cli("handoff", router, "init")
+        registry = cli("handoff", router, "init")["router_identity"]
         daemon("node", "serve-managed", node, "fixture", router, managed)
         wait_for((node / "operator.sock").exists)
         cli("handoff", router, "enroll", "fixture", node)
@@ -192,63 +191,6 @@ def run(root, legacy=False, cadence=False, closeout=False):
             "statement": "True", "file": "Unrelated.lean", "prompt": "Fixture.", "proof_pin": PIN,
         }))
         cli("handoff", router, "admit", unrelated)
-        ordinary = root / "ordinary"
-        ordinary_origin = f"https://127.0.0.1:{server.server_port}"
-        cli("ordinary", ordinary, "init", router, ordinary_origin, "tester")
-        active = router / ".ordinary-slot-owner"
-        archived = router / ".ordinary-slot-retired"
-        binding = active.read_bytes()
-        assert cli("ordinary", ordinary, "status") == {"current": None, "needs_close": None}
-        with (ordinary / "ordinary.lock").open("rb") as locked:
-            fcntl.flock(locked, fcntl.LOCK_EX)
-            assert "owns the ordinary slot" in cli("ordinary", ordinary, "retire", router, succeeds=False)
-        journal = ordinary / "ordinary.sqlite3"
-        with sqlite3.connect(journal) as db:
-            db.execute(
-                """INSERT INTO ordinary_leases
-                   (lease,gap,scope,handle,receipt_sha256,expires_at,router_nonce,admission_raw)
-                   VALUES ('fixture-lease','fixture-gap','fixture-scope','tester','fixture',0,'fixture','{}')"""
-            )
-            db.commit()
-            for transition in (
-                "UPDATE ordinary_leases SET ended=1",
-                """UPDATE ordinary_leases SET close_confirmed=1""",
-            ):
-                assert "retirement requires no held lease" in cli(
-                    "ordinary", ordinary, "retire", router, succeeds=False
-                )
-                assert active.read_bytes() == binding and not archived.exists()
-                db.execute(transition)
-                db.commit()
-            db.execute(
-                """INSERT INTO ordinary_intents (lease,kind,a,b,reserved_at)
-                   VALUES ('fixture-lease','publish','fixture','fixture',0)"""
-            )
-            db.commit()
-            assert "unresolved operation" in cli("ordinary", ordinary, "retire", router, succeeds=False)
-            assert active.read_bytes() == binding and not archived.exists()
-            db.execute("UPDATE ordinary_intents SET result='fixture-settled'")
-            db.commit()
-        db.close()
-        before = journal.read_bytes()
-        wrong_router = root / "wrong-registry"
-        cli("handoff", wrong_router, "init")
-        assert "exact bound handoff root" in cli("ordinary", ordinary, "retire", wrong_router, succeeds=False)
-        cli("ordinary", ordinary, "retire", router)
-        assert not active.exists() and archived.read_bytes() == binding and journal.read_bytes() == before
-        # Recreate the namespace at the crash boundary: archive durable, old
-        # active name not yet removed. Normal operations must already refuse.
-        active.hardlink_to(archived)
-        assert "is retired" in cli("ordinary", ordinary, "status", succeeds=False)
-        cli("ordinary", ordinary, "retire", router)
-        assert not active.exists() and archived.read_bytes() == binding
-        assert "fresh private root" in cli(
-            "ordinary", ordinary, "init", router, ordinary_origin, "tester", succeeds=False
-        )
-        assert "is retired" in cli(
-            "ordinary", root / "ordinary-reinit", "init", router, ordinary_origin, "tester", succeeds=False
-        )
-        assert not calls
         floor_ms = time.time_ns() // 1_000_000 + 9_000
         floor_mono = time.monotonic() + 9
         intake = write_private(root / "config.json", json.dumps({
@@ -262,9 +204,17 @@ def run(root, legacy=False, cadence=False, closeout=False):
         }))
         initial = cli("desk-owner", owner, "init", intake)
         assert not initial["armed"] and initial["turn_at"] == floor_ms
-        successor = active.read_bytes()
-        cli("ordinary", ordinary, "retire", router)
-        assert active.read_bytes() == successor and archived.read_bytes() == binding and journal.read_bytes() == before
+        marker = router / ".ordinary-slot-owner"
+        binding = json.dumps({
+            "kind": "native-desk-owner-v1", "state": str(owner.resolve()),
+            "registry": registry, "config_sha256": hashlib.sha256(Path(intake).read_bytes()).hexdigest(),
+        }, ensure_ascii=False, separators=(",", ":")).encode()
+        assert marker.read_bytes() == binding
+        second_owner = root / "second-owner"
+        assert "cannot publish managed generation marker" in cli(
+            "desk-owner", second_owner, "init", intake, succeeds=False
+        )
+        assert marker.read_bytes() == binding and not (second_owner / "intake.sqlite3").exists()
         desk = daemon("desk", "desk-owner", owner, "serve")
         wait_for(lambda: "owner ready" in (root / "desk.log").read_text())
         assert "holds this journal" in cli("desk-owner", owner, "serve", succeeds=False)
@@ -348,8 +298,8 @@ def run(root, legacy=False, cadence=False, closeout=False):
         assert release == ([f"/desk/release?lease={lease_id(80)}&reason=other"] if legacy else [])
         assert [path for method, path, _ in calls if method == "beat"] == [f"/desk/beat?lease={lease_id(1)}"]
         assert all(b[2] - a[2] >= 4.95 for a, b in zip(calls, calls[1:]) if b[0] != "release")
-        detail = "; old generation rejected and fresh conflicting gap released" if legacy else "; dropped refill retained"
-        print("PASS: disarmed start; exclusive lock; five admitted scopes; exact 410; restart; scoped STOP" + detail)
+        detail = "; predecessor lease rejected and fresh conflicting gap released" if legacy else "; dropped refill retained"
+        print("PASS: exclusive registry binding; disarmed start; exclusive lock; five admitted scopes; exact 410; restart; scoped STOP" + detail)
     except Exception:
         for log in sorted(root.glob("*.log")):
             print(f"{log.name}:\n{log.read_text()}")

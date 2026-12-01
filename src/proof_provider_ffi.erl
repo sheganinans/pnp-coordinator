@@ -1,6 +1,6 @@
 -module(proof_provider_ffi).
 -export([post/3, decode_json/1, bridge/3, github_graphql/3,
-         github_notifications/3, utc_second/1, desk_request/5,
+         github_notifications/3, utc_second/1,
          desk_lease_id/1, desk_expiry/1, desk_statement/1,
          desk_gap_id/1, desk_handle/1, desk_imports/1, desk_release_reason/1,
          desk_json/1, strict_json/1, intake_fixture_origin/1, intake_request/5,
@@ -9,7 +9,6 @@
 
 -define(PROFILE, proof_provider_https).
 -define(GITHUB_PROFILE, proof_github_https).
--define(DESK_PROFILE, proof_desk_https).
 -define(INTAKE_PROFILE, proof_intake_https).
 -define(INTAKE_DEADLINE_MS, 8000).
 -define(INTAKE_REQUEST_MS, 7000).
@@ -88,17 +87,6 @@ loopback_origin(Origin) ->
 
 github_origin_error() ->
     {error, <<"GitHub API origin must be https://api.github.com or a loopback HTTPS origin">>}.
-
-desk_request(Origin, Fixture, Action, Lease, Reason) ->
-    case desk_origin(Origin, Fixture) andalso desk_lease_id(Lease) of
-        true ->
-            case desk_path(Action, Lease, Reason) of
-                {ok, Path} ->
-                    exchange(<<Origin/binary, Path/binary>>, none, {desk, Action, nil}, []);
-                error -> {error, <<"Invalid desk request">>}
-            end;
-        false -> {error, <<"Invalid desk origin or lease identity">>}
-    end.
 
 desk_origin(<<"https://pequalnp.com">>, false) -> true;
 desk_origin(Origin, true) when is_binary(Origin), byte_size(Origin) =< 32 ->
@@ -439,7 +427,6 @@ guarded_request(Endpoint, KeyFile, Mode, Payload, Cancellation) ->
         _:_ -> transport_error()
     end.
 
-request_token({desk, _, _}, none) -> {ok, none};
 request_token({intake, _, _}, none) -> {ok, none};
 request_token(_, KeyFile) -> read_token(KeyFile).
 
@@ -457,7 +444,6 @@ https_endpoint(Endpoint) ->
     end.
 
 profile(provider) -> ?PROFILE;
-profile({desk, _, _}) -> ?DESK_PROFILE;
 profile({intake, _, _}) -> ?INTAKE_PROFILE;
 profile(_) -> ?GITHUB_PROFILE.
 
@@ -558,19 +544,13 @@ request_timeouts(_) -> {?CONNECT_MS, ?REQUEST_MS}.
 http_request(provider, URL, Token, Payload) ->
     {post, {URL, [{"authorization", ["Bearer ", Token]}, {"accept", "application/json"}],
             "application/json", Payload}};
-http_request({desk, Action, _}, URL, none, []) ->
+http_request({intake, Action, _}, URL, none, []) ->
     Headers = [{"accept", "application/json"}, {"user-agent", "pnp-proof-runtime"}],
     case Action of
+        Action when Action =:= <<"take">>; Action =:= <<"take-another">> ->
+            {get, {URL, [{"cache-control", "no-cache, no-store"} | Headers]}};
         <<"lease">> -> {get, {URL, [{"cache-control", "no-store"} | Headers]}};
         _ -> {post, {URL, Headers, "application/json", <<>>}}
-    end;
-http_request({intake, Action, _}, URL, none, []) ->
-    case Action of
-        Action when Action =:= <<"take">>; Action =:= <<"take-another">> ->
-            {get, {URL, [{"cache-control", "no-cache, no-store"},
-                         {"accept", "application/json"},
-                         {"user-agent", "pnp-proof-runtime"}]}};
-        _ -> http_request({desk, Action, nil}, URL, none, [])
     end;
 http_request(Mode, URL, Token, Payload) ->
     Headers = [{"authorization", ["Bearer ", Token]},
@@ -595,7 +575,6 @@ cancel_request(RequestId, Mode) ->
     httpc:cancel_request(RequestId, profile(Mode)),
     timeout_error().
 
-sent_mode({desk, <<"lease">>, _}, Sent) -> {desk, <<"lease">>, Sent};
 sent_mode({intake, <<"lease">>, _}, Sent) -> {intake, <<"lease">>, Sent};
 sent_mode(Mode, _) -> Mode.
 
@@ -614,17 +593,6 @@ fresh_desk_read(Headers, Sent) ->
     end.
 
 response_result(provider, Response) -> response_result(Response);
-response_result({desk, <<"lease">>, Sent}, {{_, 200, _}, Headers, Body})
-  when is_integer(Sent), is_binary(Body), byte_size(Body) =< ?MAX_RESPONSE_BYTES ->
-    case fresh_desk_read(Headers, Sent) of
-        true -> {ok, {200, Body}};
-        false -> transport_error()
-    end;
-response_result({desk, _, _}, {{_, Status, _}, _, Body})
-  when is_integer(Status), Status >= 100, Status =< 599,
-       is_binary(Body), byte_size(Body) =< ?MAX_RESPONSE_BYTES ->
-    {ok, {Status, Body}};
-response_result({desk, _, _}, _) -> transport_error();
 response_result({intake, <<"lease">>, Sent}, {{_, 200, _}, Headers, Body})
   when is_integer(Sent), is_binary(Body), byte_size(Body) =< ?MAX_RESPONSE_BYTES ->
     case fresh_desk_read(Headers, Sent) of
@@ -692,7 +660,6 @@ retry_date(_) -> none.
 
 sanitize(provider, Result) -> Result;
 sanitize(_, {ok, _} = Result) -> Result;
-sanitize({desk, _, _}, {error, _}) -> {error, <<"Desk HTTPS result unconfirmed">>};
 sanitize({intake, _, _}, {error, _}) -> {error, <<"Native desk HTTPS result unconfirmed">>};
 sanitize(_, {error, {http_status, Status}}) ->
     {error, <<"GitHub returned HTTP ", (integer_to_binary(Status))/binary>>};

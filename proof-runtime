@@ -18,7 +18,7 @@ action=$1
 state=$2
 shift 2
 case $action in serve|serve-managed|handoff) mkdir -p -- "$state";; esac
-if [[ ( $action == ordinary || $action == desk-owner ) && ${1:-} == init ]]; then mkdir -p -- "$state"; fi
+if [[ $action == desk-owner && ${1:-} == init ]]; then mkdir -p -- "$state"; fi
 [[ ! -L "$state" && -d "$state" ]] || { echo 'Expected real state directory.' >&2; exit 1; }
 state=$(realpath -e -- "$state")
 [[ $(stat -c '%u:%a' -- "$state") == "$(id -u):700" ]] || { echo 'State must be owner-held and mode 0700.' >&2; exit 1; }
@@ -31,63 +31,6 @@ if [[ $action == serve-managed ]]; then
   [[ $router != "$state" && $(stat -c '%u:%a' -- "$router") == "$(id -u):700" ]] ||
     { echo 'Handoff root must be distinct, owner-held, and mode 0700.' >&2; exit 1; }
   set -- "$1" "$router" "$3"
-fi
-if [[ $action == ordinary ]]; then
-  lock=$state/ordinary.lock
-  [[ ! -L "$lock" ]] || exit 1
-  exec 9>>"$lock"
-  flock -n 9 || { echo 'Another command owns the ordinary slot.' >&2; exit 1; }
-  unset PNP_ORDINARY_BINDING_LOCK
-  if [[ ( ${1:-} == init && $# == 4 ) || ( ${1:-} == retire && $# == 2 ) ]]; then
-    [[ ! -L "$2" && -d "$2" ]] || { echo 'Expected real handoff directory.' >&2; exit 1; }
-    router=$(realpath -e -- "$2")
-    [[ $router != "$state" && $(stat -c '%u:%a' -- "$router") == "$(id -u):700" ]] ||
-      { echo 'Handoff root must be distinct, owner-held, and mode 0700.' >&2; exit 1; }
-    # Serialize the retirement fence with init in other ordinary state roots.
-    # Desk-owner init still races only on the exclusive active marker.
-    exec 6<"$router"
-    flock -n 6 || { echo 'Another command is updating the ordinary registry binding.' >&2; exit 1; }
-    export PNP_ORDINARY_BINDING_LOCK="$router"
-    if [[ $1 == retire ]]; then
-      for journal in "$state/ordinary.sqlite3"{,-wal,-shm}; do
-        if [[ $journal == "$state/ordinary.sqlite3" || -e $journal || -L $journal ]]; then
-          [[ -f $journal && ! -L $journal && $(stat -c '%u:%a' -- "$journal") == "$(id -u):600" ]] ||
-            { echo 'Expected the original owner-private ordinary journal.' >&2; exit 1; }
-        fi
-      done
-    fi
-    subcommand=$1
-    shift 2
-    set -- "$subcommand" "$router" "$@"
-  fi
-  # The production FFI accepts desk calls only from a launcher that holds
-  # the outgoing scheduler's exact lock. Do not hold it for local STOP.
-  unset PNP_ORDINARY_DESK_SERIALIZED
-  case ${1:-} in
-    import|renew|release|reconcile|observe)
-      if [[ -n ${PNP_ORDINARY_DESK_LOCK:-} ]]; then
-        desk_lock=$PNP_ORDINARY_DESK_LOCK
-        [[ $desk_lock == /* && ! -L $desk_lock && -f $desk_lock &&
-           $(stat -c '%u:%a' -- "$desk_lock") == "$(id -u):600" ]] ||
-          { echo 'Expected the existing owner-private Proof Ops desk lock.' >&2; exit 1; }
-        exec 7<"$desk_lock"
-        flock -n 7 || { echo 'Proof Ops owns the desk transport; nothing sent.' >&2; exit 1; }
-        export PNP_ORDINARY_DESK_SERIALIZED=1
-        case $1 in
-          renew|release)
-            desk_post=${PNP_ORDINARY_DESK_POST:-}
-            [[ $desk_post == /* && -f $desk_post && -x $desk_post ]] ||
-              { echo 'Production desk writes require the reviewed Proof Ops pacing wrapper; nothing sent.' >&2; exit 1; }
-            desk_work=$(dirname -- "$(dirname -- "$desk_lock")")
-            post=release
-            if [[ $1 == renew ]]; then post=beat; fi
-            exec "$desk_post" "$desk_work" 7 "$post" -- "$shipment" run "$action" "$state" "$@"
-            ;;
-        esac
-        exec timeout -k 1s 10s "$shipment" run "$action" "$state" "$@"
-      fi
-      ;;
-  esac
 fi
 unset PNP_NATIVE_INTAKE_OWNER
 if [[ $action == desk-owner ]]; then
