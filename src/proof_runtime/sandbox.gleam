@@ -163,20 +163,27 @@ fn run_with_output(
     Verify, _, _, _, _ -> 3
     _, _, _, _, _ -> status
   }
-  let output = case build_output <> checker_output, reason {
-    "", 2 -> "sandbox: deadline exceeded\n"
-    "", 3 -> "sandbox: output limit exceeded\n"
-    "", 4 -> "sandbox: cancelled\n"
-    text, _ -> text
+  let captured = build_output <> checker_output
+  let output = case reason, class, captured {
+    2, Verify, "" -> "sandbox: deadline exceeded\n"
+    2, Verify, text -> text
+    2, _, "" -> tool_deadline
+    2, _, text -> tool_deadline <> "Partial output:\n" <> text
+    3, _, "" -> "sandbox: output limit exceeded\n"
+    4, _, "" -> "sandbox: cancelled\n"
+    _, _, text -> text
   }
   observe(reason, Outcome(verdict, output, monotonic_ms() - started, peak))
 }
 
+const tool_deadline =
+  "Sandbox tool deadline reached. Command completion was not confirmed; this does not end the scope. Inspect partial output or scratch effects before choosing the next action.\n"
+
 fn limits(class: Class) -> #(Int, Int, Int) {
   case class {
-    Cheap | ReadOnly -> #(10_000, 64 * 1024, 1024)
+    Cheap | ReadOnly -> #(120_000, 64 * 1024, 1024)
     // Pinned Lean 4.36 reserves 1 GiB of address space per C++ thread stack.
-    Diagnostic -> #(60_000, 64 * 1024, 8192)
+    Diagnostic -> #(120_000, 64 * 1024, 8192)
     Solver -> #(180_000, 128 * 1024, 4096)
     // Compiling with two Lean workers and #eval needs more stack mappings.
     Build -> #(180_000, 128 * 1024, 16_384)
