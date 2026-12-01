@@ -14,7 +14,7 @@ Before changing coordinator code, fetch private `origin`, compare `origin/main` 
 
 Adopt existing native health, occupancy, publication, upstream Discussion and policy listeners; reconcile their durable unread records. Check exact state on alerts, never replay an uncertain desk or GitHub write, and retain the current release and state for reconciliation. Treat Discussions as evidence or guidance, not desk authority. Review every verified upstream project change for its effect on **accepted proof PRs per hour**: cite the pin, affected stage, expected effect, and the evidence or smallest check that would change the decision. Keep unrelated proof work moving.
 
-Use [the checked-in alert attachment commands](../README.md#attach-alerts-to-an-omp-session), including the one Project Lead mailbox waiter. If Omp stops sending notices, immediately catch up and replace only the affected reader. Do not restart live services or wait for approval to restore notification delivery.
+An **alert** is a forced turn in the designated Omp session, even when idle and without a user message. A journal record, pane banner, or notice queued for a later turn is not an alert. Use [the checked-in alert attachment commands](../README.md#attach-alerts-to-an-omp-session), including the one Project Lead mailbox waiter. Keep durable cursors for catch-up and coalesce repeat events before delivery. Verify an actual idle-session turn on the matched event. If delivery fails or notification throttling blocks it, restore the affected listener, catch up from its cursor, and verify the wakeup again. Do not restart live services or wait for approval to restore notification delivery.
 
 ## Native Gleam workflows and rollout
 
