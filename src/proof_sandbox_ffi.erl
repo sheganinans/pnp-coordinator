@@ -60,7 +60,7 @@ execute_captured(Wall, AddressMiB, [<<"run">> | Args], Path) ->
         {ok, Driver, Bubblewrap} ->
             PortArgs = [Bubblewrap, integer_to_binary(Wall), <<"1">>, integer_to_binary(AddressMiB),
                         <<"run-captured">>, Path | Args],
-            case capture_port(Driver, PortArgs, 48 * 1024 + 40, Wall + 5000) of
+            case capture_port(Driver, PortArgs, 50 * 1024 + 512 + 40, Wall + 5000) of
                 {ok, <<"PNPC1", 0, Reason, Status, Peak:64, Bytes:64, Lines:64, Retained:64, Output/binary>>}
                   when (Reason =< 2 orelse Reason =:= 4), Lines =< Bytes, Retained =< Bytes,
                        Retained =< 16 * 1024 * 1024 ->

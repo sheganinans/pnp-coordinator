@@ -22,7 +22,7 @@ TAIL = 13 * MIB - 17 * 1024
 TOTAL = 20 * MIB
 ROW = 64
 LINES = TOTAL // ROW
-DISPLAY = 50 * 1024
+DISPLAY = 50 * 1024 + 512
 RUN = struct.Struct('>BBQQQQ')  # reason, status, peak KiB, bytes, lines, retained
 LEGACY = struct.Struct('>BBBQI')  # reason, status, phase, peak KiB, split
 
@@ -308,6 +308,23 @@ def verify_legacy(top, command, driver):
     print('PASS: unchanged legacy capped run and Verify build/check phase and split frame')
 
 
+def exact_display_threshold(top, command, driver):
+    for size in (50 * 1024, 50 * 1024 + 512):
+        count = size // 512
+        lines = [f'{i:03d}:' + 'a' * 507 + '\n' for i in range(count)]
+        source = top / 'threshold-input'
+        source.write_bytes(''.join(lines).encode('ascii'))
+        preview = captured(invoke(driver('run-captured', '', *command(
+            '/fixture-bin/cat /threshold', '--ro-bind', source, '/threshold'))),
+            0, 0, size, count, 0)
+        if size == 50 * 1024:
+            assert preview == f'Lines 1–{count}, original bytes [0,{size}):\n' + ''.join(lines)
+        else:
+            assert 'Preview skipped original bytes' in preview
+            assert lines[49] not in preview and lines[0] in preview and lines[-1] in preview
+    print('PASS: 50 KiB displays in full; larger output uses bounded head and tail.')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] or not __debug__ or socket.if_nameindex() != [(1, 'lo')]:
         raise SystemExit('usage (loopback-only network namespace): python3 -B tools/rehearse-indexed-capture-driver.py')
@@ -324,6 +341,7 @@ if __name__ == '__main__':
         command, driver = launcher(bwrap)
         large_capture(top, spool, command, driver)
         small_capture(spool, command, driver)
+        exact_display_threshold(top, command, driver)
         lifecycle(top, spool, command, driver)
         verify_legacy(top, command, driver)
         assert not list(spool.iterdir())

@@ -7,7 +7,9 @@ enum {
     CAP_BLOCK = 16 * 1024,
     CAP_MARKS = (CAP_HEAD + CAP_TAIL) / CAP_BLOCK + 2,
     CAP_WINDOW = 20 * 1024,
-    CAP_DISPLAY = 48 * 1024,
+    CAP_THRESHOLD = 50 * 1024,
+    /* Bounded room for range headers and exact omission notices. */
+    CAP_DISPLAY = CAP_THRESHOLD + 512,
     CAP_PAGE = 880,
     CAP_LINE = 768,
     CAP_PREVIEW_LINES = 245,
@@ -459,6 +461,15 @@ static int cap_is_continuation(struct cap_file *f, unsigned i, uint64_t at) {
 
 static int cap_preview(struct cap_file *f, struct cap_text *text, int retained) {
     if (!f->disk.bytes) return 0;
+    if (f->disk.bytes <= CAP_THRESHOLD) {
+        struct cap_slice whole = {0, 0, f->disk.bytes};
+        uint64_t shown_to, next_line;
+        if (cap_render(f, text, whole, CAP_DISPLAY - 224, 1, &shown_to, &next_line) < 0) return -1;
+        if (shown_to < whole.hi)
+            return cap_printf(text, "Preview skipped original bytes [%" PRIu64 ",%" PRIu64 ").\n",
+                              shown_to, whole.hi);
+        return 0;
+    }
     unsigned last = (unsigned)f->disk.sections - 1;
     struct cap_slice head = {0, 0, cap_min(CAP_WINDOW, f->disk.section[0].hi)};
     uint64_t lines_end, shown_to, next_line;
