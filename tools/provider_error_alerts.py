@@ -19,14 +19,20 @@ CODES = (
     'action_schema_rejected', 'action_schema_unsupported',
     'action_policy_rejected', 'action_rejected', 'model_worker_unavailable', 'model_worker_exited',
 )
+TOOL_KIND = 'native_tool_diagnostic_v1'
+TOOL_CODES = ('deadline', 'output_limit', 'runtime_refused')
 PAGE_SIZE = 64
 ALERTS_PER_SCOPE = 2
-PAGE = f'''
+
+
+def _page_query(codes, lane_predicate, end_predicate=''):
+    return f'''
     SELECT e.seq, CASE WHEN e.kind COLLATE BINARY = ?
-                  AND e.detail COLLATE BINARY IN ({','.join('?' for _ in CODES)})
-                  AND e.attempt>0 AND t.lane='model' AND a.scope=e.scope
+                  AND e.detail COLLATE BINARY IN ({','.join('?' for _ in codes)})
+                  AND e.attempt>0 AND {lane_predicate} AND a.scope=e.scope
                   THEN CASE WHEN t.phase='running' THEN 0
                             WHEN t.phase='finished' AND typeof(t.ended)='integer' AND t.ended>0
+                                 {end_predicate}
                             THEN e.detail END
              END
     FROM events AS e INDEXED BY timeline
@@ -34,6 +40,12 @@ PAGE = f'''
     LEFT JOIN agents a ON a.id=t.agent
     WHERE e.scope=? AND e.seq>? ORDER BY e.seq LIMIT ?
 '''
+
+
+PAGE = _page_query(CODES, "t.lane='model'")
+TOOL_PAGE = _page_query(
+    TOOL_CODES, "t.lane COLLATE BINARY IN ('cheap','diagnostic','solver','build')",
+    "AND typeof(e.at)='integer' AND e.at=t.ended")
 
 
 def _open_receipt(db, scope, gap, route):
@@ -57,7 +69,7 @@ def _anchor(worker, scope, seq):
     return sha256(json.dumps((seq, *row)).encode()).hexdigest()
 
 
-def _page(db, registry, router, scope, gap, take, route):
+def _page(db, registry, router, scope, gap, take, route, tools):
     if route is None or not GAP.fullmatch(gap):
         raise ValueError('unbound native admission')
     database, files = _binding(registry, router, route)
@@ -66,30 +78,48 @@ def _page(db, registry, router, scope, gap, take, route):
         if receipt is None:
             return None
         binding = json.dumps((router, route, files, take, receipt), separators=(',', ':'))
-        cursor = db.execute('SELECT binding,seq,anchor FROM provider_error_cursor WHERE scope=?',
-                            (scope,)).fetchone()
-        seq = 0
+        if tools:
+            cursor = db.execute('SELECT binding,seq,anchor,seen FROM tool_diagnostic_cursor WHERE scope=?',
+                                (scope,)).fetchone()
+            query, kind, allowed = TOOL_PAGE, TOOL_KIND, TOOL_CODES
+        else:
+            cursor = db.execute('SELECT binding,seq,anchor,0 FROM provider_error_cursor WHERE scope=?',
+                                (scope,)).fetchone()
+            query, kind, allowed = PAGE, KIND, CODES
+        seq, seen = 0, 0
         if cursor is not None:
-            previous, seq, anchor = cursor
+            previous, seq, anchor, seen = cursor
             if (previous != binding or type(seq) is not int or seq < 0
+                    or type(seen) is not int or not 0 <= seen < (1 << len(TOOL_CODES))
                     or _anchor(worker, scope, seq) != anchor):
                 raise ValueError('worker cursor binding changed')
-        events = worker.execute(PAGE, (KIND, *CODES, scope, seq, PAGE_SIZE)).fetchall()
+        events = worker.execute(query, (kind, *allowed, scope, seq, PAGE_SIZE)).fetchall()
         end, codes = seq, []
         for event_seq, code in events:
             # A diagnostic cannot precede its finish in the producer transaction.
             # If such a row is visible, leave it unconsumed rather than assuming a finish.
             if code == 0:
                 break
-            if code in CODES:
-                if len(codes) >= ALERTS_PER_SCOPE:
-                    break  # Leave the next diagnostic for the following scan.
-                codes.append(code)
+            if code in allowed:
+                bit = (1 << allowed.index(code)) if tools else 0
+                if not (seen & bit):
+                    if len(codes) >= ALERTS_PER_SCOPE:
+                        break  # Leave the next diagnostic for the following scan.
+                    codes.append(code)
+                    seen |= bit
             end = event_seq
-        return database, files, receipt, binding, end, _anchor(worker, scope, end), codes
+        return database, files, receipt, binding, end, _anchor(worker, scope, end), codes, seen
 
 
 def scan(owner, registry, state, now_ms, safe):
+    return _scan(owner, registry, state, now_ms, safe, tools=False)
+
+
+def scan_tools(owner, registry, state, now_ms, safe):
+    return _scan(owner, registry, state, now_ms, safe, tools=True)
+
+
+def _scan(owner, registry, state, now_ms, safe, *, tools):
     if not safe():
         return [], False
     started = time.monotonic()
@@ -101,6 +131,11 @@ def scan(owner, registry, state, now_ms, safe):
                 for row in rows if row[4] == 1}
     if not admitted:
         return [], False
+    # An expired grant can still receive an exact renewal. Retain its cursor
+    # until the grant is terminal/halted/closed rather than allowing replay.
+    held_rows = _leases(owner, 0) if tools else rows
+    if len(held_rows) > 5:
+        raise ValueError('unexpected held capacity')
     router, routes = _routes(registry, admitted)
     pending, incomplete = {}, False
     with closing(sqlite3.connect(state, timeout=0.05)) as db, db:
@@ -109,19 +144,31 @@ def scan(owner, registry, state, now_ms, safe):
         if db.execute('''SELECT 1 FROM sqlite_schema WHERE name IN
                          ('intake_control','handoff_registry','scopes') LIMIT 1''').fetchone():
             raise ValueError('alert state is a source database')
-        db.execute('''CREATE TABLE IF NOT EXISTS provider_error_cursor (
-            scope TEXT PRIMARY KEY, binding TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq>=0),
-            anchor TEXT NOT NULL
-        )''')
+        if tools:
+            db.execute('''CREATE TABLE IF NOT EXISTS tool_diagnostic_cursor (
+                scope TEXT PRIMARY KEY, binding TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq>=0),
+                anchor TEXT NOT NULL, seen INTEGER NOT NULL CHECK (seen BETWEEN 0 AND 7)
+            )''')
+            # A scope is the hash of a particular grant. Retain dedup for all held
+            # grants (even if not admitted), with at most five rows and three bits
+            # per row. A terminated grant is no longer eligible for observation.
+            held = ['lease-' + sha256(row[0].encode()).hexdigest() for row in held_rows]
+            db.execute(f"DELETE FROM tool_diagnostic_cursor WHERE scope NOT IN ({','.join('?' for _ in held)})",
+                       held)
+        else:
+            db.execute('''CREATE TABLE IF NOT EXISTS provider_error_cursor (
+                scope TEXT PRIMARY KEY, binding TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq>=0),
+                anchor TEXT NOT NULL
+            )''')
         for scope, (gap, take) in admitted.items():
             try:
-                page = _page(db, registry, router, scope, gap, take, routes[scope])
+                page = _page(db, registry, router, scope, gap, take, routes[scope], tools)
                 if page is not None:
                     pending[scope] = page
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 incomplete = True
         alerts = []
-        for scope, (database, files, receipt, binding, seq, anchor, codes) in pending.items():
+        for scope, (database, files, receipt, binding, seq, anchor, codes, seen) in pending.items():
             gap, _ = admitted[scope]
             route = routes[scope]
             try:
@@ -135,12 +182,18 @@ def scan(owner, registry, state, now_ms, safe):
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 incomplete = True
                 continue
-            db.execute('''INSERT INTO provider_error_cursor VALUES (?,?,?,?)
-                ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq,anchor=excluded.anchor
-                WHERE binding=excluded.binding AND seq<excluded.seq''', (scope, binding, seq, anchor))
+            if tools:
+                db.execute('''INSERT INTO tool_diagnostic_cursor VALUES (?,?,?,?,?)
+                    ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq,anchor=excluded.anchor,seen=excluded.seen
+                    WHERE binding=excluded.binding AND seq<excluded.seq''', (scope, binding, seq, anchor, seen))
+            else:
+                db.execute('''INSERT INTO provider_error_cursor VALUES (?,?,?,?)
+                    ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq,anchor=excluded.anchor
+                    WHERE binding=excluded.binding AND seq<excluded.seq''', (scope, binding, seq, anchor))
             alerts.extend(codes)
         finalized_at = now_ms + int((time.monotonic() - started) * 1000)
         if (_leases(owner, finalized_at) != rows or _routes(registry, admitted) != (router, routes)
+                or (tools and _leases(owner, 0) != held_rows)
                 or (_identity(owner), _identity(registry)) != original):
             raise ValueError('native binding changed during read')
         if not safe():

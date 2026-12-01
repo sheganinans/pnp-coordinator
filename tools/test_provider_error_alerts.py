@@ -15,6 +15,8 @@ from unittest import TestCase
 WATCHER = Path(__file__).with_name('ops-alerts.py').resolve()
 KIND = 'native_provider_diagnostic_v1'
 PREFIX = 'ops alert provider-error '
+TOOL_KIND = 'native_tool_diagnostic_v1'
+TOOL_PREFIX = 'ops alert tool-diagnostic '
 LEASE = 'synthetic-provider-fixture-grant'
 GAP = 'L-provider-fixture'
 AGENT = 82739
@@ -105,31 +107,34 @@ class ProviderErrorAlerts(TestCase):
         sql(self.runtime, "INSERT INTO attempts VALUES (?,?,?,?,'running',NULL)", attempt, agent, lane, started)
         self.event(started, 'started', lane, attempt, agent, scope)
 
-    def commit_attempt(self, code='transport', *, attempt=ATTEMPT, agent=AGENT, scope=None):
-        self.start_attempt(attempt, agent, scope)
+    def commit_attempt(self, code='transport', *, attempt=ATTEMPT, agent=AGENT, scope=None,
+                       lane='model', kind=KIND):
+        self.start_attempt(attempt, agent, scope, lane)
         with closing(sqlite3.connect(self.runtime)) as db, db:
-            self.finish_attempt(db, code, attempt, agent, self.scope if scope is None else scope)
+            self.finish_attempt(db, code, attempt, agent, self.scope if scope is None else scope, kind)
 
-    def finish_attempt(self, db, code, attempt, agent, scope):
+    def finish_attempt(self, db, code, attempt, agent, scope, kind=KIND):
         ended = self.now - 2_000
         db.execute("UPDATE attempts SET phase='finished',ended=? WHERE id=?", (ended, attempt))
         db.executemany('INSERT INTO events VALUES (NULL,?,?,?,?,?,?)', [
             (scope, agent, ended, 'finished', PROMPT, attempt),
-            (scope, agent, ended + 1, KIND, code, attempt),
+            (scope, agent, ended if kind == TOOL_KIND else ended + 1, kind, code, attempt),
         ])
 
-    def watch(self, *, opt_in=True, healthy=True):
+    def watch(self, *, opt_in=True, tool_opt_in=False, healthy=True):
         command = [sys.executable, str(WATCHER), 'native', str(self.owner_dir), str(self.stop),
                    '--registry', str(self.registry), '--alert-state', str(self.state), '--once']
         if opt_in:
             command.append('--provider-errors')
+        if tool_opt_in:
+            command.append('--tool-diagnostics')
         result = subprocess.run(command, text=True, capture_output=True, timeout=10)
         if healthy:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
             # A fail-closed check may surface its own unhealthy status, but never a traceback/usage error.
             self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
-        lines = [line for line in result.stdout.splitlines() if line.startswith(PREFIX)]
+        lines = [line for line in result.stdout.splitlines() if line.startswith((PREFIX, TOOL_PREFIX))]
         for line in lines:
             for private in (LEASE, GAP, self.scope, str(AGENT), str(ATTEMPT),
                             PROMPT, FINGERPRINT, GENERATION_ID, ROUTER_ID, str(self.generation)):
@@ -253,3 +258,90 @@ class ProviderErrorAlerts(TestCase):
         self.commit_attempt('stream_incomplete', attempt=ATTEMPT + 1, agent=agent, scope=scope)
         self.assertEqual(self.watch(), [PREFIX + 'stream_incomplete'])
         self.assertEqual(self.watch(), [])
+
+    def test_tool_lane_coalesces_exact_codes_per_scope_across_processes(self):
+        self.commit_attempt('deadline', lane='cheap', kind=TOOL_KIND)
+        self.commit_attempt('deadline', attempt=ATTEMPT + 1, lane='diagnostic', kind=TOOL_KIND)
+        self.commit_attempt('output_limit', attempt=ATTEMPT + 2, lane='solver', kind=TOOL_KIND)
+        self.commit_attempt('runtime_refused', attempt=ATTEMPT + 3, lane='build', kind=TOOL_KIND)
+        self.assertEqual(self.watch(), [])  # Provider opt-in does not enable tool diagnostics.
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline', TOOL_PREFIX + 'output_limit'])
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'runtime_refused'])
+        self.commit_attempt('deadline', attempt=ATTEMPT + 4, lane='build', kind=TOOL_KIND)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        other = AGENT + 1
+        scope = self.admit('another-tool-fixture-grant', 'L-other-tool-fixture', 2, other)
+        self.commit_attempt('deadline', attempt=ATTEMPT + 5, agent=other, scope=scope,
+                            lane='diagnostic', kind=TOOL_KIND)
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+
+    def test_tool_diagnostics_require_exact_kind_code_scope_and_finished_attempt(self):
+        ended = self.now - 2_000
+        self.commit_attempt('deadline ', lane='cheap', kind=TOOL_KIND)
+        other = AGENT + 1
+        scope = self.admit('another-tool-fixture-grant', 'L-other-tool-fixture', 2, other)
+        for at, kind, code, attempt, agent, event_scope in (
+            (ended, 'native_tool_diagnostic_v2', 'deadline', ATTEMPT, AGENT, self.scope),
+            (ended, 'failed', 'deadline', ATTEMPT, AGENT, self.scope),
+            (ended, TOOL_KIND, 'DEADLINE', ATTEMPT, AGENT, self.scope),
+            (ended, TOOL_KIND, 'runtime_refused ' + PROMPT, ATTEMPT, AGENT, self.scope),
+            (ended, TOOL_KIND, 'deadline', ATTEMPT + 99, AGENT, self.scope),
+            (ended, TOOL_KIND, 'deadline', ATTEMPT, other, self.scope),
+            (ended, TOOL_KIND, 'deadline', ATTEMPT, AGENT, scope),
+            (ended - 1, TOOL_KIND, 'deadline', ATTEMPT, AGENT, self.scope),
+        ):
+            self.event(at, kind, code, attempt, agent, event_scope)
+        for i, lane in enumerate(('model', 'verify', 'discussion', 'Cheap'), 1):
+            self.commit_attempt('deadline', attempt=ATTEMPT + i, lane=lane, kind=TOOL_KIND)
+        running = ATTEMPT + 5
+        self.start_attempt(running, lane='cheap')
+        self.event(ended, TOOL_KIND, 'runtime_refused', running)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        with closing(sqlite3.connect(self.runtime)) as db, db:
+            db.execute('DELETE FROM events WHERE kind=? AND attempt=?', (TOOL_KIND, running))
+            self.finish_attempt(db, 'output_limit', running, AGENT, self.scope, TOOL_KIND)
+            self.assertEqual(self.watch(tool_opt_in=True), [])
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'output_limit'])
+
+    def test_tool_scan_honors_stop_and_does_not_advance_provider_cursor(self):
+        self.commit_attempt()
+        for _ in range(64):
+            self.event(self.now - 2_000, 'noise', PROMPT)
+        self.commit_attempt('deadline', attempt=ATTEMPT + 1, lane='cheap', kind=TOOL_KIND)
+        marker = self.stop / 'STOP'
+        marker.touch()
+        self.assertEqual(self.watch(opt_in=False, tool_opt_in=True, healthy=False), [])
+        marker.unlink()
+        self.assertEqual(self.watch(opt_in=False, tool_opt_in=True), [])  # First bounded page.
+        self.assertEqual(self.watch(opt_in=False, tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        self.assertEqual(self.watch(tool_opt_in=True), [PREFIX + 'transport'])
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+
+    def test_tool_scan_preserves_progress_when_another_admission_is_unbound(self):
+        self.commit_attempt('deadline', lane='build', kind=TOOL_KIND)
+        other = AGENT + 1
+        scope = self.admit('another-tool-fixture-grant', 'L-other-tool-fixture', 2, other)
+        self.commit_attempt('deadline', attempt=ATTEMPT + 1, agent=other, scope=scope,
+                            lane='solver', kind=TOOL_KIND)
+        sql(self.runtime, 'UPDATE admission_receipts SET fingerprint=? WHERE grant_id=?', 'b' * 64, scope)
+        self.assertEqual(self.watch(tool_opt_in=True, healthy=False), [TOOL_PREFIX + 'deadline'])
+        sql(self.runtime, 'UPDATE admission_receipts SET fingerprint=? WHERE grant_id=?', FINGERPRINT, scope)
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+
+    def test_tool_dedup_retains_expired_renewable_scope_and_prunes_terminal_scope(self):
+        self.commit_attempt('deadline', lane='cheap', kind=TOOL_KIND)
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        sql(self.owner, 'UPDATE intake_leases SET expires_at=? WHERE lease=?', self.now - 1, LEASE)
+        other = AGENT + 1
+        scope = self.admit('another-tool-fixture-grant', 'L-other-tool-fixture', 2, other)
+        self.commit_attempt('deadline', attempt=ATTEMPT + 1, agent=other, scope=scope,
+                            lane='cheap', kind=TOOL_KIND)
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        sql(self.owner, 'UPDATE intake_leases SET expires_at=? WHERE lease=?', self.now + 900_000, LEASE)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        sql(self.owner, 'UPDATE intake_leases SET terminal=1 WHERE lease=?', LEASE)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute('SELECT scope FROM tool_diagnostic_cursor').fetchall(), [(scope,)])

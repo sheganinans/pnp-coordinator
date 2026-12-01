@@ -145,12 +145,13 @@ def native_snapshot(path, now_ms):
 
 
 def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidence_state=None,
-                 provider_errors=False):
+                 provider_errors=False, tool_diagnostics=False):
     old_counts, old_issues, old_confirmed, healthy = None, set(), None, True
     publication_since = {}
     old_ended = None
     slow_health = None
     provider_incomplete = False
+    tool_incomplete = False
     evidence_healthy = None
     while True:
         now = time.time()
@@ -208,8 +209,22 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
             provider_incomplete = incomplete
             for code in codes:
                 emit('provider-error', code)
+        if tool_diagnostics and healthy and not stop_fault:
+            try:
+                codes, incomplete = provider_error_alerts.scan_tools(
+                    state / 'intake.sqlite3', registry, alert_state, int(now * 1000),
+                    lambda: stop_health(stop_dir, time.time()) is None,
+                )
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                codes, incomplete = [], True
+            if incomplete and not tool_incomplete:
+                emit('tool-diagnostic-health', 'diagnostic evidence incomplete')
+            tool_incomplete = incomplete
+            for code in codes:
+                emit('tool-diagnostic', code)
         if once:
-            return 0 if healthy and not stop_fault and slow_health is not True and not provider_incomplete else 1
+            return 0 if (healthy and not stop_fault and slow_health is not True
+                         and not provider_incomplete and not tool_incomplete) else 1
         if evidence_state is not None:
             try:
                 proof_evidence_alerts.deliver(evidence_state, emit)
@@ -236,12 +251,16 @@ def main():
     native.add_argument('--alert-state', type=Path, help='private local slow-phase cursor database')
     native.add_argument('--evidence-state', type=Path, help='private reviewed proof evidence queue (watch only)')
     native.add_argument('--provider-errors', action='store_true', help='read committed Worker diagnostic codes')
+    native.add_argument('--tool-diagnostics', action='store_true',
+                        help='read committed native tool diagnostic codes')
     native.add_argument('--once', action='store_true')
     args = parser.parse_args()
     if args.source == 'native' and bool(args.registry) != bool(args.alert_state):
         native.error('--registry and --alert-state must be provided together')
     if args.source == 'native' and args.provider_errors and args.registry is None:
         native.error('--provider-errors requires --registry and --alert-state')
+    if args.source == 'native' and args.tool_diagnostics and args.registry is None:
+        native.error('--tool-diagnostics requires --registry and --alert-state')
     if args.source == 'native' and args.once and args.evidence_state is not None:
         native.error('--evidence-state requires the persistent reader')
     try:
@@ -251,7 +270,7 @@ def main():
             os.umask(0o077)
             return watch_native(args.state.resolve(), args.stop_dir, args.once,
                                 args.registry.resolve() if args.registry else None, args.alert_state,
-                                args.evidence_state, args.provider_errors)
+                                args.evidence_state, args.provider_errors, args.tool_diagnostics)
     except BrokenPipeError:
         return 1
     except (OSError, ValueError, RuntimeError):
