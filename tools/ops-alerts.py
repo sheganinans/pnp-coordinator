@@ -20,6 +20,7 @@ OWNER = 'pnp-gleam-desk-owner.service'
 WORKERS = 'pnp-gleam-managed-candidate.service'
 STOP = 'pnp-gleam-accepted-stop-feed.service'
 FEEDBACK = 'pnp-gleam-feedback.service'
+STALL_REVIEW_SECONDS = 300
 PATTERNS = {
     OWNER: r'^native (?:desk owner ready|intake repair confirmed PR [1-9][0-9]* head [0-9a-f]{40}$|intake .*(?:held:|STOP))',
     WORKERS: r'^Starting proof daemon:',
@@ -153,8 +154,11 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
     provider_incomplete = False
     tool_incomplete = False
     evidence_healthy = None
+    stall_incomplete = False
+    next_stall_review = 0.0
     while True:
         now = time.time()
+        review_trigger = False
         stop_fault = stop_health(stop_dir, now)
         try:
             counts, issues, confirmed, ended = native_snapshot(state / 'intake.sqlite3', int(now * 1000))
@@ -164,9 +168,11 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
             publication_since = {issue: publication_since.get(issue, now) for issue in publications}
             if not once:
                 issues -= {issue for issue, first in publication_since.items() if now - first < 20}
+            new_issues = issues - old_issues
+            review_trigger = bool(new_issues)
             if counts != old_counts or not healthy:
                 emit('native', json.dumps(dict(counts, confirmed_prs=len(confirmed)), sort_keys=True))
-            for issue in sorted(issues - old_issues):
+            for issue in sorted(new_issues):
                 emit('native', issue)
             for issue in sorted(old_issues - issues):
                 emit('native', f'no longer listed: {issue}; reconcile the exact outcome')
@@ -196,6 +202,7 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
                 slow_health = incomplete
             for message in alerts:
                 emit('slow-proof', message)
+            review_trigger |= bool(alerts)
         if provider_errors and healthy and not stop_fault:
             try:
                 codes, incomplete = provider_error_alerts.scan(
@@ -209,6 +216,7 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
             provider_incomplete = incomplete
             for code in codes:
                 emit('provider-error', code)
+            review_trigger |= bool(codes)
         if tool_diagnostics and healthy and not stop_fault:
             try:
                 codes, incomplete = provider_error_alerts.scan_tools(
@@ -223,6 +231,25 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
             for code in codes:
                 category = 'checker-fault' if code == provider_error_alerts.CHECKER_CODE else 'tool-diagnostic'
                 emit(category, code)
+            review_trigger |= bool(codes)
+        if registry is not None and healthy and not stop_fault:
+            clock = time.monotonic()
+            due = clock >= next_stall_review
+            if once or due or review_trigger:
+                if due:
+                    next_stall_review = clock + STALL_REVIEW_SECONDS
+                try:
+                    advisories, incomplete = slow_proof_alerts.scan_stalls(
+                        state / 'intake.sqlite3', registry, alert_state, int(now * 1000),
+                        lambda: stop_health(stop_dir, time.time()) is None,
+                    )
+                except (sqlite3.Error, OSError, ValueError, TypeError):
+                    advisories, incomplete = [], True
+                if incomplete and not stall_incomplete:
+                    emit('proof-stall-health', 'stall evidence incomplete')
+                stall_incomplete = incomplete
+                for message in advisories:
+                    emit('proof-stall-review', message)
         if once:
             return 0 if (healthy and not stop_fault and slow_health is not True
                          and not provider_incomplete and not tool_incomplete) else 1
@@ -248,8 +275,8 @@ def main():
     native = commands.add_parser('native')
     native.add_argument('state', type=Path, help='bound desk-owner STATE, not a managed registry')
     native.add_argument('stop_dir', type=Path, help='trusted directory containing checked-at and optional STOP')
-    native.add_argument('--registry', type=Path, help='bound managed handoff.sqlite3 for slow-phase evidence')
-    native.add_argument('--alert-state', type=Path, help='private local slow-phase cursor database')
+    native.add_argument('--registry', type=Path, help='bound managed handoff.sqlite3 for scope evidence')
+    native.add_argument('--alert-state', type=Path, help='private local scope evidence cursor database')
     native.add_argument('--evidence-state', type=Path, help='private reviewed proof evidence queue (watch only)')
     native.add_argument('--provider-errors', action='store_true', help='read committed Worker diagnostic codes')
     native.add_argument('--tool-diagnostics', action='store_true',

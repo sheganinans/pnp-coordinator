@@ -1,4 +1,4 @@
-"""Report-only slow phases for the existing native watcher."""
+"""Report-only slow phases and stall advisories for the native watcher."""
 
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -14,6 +14,8 @@ START_MS = 60_000
 VERIFY_QUEUE_MS = 60_000
 VERIFY_CLAIM_MS = 480_000
 CLOSEOUT_MS = 60_000
+WAIT_REVIEW_MS = 300_000
+MILESTONE_REVIEW_MS = 1_800_000
 KEEP_MS = 86_400_000
 
 
@@ -130,16 +132,10 @@ def _runtime(registry, router, route, scope, gap):
     return original, (scope_phase, pin, claim, finished, candidate)
 
 
-def _candidate(db, scope, lead, phase, lane):
-    rows = db.execute('''
-        SELECT digest,attempt,state FROM candidates WHERE scope=? AND state IN ('queued','kernel_checked')
-        ORDER BY state DESC,attempt DESC,digest LIMIT 2
-    ''', (scope,)).fetchall()
-    if not rows:
-        return None
-    digest, freeze, state = rows[0]
-    if not DIGEST.fullmatch(digest) or state == 'queued' and len(rows) > 1 and rows[1][2] == 'queued':
-        raise ValueError('ambiguous frozen candidate')
+def _frozen(db, scope, lead, digest, freeze):
+    """Bind the unique candidate row to the transaction that froze its bytes."""
+    if not DIGEST.fullmatch(digest) or type(freeze) is not int or freeze <= 0:
+        raise ValueError('invalid frozen candidate')
     frozen = db.execute('''
         SELECT e.at,e.seq FROM attempts t JOIN events f ON f.attempt=t.id
         JOIN events e ON e.seq=f.seq-1 AND e.agent=f.agent AND e.scope=f.scope
@@ -148,6 +144,20 @@ def _candidate(db, scope, lead, phase, lane):
           AND e.kind='candidate_frozen' AND e.detail=? AND e.attempt IN (0,t.id)
     ''', (freeze, lead, scope, digest)).fetchall()
     ((at, seq),) = frozen
+    return at, seq
+
+
+def _candidate(db, scope, lead, phase, lane):
+    rows = db.execute('''
+        SELECT digest,attempt,state FROM candidates WHERE scope=? AND state IN ('queued','kernel_checked')
+        ORDER BY state DESC,attempt DESC,digest LIMIT 2
+    ''', (scope,)).fetchall()
+    if not rows:
+        return None
+    digest, freeze, state = rows[0]
+    if state == 'queued' and len(rows) > 1 and rows[1][2] == 'queued':
+        raise ValueError('ambiguous frozen candidate')
+    at, seq = _frozen(db, scope, lead, digest, freeze)
     if state == 'kernel_checked':
         checked = db.execute('''
             SELECT f.at,t.id FROM events v JOIN events m ON m.seq=v.seq+1
@@ -277,6 +287,183 @@ def scan(owner, registry, state, now, safe):
         return [], False
     entries, incomplete = observations(owner, registry, now)
     # STOP or stale trusted feed can arrive while reading the three journals.
+    if not safe():
+        return [], False
+    return list(_remember(state, entries, now)), incomplete
+
+
+def _stall_desk(owner, rows):
+    with _read(owner) as db:
+        return {
+            lease: db.execute('''
+                SELECT EXISTS(SELECT 1 FROM intake_attempts WHERE lease=? AND outcome IS NULL)
+                    OR EXISTS(SELECT 1 FROM intake_publication WHERE gap=? AND phase!='confirmed')
+                    OR EXISTS(SELECT 1 FROM intake_repairs
+                              WHERE gap=? AND phase IN ('queued','checking','checked','push'))
+            ''', (lease, gap, gap)).fetchone()[0]
+            for lease, gap, *_ in rows
+        }
+
+
+def _stall_work(db, scope, lead):
+    child_since, child, proof, unknown = db.execute('''
+        SELECT max(CASE WHEN id<>?1 THEN since END),
+               max(id<>?1 AND phase IN ('ready','running','waiting')),
+               max(phase IN ('ready','running') AND lane IN ('diagnostic','build','freeze','verify')),
+               max(phase NOT IN ('ready','running','waiting','done','failed','cancelled'))
+        FROM agents WHERE scope=?2
+    ''', (lead, scope)).fetchone()
+    candidate, uncertain = db.execute('''
+        SELECT EXISTS(SELECT 1 FROM candidates WHERE scope=?1 AND state IN ('queued','kernel_checked')),
+               EXISTS(SELECT 1 FROM candidates WHERE scope=?1 AND state NOT IN
+                      ('queued','kernel_checked','rejected','infrastructure_fault'))
+    ''', (scope,)).fetchone()
+    if unknown or uncertain:
+        raise ValueError('uncertain worker dependency')
+    return child_since, child, proof or candidate
+
+
+def _stall_milestone(db, scope, lead, received, now):
+    # Newer workers may retain the current checkpoint, but a non-NULL value
+    # alone says neither when it changed nor whether a repeat was identical.
+    # Do not substitute a write/finish event for distinct-value history.
+    if db.execute('''
+        SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ordinary_proof_memory'
+    ''').fetchone():
+        memory = db.execute('''
+            SELECT lead,settled_at,checkpoint IS NOT NULL FROM ordinary_proof_memory WHERE scope=?
+        ''', (scope,)).fetchone()
+        if memory is not None and memory != (lead, None, 0):
+            raise ValueError('historical checkpoint evidence unavailable')
+    # On the deployed journal, a unique candidate row and its freeze
+    # transaction are the durable bytes milestone. Scratch, tool text,
+    # duplicate freezes and rejected verdicts on those bytes are not.
+    candidate = db.execute('''
+        SELECT digest,attempt FROM candidates WHERE scope=? ORDER BY attempt DESC LIMIT 1
+    ''', (scope,)).fetchone()
+    first = db.execute('''
+        SELECT e.at,e.attempt FROM events e INDEXED BY timeline JOIN attempts t ON t.id=e.attempt
+        WHERE e.scope=? AND e.agent=? AND t.agent=e.agent AND e.kind='started' AND e.detail='model'
+          AND t.lane='model' AND t.started=e.at ORDER BY e.seq LIMIT 1
+    ''', (scope, lead)).fetchone()
+    if first is None or not received <= first[0] <= now:
+        raise ValueError('missing or invalid first model claim')
+    if candidate is None:
+        return first[0], ('first-model', first[1])
+    digest, attempt = candidate
+    at, _ = _frozen(db, scope, lead, digest, attempt)
+    if not first[0] <= at <= now or attempt <= first[1]:
+        raise ValueError('invalid candidate milestone time')
+    return at, ('candidate-bytes', digest, attempt)
+
+
+def _recent_traffic(db, scope, now):
+    # A current ready slot alone is not traffic. Require corroborated model or
+    # sandbox tool traffic in the preceding review interval (not continuous use).
+    return db.execute('''
+        SELECT 1 FROM events e INDEXED BY timeline
+        JOIN attempts t ON t.id=e.attempt AND t.agent=e.agent
+        JOIN agents a ON a.id=t.agent AND a.scope=e.scope
+        WHERE e.scope=? AND e.at BETWEEN ? AND ? AND a.phase IN ('ready','running')
+          AND t.lane IN ('model','cheap','solver','diagnostic','build') AND (
+            (e.kind='started' AND e.detail=t.lane AND e.at=t.started AND
+              (t.phase='finished' OR (t.phase='running' AND a.phase='running' AND a.lane=t.lane)))
+            OR (e.kind='finished' AND t.phase='finished' AND e.at>=t.ended AND t.ended>=t.started)
+          )
+        ORDER BY e.seq DESC LIMIT 1
+    ''', (scope, now - WAIT_REVIEW_MS, now)).fetchone() is not None
+
+
+def _stall_worker(registry, router, route, scope, row, now):
+    _, gap, take, received, *_ = row
+    if (route is None or not DIGEST.fullmatch(route[3]) or not GAP.fullmatch(gap)
+            or type(take) is not int or take <= 0 or type(received) is not int or not 0 <= received <= now):
+        raise ValueError('unbound native stall observation')
+    database, files = _binding(registry, router, route)
+    with _read(database) as db:
+        if db.execute('PRAGMA user_version').fetchone() != (0,):
+            raise ValueError('unrecognized worker schema')
+        receipt = _receipt(db, scope, gap, route[3])
+        if receipt is None:
+            raise ValueError('admitted grant missing worker receipt')
+        scope_phase, lead, phase, lane, pin = receipt
+        if scope_phase == 'resolved' or phase in ('done', 'failed', 'cancelled'):
+            return database, files, None
+        if scope_phase != 'open' or phase not in ('ready', 'running', 'waiting'):
+            raise ValueError('uncertain root phase')
+        child_since, child, proof = _stall_work(db, scope, lead)
+        if proof:
+            return database, files, None
+        if phase == 'waiting' and not child:
+            since, = db.execute('SELECT since FROM agents WHERE id=?', (lead,)).fetchone()
+            if (lane != 'model' or type(since) is not int or not received <= since <= now
+                    or child_since is not None and (type(child_since) is not int or not received <= child_since <= now)
+                    or db.execute('SELECT 1 FROM inbox WHERE recipient=? AND seen=0 LIMIT 1', (lead,)).fetchone()):
+                raise ValueError('uncertain waiting phase')
+            at = max(since, child_since if child_since is not None else since)
+            key = ('waiting-root', since, at)
+            label = 'root waiting with no recorded active dependency'
+            threshold = WAIT_REVIEW_MS
+        elif _recent_traffic(db, scope, now):
+            at, key = _stall_milestone(db, scope, lead, received, now)
+            label = 'recent model/tool traffic; no observed distinct durable candidate milestone'
+            threshold = MILESTONE_REVIEW_MS
+        else:
+            return database, files, None
+    identity = json.dumps(('stall-review', router, scope, take, route[0], route[2], route[3], lead, pin, key))
+    return database, files, (identity, f'{gap}: {label} (since epoch ms {at})', at, threshold)
+
+
+def _stall_observations(owner, registry, now):
+    owner_id = _identity(owner)
+    rows = _leases(owner, now)
+    if len(rows) > 5:
+        raise ValueError('unexpected held capacity')
+    eligible = [row for row in rows if row[4] == 1 and all(row[i] is None for i in (6, 7, 11))]
+    if not eligible:
+        return [], False
+    registry_id = _identity(registry)
+    desk = _stall_desk(owner, eligible)
+    scopes = ['lease-' + sha256(row[0].encode()).hexdigest() for row in eligible]
+    router, routes = _routes(registry, scopes)
+    observations = []
+    incomplete = False
+    for scope, row in zip(scopes, eligible):
+        if desk[row[0]]:
+            continue
+        try:
+            observation = _stall_worker(registry, router, routes[scope], scope, row, now)
+            if observation[2] is not None:
+                observations.append((scope, row, observation))
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            incomplete = True
+    entries = []
+    for scope, row, observation in observations:
+        database, files, entry = observation
+        try:
+            # Re-read the eligibility and the milestone, not the traffic count;
+            # ordinary model/tool turns must not invalidate the same episode.
+            if (_stall_worker(registry, router, routes[scope], scope, row, now) != observation
+                    or _binding(registry, router, routes[scope]) != (database, files)):
+                raise ValueError('worker stall observation changed during read')
+            entries.append(entry)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            incomplete = True
+    if (_leases(owner, now) != rows or _stall_desk(owner, eligible) != desk
+            or _routes(registry, scopes) != (router, routes)
+            or (_identity(owner), _identity(registry)) != (owner_id, registry_id)):
+        raise ValueError('live binding changed during stall read')
+    return entries, incomplete
+
+
+def scan_stalls(owner, registry, state, now, safe):
+    """Return (redacted advisory messages, incomplete) without changing proof state."""
+    if not safe():
+        return [], False
+    try:
+        entries, incomplete = _stall_observations(owner, registry, now)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        entries, incomplete = [], True
     if not safe():
         return [], False
     return list(_remember(state, entries, now)), incomplete
