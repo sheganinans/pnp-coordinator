@@ -46,6 +46,8 @@ Use `provider: {"kind":"codex","broker_token_file":"/run/credentials/UNIT/codex-
 
 Proof leads and specialists use the generation's Codex `model` and `reasoning` defaults (`gpt-6.2-sol` and `high`). Research overrides neither change the grant model nor choose credentials. The request carries the chosen model and effort without translation; qualify explicit overrides on the same account before using them in a live generation.
 
+Persistent peers and ordinary research trees have no model-turn ceiling. Proof workers, manual grants, and temporary timer or rule peers have a 3,000-turn ceiling. Quota, concurrent slots, scope cancellation, and lease deadlines still apply; the policy does not revive stopped work.
+
 Native ordinary proof leads and their specialists use separate strict v1 Codex response schemas. Each requires a single `{"command":{...}}` with exactly the fields for one action of that role. Gleam checks the whole completed body, the exact fields and the role before the local tool policy applies byte limits, scope and workspace permissions. The model format is not the owner RPC format. A schema error never causes a downgrade to free text, another model, or a second request. `action_schema_unsupported` and `action_schema_rejected` require a recognized provider code; a generic HTTP 400 does not establish either.
 
 Sibling workers and held grants on a prior generation keep their old contract. Qualify the exact two schemas on the approved OAuth route before admitting new production work. Acceptance of a smaller constrained-output probe, or an offline schema inspection, is not live qualification.

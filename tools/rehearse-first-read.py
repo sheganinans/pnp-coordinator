@@ -189,11 +189,15 @@ def native_provider(top):
             developer, brief, *_ = request['input']
             assert developer['role'] == 'developer' and brief['role'] == 'user'
             instruction = '\n'.join(part['text'] for part in developer['content'])
-            lead = 'You own this exact grant' in instruction
-            specialist = 'Answer only the delegated premise' in instruction
-            assert lead != specialist, instruction
-            history = assert_action_format(request, lead)
             assignment = '\n'.join(part['text'] for part in brief['content'])
+            lead = 'You own this exact grant' in instruction and 'FixtureManual' not in assignment
+            specialist = 'Answer only the delegated premise' in instruction
+            assert not (lead and specialist), instruction
+            if lead or specialist:
+                history = assert_action_format(request, lead)
+            else:
+                assert 'text' not in request, request.get('text')
+                history = []
             bodies = [part['text'] for item in request['input'] for part in item['content']]
             first = not captures[tier]
             captures[tier].append(bodies)
@@ -201,9 +205,20 @@ def native_provider(top):
             if fault:
                 injected.add(fault)
                 text = FAULTS[fault][0]
+            elif not (lead or specialist):
+                text = '{"action":"await"}'
+            elif any('fixture-spawn-budget' in item for item in bodies):
+                if 'fixture-spawn-budget' not in injected:
+                    injected.add('fixture-spawn-budget')
+                    text = envelope({'action': 'spawn', 'arg': PREMISE})
+                else:
+                    text = envelope({'action': 'await'})
             elif specialist:
                 assert PREMISE in assignment
-                text = envelope({'action': 'report', 'arg': REPORT})
+                if 'fixture-spawn-budget' in injected:
+                    text = envelope({'action': 'await'})
+                else:
+                    text = envelope({'action': 'report', 'arg': REPORT})
             elif DELEGATION_CASE in assignment:
                 if any(REPORT in body for body in bodies):
                     assert {'action': 'spawn', 'arg': PREMISE} in history
@@ -267,6 +282,78 @@ def wait_for(fn):
 def agent_phase(state, agent):
     with sqlite3.connect((state / 'runtime.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
         return db.execute('SELECT phase FROM agents WHERE id=?', (agent,)).fetchone()[0]
+
+
+def turn_budget_fixture(top, base, start, intake, cli, document, registry, token, captures):
+    call = runpy.run_path(str(Path(__file__).with_name('maintainer-chat.py')))['request']
+    state = top / 'budget'
+    boot = document('budget.json', base | {'provider': {
+        'kind': 'codex', 'broker_token_file': str(token), 'accounts': [1], 'service_tier': 'priority',
+    }})
+    start(state, 'budget', boot)
+    cli('handoff', registry, 'cutover', 'budget')
+    scope, request = intake(30)
+    lead = cli('handoff', registry, 'admit', request)
+    endpoint = state / 'operator.sock'
+    wait_for(lambda: agent_phase(state, lead) == 'waiting')
+    call(endpoint, 'send', target=lead, text='fixture-spawn-budget')
+    database = state / 'runtime.sqlite3'
+
+    def child():
+        with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+            row = db.execute("SELECT id FROM agents WHERE scope=? AND parent=? AND role='specialist'",
+                             (scope, lead)).fetchone()
+            return row and row[0]
+
+    specialist = wait_for(child)
+    _, request = intake(31, module='PEqualNP.FixtureManual', native=False)
+    manual = cli('handoff', registry, 'admit', request)
+    peer = cli('persistent', state, 'budget-peer', 'Synthetic threshold peer.')
+
+    def research_peer(scope):
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO scopes(id,kind) VALUES (?,'research')", (scope,))
+            db.execute('INSERT INTO scope_inputs VALUES (?,?)', (scope, PIN))
+            return db.execute(
+                """INSERT INTO agents(scope,parent,role,prompt,phase,since)
+                   VALUES (?,?,'research_lead','Synthetic threshold research.','waiting',?) RETURNING id""",
+                (scope, peer, time.time_ns() // 1_000_000),
+            ).fetchone()[0]
+
+    research = research_peer('research:101')
+    temporary = research_peer('research:timer:fixture:102')
+    wait_for(lambda: all(agent_phase(state, agent) == 'waiting'
+                         for agent in (lead, specialist, manual, peer)))
+
+    def check(agent, turns, allowed):
+        # Child completion can wake the parent. Count only this agent's
+        # requests, identified by the role brief already on the fixture wire.
+        label = f'\n\nAgent ID {agent}, parent ID '
+
+        def posts():
+            return sum(label in bodies[1] for bodies in captures['priority'])
+
+        before = posts()
+        with sqlite3.connect(database) as db:
+            assert db.execute("UPDATE agents SET turns=?,phase='ready' WHERE id=? AND phase='waiting'",
+                              (turns, agent)).rowcount == 1
+        expected = 'waiting' if allowed else 'failed'
+        wait_for(lambda: agent_phase(state, agent) == expected)
+        assert posts() == before + int(allowed), (agent, turns, expected)
+        if not allowed:
+            with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+                assert db.execute(
+                    "SELECT detail FROM events WHERE agent=? AND kind='agent_failed' ORDER BY seq DESC LIMIT 1",
+                    (agent,),
+                ).fetchone() == ('model turn budget exhausted',)
+
+    for agent in (peer, research):
+        check(agent, 3000, True)
+        check(agent, 50_000, True)
+    for agent in (lead, specialist, manual, temporary):
+        check(agent, 2999, True)
+        check(agent, 3000, False)
+    print('PASS: ABI15 persistent and ordinary research uncapped; proof, manual and temporary agents cap at 3000')
 
 
 def memory_fixture(top, base, start, intake, cli, document, registry, token, captures):
@@ -387,7 +474,7 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
 
 
 
-def fixture(top, token, inetrc, ca, captures):
+def fixture(top, token, inetrc, ca, captures, turn_budget=False):
     env = {
         'PATH': os.environ['PATH'], 'HOME': str(top), 'ERL_FLAGS': '+S 2:2 +SDio 1 +SDcpu 1',
         'ERL_INETRC': str(inetrc), 'PNP_FIXTURE_CA': str(ca),
@@ -437,7 +524,8 @@ def fixture(top, token, inetrc, ca, captures):
     def intake(n, term='True', module=MODULE, native=True):
         scope = 'lease-' + sha(str(n)) if native else f'manual-{n}'
         request = {'command': 'start', 'grant': scope, 'module': module, 'statement': term,
-                   'file': module.rsplit('.', 1)[1] + '.lean', 'prompt': 'Original assignment.', 'proof_pin': PIN}
+                   'file': module.rsplit('.', 1)[1] + '.lean', 'proof_pin': PIN,
+                   'prompt': f'Synthetic {module}.' if n == 31 else 'Original assignment.'}
         return scope, document(f'{n}.json', request)
 
     def prompts(state):
@@ -446,6 +534,9 @@ def fixture(top, token, inetrc, ca, captures):
 
     try:
         cli('handoff', registry, 'init')
+        if turn_budget:
+            turn_budget_fixture(top, base, start, intake, cli, document, registry, token, captures)
+            return
         start(old, 'old', old_boot)
         cli('handoff', registry, 'cutover', 'old')
         old_scope, old_request = intake(1)
@@ -484,10 +575,10 @@ def fixture(top, token, inetrc, ca, captures):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 1 or socket.if_nameindex() != [(1, 'lo')] or os.geteuid() != 0:
+    if sys.argv[1:] not in ([], ['--turn-budget']) or socket.if_nameindex() != [(1, 'lo')] or os.geteuid() != 0:
         raise SystemExit('run in an isolated root-mapped sandbox with only loopback networking')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='gleam-first-read-') as tmp:
         top = Path(tmp)
         with native_provider(top) as (token, inetrc, ca, captures):
-            fixture(top, token, inetrc, ca, captures)
+            fixture(top, token, inetrc, ca, captures, turn_budget=sys.argv[1:] == ['--turn-budget'])
