@@ -392,7 +392,28 @@ If Omp marks notification delivery **stopped**, restore it immediately: preserve
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
 Use `python3 tools/rehearse-intake.py --legacy-fences` for the exclusive successor case: first fresh request, same-gap handback, and rejection of a returned predecessor lease across restart.
 Run `python3 tools/rehearse-intake.py --closeout` to check exact managed `finished/reason` after a separate evidence message and rejection of a reason with appended text. This uses the loopback desk and no provider or Lean proof.
-Run `python3 tools/rehearse-first-read.py` inside a disposable root-mapped sandbox with only loopback networking, a private `/tmp`, Erlang and OpenSSL. It checks matching and omitted notes, exact spillover/rollback retries, prompt compaction, and model failure diagnostics through the real worker and loopback broker/TLS fixtures. It needs no provider or desk credentials and refuses to start with other network interfaces.
+`tools/rehearse-first-read.py` exercises the built worker against synthetic loopback broker and TLS fixtures, including exact spillover/rollback retries, prompt compaction, and the lead/specialist action contract. It needs no live credentials. Run it in a new network namespace with only `lo` and in a fresh mount sandbox whose `/` and `/tmp` are owned by namespace root. Bare `unshare --map-root-user` leaves inherited `/` owned by the overflow UID on an unprivileged host; the real broker path check rejects that ancestry before any HTTP request.
+
+On NixOS, run from the built checkout with `bwrap`, `bash`, `ip`, `python3`, `openssl`, Erlang and ordinary shell tools on `PATH`. Use host-local toolchain paths, not files from another machine:
+
+```sh
+repo=$(pwd -P)
+bwrap=$(type -P bwrap)
+py=$(realpath "$(type -P python3)")
+sw=$(realpath /run/current-system/sw)
+unshare --user --map-root-user --net -- "$(type -P bash)" -ceu '
+  ip link set lo up
+  printf "0\n" > /proc/sys/net/ipv4/ip_unprivileged_port_start
+  exec "$1" --clearenv --setenv PATH "$PATH" \
+    --ro-bind /nix/store /nix/store --ro-bind "$2" /run/current-system/sw \
+    --ro-bind "$(realpath /bin/sh)" /bin/sh \
+    --ro-bind "$(realpath /usr/bin/env)" /usr/bin/env \
+    --ro-bind "$3" "$3" --dev /dev --proc /proc --tmpfs /tmp --chdir "$3" \
+    -- "$4" -B tools/rehearse-first-read.py
+' bash "$bwrap" "$sw" "$repo" "$py"
+```
+
+The fixture checks broker ancestry, a synthetic root-owned `0600` token, and `provider_status.dispatch_allowed` before admitting input to each model generation. A failure reports the broker route counts rather than waiting for a nonexistent model request. This verifies neither live schema support nor tier or billing.
 
 ## Verification
 

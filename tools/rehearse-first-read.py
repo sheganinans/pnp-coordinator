@@ -12,6 +12,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -115,10 +116,23 @@ def fixture_jwt():
     return 'e30.' + payload + '.fixture'
 
 
+def require_fixture_directories(path):
+    for directory in (path, *path.parents):
+        entry = directory.lstat()
+        mode = stat.S_IMODE(entry.st_mode)
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != 0 or (mode & 0o022 and not mode & 0o1000):
+            raise SystemExit(
+                f'fixture broker ancestry rejected at {directory}: uid={entry.st_uid} mode={mode:o}; '
+                'run inside a fresh owner-rooted mount sandbox, not bare unshare')
+
+
 @contextmanager
 def native_provider(top):
     token = top / 'broker-token'
     token.write_text('fixture-broker\n')
+    entry = token.lstat()
+    if not (stat.S_ISREG(entry.st_mode) and entry.st_uid == 0 and stat.S_IMODE(entry.st_mode) == 0o600):
+        raise SystemExit('fixture broker token must be a root-owned 0600 regular file')
     inetrc = top / 'inetrc'
     inetrc.write_text('{lookup,[file]}.\n{host,{127,0,0,1},["chatgpt.com"]}.\n')
     ca, ca_key, certificate, key, csr = [top / name for name in (
@@ -137,6 +151,7 @@ def native_provider(top):
 
     jwt = fixture_jwt()
     captures = {'priority': [], 'ultrafast': []}
+    broker_calls = dict(stale=0, usage=0, snapshot=0)
     injected = set()
 
     class Base(http.server.BaseHTTPRequestHandler):
@@ -161,18 +176,21 @@ def native_provider(top):
         def do_POST(self):
             assert self.headers['Authorization'] == 'Bearer fixture-broker'
             assert self.path == '/v1/usage/stale?provider=openai-codex'
+            broker_calls['stale'] += 1
             self.reply_json({'ok': True})
 
         def do_GET(self):
             assert self.headers['Authorization'] == 'Bearer fixture-broker'
             now = int(time.time() * 1000)
             if self.path == '/v1/snapshot':
+                broker_calls['snapshot'] += 1
                 self.reply_json({'serverNowMs': now, 'credentials': [{
                     'id': 1, 'provider': 'openai-codex', 'credential': {
                         'type': 'oauth', 'access': jwt, 'refresh': '__remote__',
                         'expires': now + 3600000, 'accountId': 'fixture-account'}}]})
             else:
                 assert self.path == '/v1/usage?provider=openai-codex'
+                broker_calls['usage'] += 1
                 self.reply_json({'generatedAt': now, 'reports': [{
                     'provider': 'openai-codex', 'fetchedAt': now, 'metadata': {'credentialId': 1},
                     'limits': [{'id': 'openai-codex:primary', 'scope': {'provider': 'openai-codex'},
@@ -243,7 +261,7 @@ def native_provider(top):
         for thread in threads:
             thread.start()
         try:
-            yield token, inetrc, ca, captures
+            yield token, inetrc, ca, captures, broker_calls
         finally:
             for server in servers:
                 server.shutdown()
@@ -269,7 +287,7 @@ def agent_phase(state, agent):
         return db.execute('SELECT phase FROM agents WHERE id=?', (agent,)).fetchone()[0]
 
 
-def memory_fixture(top, base, start, intake, cli, document, registry, token, captures):
+def memory_fixture(top, base, start, intake, cli, document, registry, token, captures, broker_calls):
     console = runpy.run_path(str(Path(__file__).with_name('maintainer-chat.py')))
     call = console['request']
     old, new = top / 'm1', top / 'm2'
@@ -280,7 +298,21 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
             'kind': 'codex', 'broker_token_file': str(token),
             'service_tier': tier, 'accounts': [1]}})
 
+    def require_provider_ready(state, generation):
+        def eligible():
+            status = call(state / 'operator.sock', 'provider_status')
+            return status['account'] == 1 and status['dispatch_allowed'] is True
+
+        try:
+            wait_for(eligible)
+        except AssertionError as error:
+            raise AssertionError(
+                f'{generation}: fixture broker did not qualify dispatch; '
+                f'route counts {broker_calls}, TLS requests {sum(map(len, captures.values()))}'
+            ) from error
+
     start(old, 'memory-old', boot('m1.json', 'priority'))
+    require_provider_ready(old, 'memory-old')
     cli('handoff', registry, 'cutover', 'memory-old')
     scope, original = intake(10)
     agent = cli('handoff', registry, 'admit', original)
@@ -307,6 +339,7 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
     cli('handoff', registry, 'route', scope, close)
     assert call(old_socket, 'grant_status', scope=scope) == 'resolved'
     start(new, 'memory-new', boot('m2.json', 'ultrafast'))
+    require_provider_ready(new, 'memory-new')
     cli('handoff', registry, 'cutover', 'memory-new')
     reoffer, exact = intake(11)
     new_agent = cli('handoff', registry, 'admit', exact)
@@ -387,7 +420,7 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
 
 
 
-def fixture(top, token, inetrc, ca, captures):
+def fixture(top, token, inetrc, ca, captures, broker_calls):
     env = {
         'PATH': os.environ['PATH'], 'HOME': str(top), 'ERL_FLAGS': '+S 2:2 +SDio 1 +SDcpu 1',
         'ERL_INETRC': str(inetrc), 'PNP_FIXTURE_CA': str(ca),
@@ -475,7 +508,7 @@ def fixture(top, token, inetrc, ca, captures):
         changed = document('drift.json', modified)
         assert 'different' in cli('handoff', registry, 'admit', changed, valid=False)
         print('PASS: exact pinned note only on a new matching scope; original reservations survive spillover and rollback; no provider or desk')
-        memory_fixture(top, base, start, intake, cli, document, registry, token, captures)
+        memory_fixture(top, base, start, intake, cli, document, registry, token, captures, broker_calls)
     finally:
         for process in reversed(processes):
             process.terminate()
@@ -486,8 +519,10 @@ def fixture(top, token, inetrc, ca, captures):
 if __name__ == '__main__':
     if len(sys.argv) != 1 or socket.if_nameindex() != [(1, 'lo')] or os.geteuid() != 0:
         raise SystemExit('run in an isolated root-mapped sandbox with only loopback networking')
+    require_fixture_directories(Path('/tmp'))
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='gleam-first-read-') as tmp:
         top = Path(tmp)
-        with native_provider(top) as (token, inetrc, ca, captures):
-            fixture(top, token, inetrc, ca, captures)
+        require_fixture_directories(top)
+        with native_provider(top) as (token, inetrc, ca, captures, broker_calls):
+            fixture(top, token, inetrc, ca, captures, broker_calls)
