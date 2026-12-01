@@ -91,6 +91,10 @@ For a planned Main restart with active leads, use `python3 desk.py drain` instea
 
 The `pnp-ec2-*.service` workers use transient user units. Linger keeps the user manager alive after SSH disconnect; it does not restore those units after a reboot. `bash ops/ec2-workers.sh status` shows expected units, process state, PID and restart count. `bash ops/ec2-workers.sh plan` prints the deployed commands; add a suffix such as `desk` to print only one. Neither command starts, stops, or arms anything. The Omp-service recipes below apply to non-EC2 supervision only.
 
+**Lifecycle-only update:** Keep the same loaded unit and its drop-ins. From its exact working directory, run `lifecycle_runner.py check-runtime` with the same pinned Python and the intended effective unit environment, including PATH and `PNP_BWRAP` overrides. Do not substitute the login shell PATH or print private environment values. Preserve the current two slots, publication index and identity configuration. After that check passes, use `systemctl --user restart pnp-ec2-lifecycle.service` at the existing no-active-check/publication boundary. Do not split it into stop then start: stopping a transient unit can unload its definition. Do not restart Main, Workers, or intake for this update.
+
+If the lifecycle unit is already missing, use `bash ops/ec2-workers.sh plan lifecycle` rather than hand-building a transient command. The printed recipe uses the same dedicated runtime PATH and live XDG settings for the preflight and the unit, and stops before any start if preflight fails. Compare it with the owner’s approved drop-ins and apply the same effective overrides to the preflight before using it. The recipe reconstructs only that missing unit, not the rest of the cohort.
+
 **Staged Omp return:** Proof Ops runs the following on the authorized EC2 owner, from the exact deployed coordinator checkout and dedicated live XDG environment, to print the limited restore recipe:
 
 ```sh
@@ -98,7 +102,7 @@ bash ops/ec2-workers.sh plan-restore         # ordinary solid only
 bash ops/ec2-workers.sh plan-restore warmup  # ordinary warmup only, when selected
 ```
 
-The recipe uses that checkout's `.workdir`, the dedicated `pnp-live` profile and worker PATH. Its read-only `lifecycle_runner.py check-runtime` preflight checks the same Bubblewrap setting and destination Lean runtime layout as ordinary verification. Provision the destination first using the pinned [proof environment](#proof-environment) and [Bubblewrap root](#lead-owned-completion); a symlink to the old checkout's runtime is not a valid installation. This preflight is not a sandbox exercise or proof verdict.
+The recipe uses that checkout's `.workdir`, the dedicated `pnp-live` profile and worker PATH. Its read-only `lifecycle_runner.py check-runtime` preflight checks the Bubblewrap setting, destination Lean runtime layout and trusted Python, sandbox, and publisher executables resolved on that PATH. Provision the destination first using the pinned [proof environment](#proof-environment) and [Bubblewrap root](#lead-owned-completion); a symlink to the old checkout's runtime is not a valid installation. This preflight does not run a sandbox, authenticate, or judge a proof.
 
 Next, `lifecycle_runner.py warm-object-cache` seeds or updates the independent bare store at `.workdir/verifier-objects.git` from the trusted checkout's local `refs/remotes/upstream/main`, under the same lock and trust checks as verification. It needs a provisioned local checkout with that accepted ref; it does not contact the network, open the desk or lifecycle ledger, run the checker, or establish proof readiness. When the cache ref is unset, the local fetch has a separate 30-minute deadline; incremental fetches retain the 90-second deadline and a matching ref does not fetch. This is for staging a future destination, not recovering a currently frozen run.
 

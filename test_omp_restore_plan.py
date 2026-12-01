@@ -76,6 +76,41 @@ class OmpRestorePlanTests(unittest.TestCase):
         commands = [shlex.split(line) for line in restore.stdout.splitlines()]
         self.assertEqual([line[2] for line in commands if flag in line], ['--unit=pnp-ec2-dispatch.service'])
 
+    def test_scoped_lifecycle_plan_refuses_before_service_on_failed_preflight(self):
+        runtime = Path(self.env['XDG_STATE_HOME']) / 'pnp/runtime'
+        python = runtime / 'python/bin/python3'
+        python.parent.mkdir(parents=True)
+        self.env['PNP_BWRAP'] = str(self.root / 'approved bwrap')
+        self.env['PNP_NATIVE_PUBLICATIONS_INDEX'] = str(self.root / 'projection.json')
+        plan = self.plan('plan', 'lifecycle')
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        _, _, _, preflight, unit, _ = map(shlex.split, plan.stdout.splitlines())
+        self.assertIn(f'PATH={runtime}/python/bin:{runtime}/git/bin:{runtime}/node/bin:'
+                      f'{runtime}/gh/bin:', next(arg for arg in preflight if arg.startswith('PATH=')))
+        self.assertEqual(unit[:3], ['systemd-run', '--user', '--unit=pnp-ec2-lifecycle.service'])
+        self.assertEqual(unit[-4:], [str(python), '-u', 'lifecycle_runner.py', 'run'])
+        self.assertEqual([x for x in unit if x.startswith('--setenv=')], [
+            *(f'--setenv={x}' for x in preflight[1:-4]),
+            f'--setenv=PNP_NATIVE_PUBLICATIONS_INDEX={self.env["PNP_NATIVE_PUBLICATIONS_INDEX"]}',
+        ])
+        shim = self.root.parent / 'shim'
+        shim.mkdir()
+        bash = shutil.which('bash')
+        marker = shim / 'launched'
+        systemd = shim / 'systemd-run'
+        systemd.write_text(f'#!{bash}\nprintf "%s\\n" "$@" > {shlex.quote(str(marker))}\n')
+        systemd.chmod(0o700)
+        env = {**self.env, 'PATH': f'{shim}:{self.env["PATH"]}'}
+        for code in (27, 0):
+            python.write_text(f'#!{bash}\nexit {code}\n')
+            python.chmod(0o700)
+            result = subprocess.run([bash], input=plan.stdout, cwd=self.root.parent,
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(marker.exists(), code == 0)
+        self.assertEqual(marker.read_text().splitlines(), unit[1:])
+        self.assertFalse((self.root / '.workdir').exists())
+
     def test_runtime_preflight_rejects_missing_or_old_checkout_runtime(self):
         work = self.root / '.workdir'
         work.mkdir()
@@ -87,6 +122,7 @@ class OmpRestorePlanTests(unittest.TestCase):
             return subprocess.run([sys.executable, '-B', '-c',
                                    'import sys; from pathlib import Path; import lifecycle_runner as runner;'
                                    'runner.desk.WORK = Path(sys.argv[1]); runner.publisher.STORE = Path(sys.argv[2]);'
+                                   'sys.executable = str(runner.publisher.STORE / "bin/python3");'
                                    'sys.argv[1:] = ["check-runtime"]; runner.main()',
                                    str(work), str(store)],
                                   cwd=Path(__file__).resolve().parent, env=self.env,
@@ -108,8 +144,22 @@ class OmpRestorePlanTests(unittest.TestCase):
         (work / 'runtime').unlink()
         old.rename(work / 'runtime-install.new')
         (work / 'runtime').symlink_to('runtime-install.new', target_is_directory=True)
+        tools = store / 'bin'
+        tools.mkdir()
+        executable = tools / 'python3'
+        shutil.copyfile(shutil.which('true'), executable)
+        executable.chmod(0o700)
+        for name in (*runner.publisher.TOOLS, 'gh', 'ssh'):
+            if name != 'node':
+                (tools / name).symlink_to(executable)
+        self.env['PATH'] = str(tools)
+        preflight = check()
+        self.assertEqual(preflight.returncode, 1)
+        self.assertIn('missing trusted runtime command: node', preflight.stderr)
+        (tools / 'node').symlink_to(executable)
         preflight = check()
         self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertFalse((work / 'desk').exists())
 
     @unittest.skipUnless(shutil.which('git'), 'local Git required')
     def test_diagnostic_attach_follows_relocated_runtime_but_rejects_an_old_link(self):

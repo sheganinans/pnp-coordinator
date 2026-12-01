@@ -304,6 +304,20 @@ def _sandbox_runtime(work):
     return bwrap, runtime
 
 
+def _sandbox_tools():
+    python = Path(sys.executable).resolve()
+    _require(python.is_relative_to(STORE) and os.access(python, os.X_OK), 'expected a pinned Nix Python executable')
+    return python, {name: _tool(name) for name in TOOLS}
+
+
+def check_runtime(work):
+    """Resolve the runner's required trusted executables without opening the desk."""
+    _sandbox_runtime(work)
+    _sandbox_tools()
+    for name in ('gh', 'ssh'):
+        _tool(name)
+
+
 def _accepted_objects(work, base):
     """Keep one accepted-only object store; staged repositories never write to it."""
     cache = work / 'verifier-objects.git'
@@ -426,9 +440,7 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
     base = _base(work)
     judge = work / '.lifecycle-tree'
     synthetic = work / '.lifecycle-checker-receipt.json'
-    python = Path(sys.executable).resolve()
-    _require(python.is_relative_to(STORE) and os.access(python, os.X_OK), 'expected a pinned Nix Python executable')
-    tools = {name: _tool(name) for name in TOOLS}
+    python, tools = _sandbox_tools()
     exec_path = os.fsdecode(_git(base, '--exec-path').rstrip())
     _require(Path(exec_path).is_relative_to(STORE), 'expected a pinned Git exec path')
     argv = [bwrap, '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',

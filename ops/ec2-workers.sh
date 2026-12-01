@@ -50,7 +50,9 @@ case ${1:-status} in
                 /nix/var/nix/profiles/default/bin /run/current-system/sw/bin)
         worker_path=$(IFS=:; printf '%s' "${paths[*]}")
         worker_env=(OMP_PROFILE=pnp-live "PATH=$worker_path")
-        if [[ -n $restore_level ]]; then
+        preflight=0
+        if [[ -n $restore_level || ${2:-} == lifecycle ]]; then
+            preflight=1
             # The preflight and systemd service must check the same executable,
             # regardless of the shell or user manager that receives the recipe.
             worker_env+=("PNP_BWRAP=${PNP_BWRAP-$root/.workdir/lifecycle-bwrap/bin/bwrap}")
@@ -61,6 +63,8 @@ case ${1:-status} in
             printf 'cd -- %q\n' "$root"
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u lifecycle_runner.py check-runtime
             printf '\n'
+        fi
+        if [[ -n $restore_level ]]; then
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u lifecycle_runner.py warm-object-cache
             printf '\n'
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u desk.py disarm
@@ -98,7 +102,7 @@ case ${1:-status} in
                 "$runtime/python/bin/python3" -u "${entry[@]:1}"
             printf '\n'
         done
-        if [[ -n $restore_level ]]; then
+        if (( preflight )); then
             printf ')\n'
         fi
         (( matched )) || usage
