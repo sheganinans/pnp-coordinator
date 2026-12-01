@@ -29,6 +29,7 @@ import proof_runtime/protocol
 import proof_runtime/provider
 import proof_runtime/sandbox
 import proof_runtime/store
+import proof_runtime/tool_output_store as output_store
 import sqlight
 
 pub type Config {
@@ -48,6 +49,8 @@ type Job {
     pid: process.Pid,
     cancelled_at: Option(Int),
     tool_diagnostic: Option(store.ToolDiagnostic),
+    capture: Option(output_store.Reservation),
+    artifact_bytes: Option(Int),
   )
 }
 
@@ -57,7 +60,7 @@ type Background {
 
 type Message {
   Request(protocol.Request, process.Subject(String))
-  Completion(Int, process.Pid, EffectResult, store.Metrics, Option(store.ToolDiagnostic))
+  Completion(Int, process.Pid, EffectResult, store.Metrics, Option(store.ToolDiagnostic), Option(Int))
   Down(process.Down)
   Tick
   Alarm(String, Int)
@@ -83,6 +86,7 @@ pub type Event {
 pub type Effect {
   Model(account: Option(Int), prompt: provider.Prompt)
   Command(class: sandbox.Class, argv: List(String))
+  ReadToolOutput(result_id: String, start_line: Int, line_count: Int, tail: Bool, raw_width: Bool, byte_offset: Int)
   Freeze(file: String)
   Verify
   Discussion(github_ops.Operation)
@@ -114,6 +118,7 @@ type Host {
     scoped_sandboxes: dict.Dict(String, sandbox.Config),
     paused: Option(Pause),
     scratch_root: Option(String),
+    output_root: Option(String),
     pruning: Pruning,
     maintenance: process.Subject(Message),
   )
@@ -278,6 +283,7 @@ fn start_dispatcher(config: Config, name, workers, reload_scope, identity, scrat
     use _ <- result.try(store.initialize_proof_inputs(db, input.pin, proof_inputs.encode(input)))
     use _ <- result.try(mail_journal.init(db))
     use _ <- result.try(build_scratch.init(db))
+    use output_root <- result.try(output_store.init(db, scratch_root))
     use _ <- result.try(case identity {
       Some(_) -> init_admission_receipts(db)
       None -> Ok(Nil)
@@ -301,6 +307,7 @@ fn start_dispatcher(config: Config, name, workers, reload_scope, identity, scrat
         dict.new(),
         None,
         scratch_root,
+        output_root,
         Pruning(build_scratch.first, None, 0, build_scratch.empty),
         maintenance,
       )
@@ -566,7 +573,7 @@ fn handle_running(host: Host, policy: Dynamic, message: Message, reload_scope: O
     ReloadFromAgent(claim, digest) ->
       #(activate_claim(host, reload_scope, claim, digest), policy)
     Request(request, reply) -> handle_operator(host, policy, request, reply)
-    Completion(id, sender, observed, metrics, diagnostic) ->
+    Completion(id, sender, observed, metrics, diagnostic, artifact_bytes) ->
       case dict.get(host.active, id) {
         Ok(Job(claim:, pid:, cancelled_at: None, ..) as job) if sender == pid -> {
           // Settle the external receipt once, before handing the resulting
@@ -576,12 +583,17 @@ fn handle_running(host: Host, policy: Dynamic, message: Message, reload_scope: O
               DiscussionResult(github_ops.settle(host.db, outcome))
             other, _ -> other
           }
-          let host = case diagnostic {
-            Some(_) -> Host(..host, active: dict.insert(
-              host.active, id, Job(..job, tool_diagnostic: diagnostic),
-            ))
-            None -> host
+          // A prior attempt can have completed without retaining raw bytes.
+          // Do not free uncertain reservations just from worker death.
+          case job.capture, artifact_bytes, result {
+            Some(capture), None, ToolResult(Ok(_)) -> {
+              let _ = output_store.discard(host.db, capture)
+              Nil
+            }
+            _, _, _ -> Nil
           }
+          let host = Host(..host, active: dict.insert(host.active, id,
+            Job(..job, tool_diagnostic: diagnostic, artifact_bytes: artifact_bytes)))
           run_policy(host, policy, EffectFinished(claim, result, metrics))
         }
         _ -> #(host, policy)
@@ -886,7 +898,7 @@ fn attempt_policy(
   let assert Ok(Nil) = journal.begin_event(host.db)
   let staged_tool = stage_tool_completion(host, event)
   let outcome = guard_step(fn() {
-    let #(turn, policy) = step_v15(turn, event, policy)
+    let #(turn, policy) = step_v16(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
@@ -895,6 +907,7 @@ fn attempt_policy(
       Some(attempt) -> store.discard_tool_diagnostic(host.db, attempt)
       None -> Nil
     }
+    use _ <- result.try(commit_tool_output(host, event))
     // SQL from the guarded policy has stopped; record success in that same
     // savepoint before exposing either the reply or any deferred effects.
     use _ <- result.try(case admission {
@@ -1153,8 +1166,8 @@ fn load_approved(state: String, digest: String) -> Result(String, String)
 
 // Deliberately a qualified BEAM call, not a stored fun from the loaded module.
 // The Gleam FFI also lets the loop import its host's stable types without a cycle.
-@external(erlang, "proof_runtime@loop", "step_v15")
-fn step_v15(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+@external(erlang, "proof_runtime@loop", "step_v16")
+fn step_v16(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
 
 @external(erlang, "proof_reload_ffi", "loop_abi")
 fn loop_abi() -> Int
@@ -1229,6 +1242,7 @@ type BoundEffect {
   RunReadOnly(environment: sandbox.Config, argv: List(String))
   RunCommand(environment: sandbox.Config, agent: Int, class: sandbox.Class, argv: List(String))
   RunBuild(environment: sandbox.Config, agent: Int, file: String)
+  RunToolOutput(path: String, start_line: Int, line_count: Int, tail: Bool, raw_width: Bool, byte_offset: Int)
   RunFreeze(agent: Int, file: String)
   RunVerify(environment: sandbox.Config, grant: store.Grant, directory: String, digest: String)
   RunDiscussion(github_ops.Work)
@@ -1236,15 +1250,31 @@ type BoundEffect {
   Refused(EffectResult)
 }
 
+type CapturePlan {
+  LegacyTool
+  CaptureTool(Option(output_store.Reservation))
+}
+
+fn commit_tool_output(host: Host, event: Event) -> Result(Nil, String) {
+  case event {
+    EffectFinished(claim, ToolResult(Ok(_)), _) -> case dict.get(host.active, claim.id) {
+      Ok(Job(capture: Some(reservation), artifact_bytes: Some(bytes), ..)) ->
+        output_store.commit(host.db, reservation, bytes)
+      _ -> Ok(Nil)
+    }
+    _ -> Ok(Nil)
+  }
+}
+
 // Bind durable permissions and checker inputs on the dispatcher. Neither the
 // journal connection nor a closure from the replaceable loop enters a worker.
-fn work(state: Host, attempt: Int, diagnostic_lane: Bool, bound: BoundEffect) -> Work {
+fn work(state: Host, attempt: Int, diagnostic_lane: Bool, bound: BoundEffect, capture: CapturePlan) -> Work {
   let config = state.config
   let scratch_root = state.scratch_root
   let inbox = state.inbox
   fn() {
     let started = os.monotonic_ms()
-    let #(outcome, diagnostic) = execute(config, scratch_root, attempt, bound)
+    let #(outcome, diagnostic, artifact_bytes) = execute(config, scratch_root, attempt, bound, capture)
     let elapsed = os.monotonic_ms() - started
     let metrics = case outcome {
       ModelResult(_, Ok(turn)) ->
@@ -1266,7 +1296,7 @@ fn work(state: Host, attempt: Int, diagnostic_lane: Bool, bound: BoundEffect) ->
       True -> diagnostic
       False -> None
     }
-    process.send(inbox, Completion(attempt, process.self(), outcome, metrics, diagnostic))
+    process.send(inbox, Completion(attempt, process.self(), outcome, metrics, diagnostic, artifact_bytes))
   }
 }
 
@@ -1329,6 +1359,20 @@ fn bind(state: Host, a: store.Agent, effect: Effect) -> #(Host, BoundEffect) {
       #(state, RunModel(account, prompt, provider.action_role(state.config.provider, a)))
     Discussion(operation) ->
       #(state, RunDiscussion(github_ops.bind(db, state.config.github, a, operation)))
+    ReadToolOutput(id, first, count, tail, raw_width, offset) -> {
+      let allowed = case proof_action_wire.role(a), state.output_root {
+        Some(_), Some(root) if a.lane == "cheap" && count > 0 && count <= 200
+          && { { tail && first == 0 } || { !tail && first > 0 } }
+          && offset >= 0 && offset <= 9_223_372_036_854_775_807
+          && { { raw_width && !tail && count == 1 } || { !raw_width && offset == 0 } } ->
+          output_store.lookup(db, root, a, id)
+        _, _ -> Error("Invalid or unavailable proof tool output page.")
+      }
+      #(state, case allowed {
+        Ok(path) -> RunToolOutput(path, first, count, tail, raw_width, offset)
+        Error(reason) -> RefusedTool(reason)
+      })
+    }
     Command(sandbox.Verify, _) ->
       #(state, Refused(ToolResult(Error("the checker requires a bound verify attempt"))))
     Command(class, argv) -> {
@@ -1438,19 +1482,20 @@ fn execute(
   scratch_root: Option(String),
   attempt: Int,
   effect: BoundEffect,
-) -> #(EffectResult, Option(store.ToolDiagnostic)) {
+  capture: CapturePlan,
+) -> #(EffectResult, Option(store.ToolDiagnostic), Option(Int)) {
   case effect {
     RunModel(account, prompt, action_role) ->
       #(ModelResult(account, case config.provider {
         Some(client) -> provider.complete(client, account, prompt, action_role)
         None -> Error(provider.Unknown("model provider is not configured"))
-      }), None)
+      }), None, None)
     RunReadOnly(environment, argv) ->
-      tool_execution(Ok(sandbox.run_observed(environment, "", sandbox.ReadOnly, argv)))
+      run_tool(capture, environment, None, sandbox.ReadOnly, argv, None)
     RunCommand(environment, agent, class, argv) ->
       tool_execution({
         use dir <- result.try(scratch(config, scratch_root, agent))
-        Ok(sandbox.run_observed(environment, dir, class, argv))
+        Ok(run_tool(capture, environment, Some(dir), class, argv, None))
       })
     RunBuild(environment, agent, file) ->
       tool_execution({
@@ -1459,23 +1504,75 @@ fn execute(
           build_scratch.prepare(option.unwrap(scratch_root, config.state), agent)
           |> result.map_error(fn(reason) { "cannot prepare build output: " <> reason }),
         )
-        Ok(sandbox.build(environment, dir, output, file))
+        Ok(run_tool(capture, environment, Some(dir), sandbox.Build, [file], Some(output)))
       })
+    RunToolOutput(path, first, count, tail, raw_width, offset) -> {
+      let started = os.monotonic_ms()
+      let reply = sandbox.read_captured(path, first, count, tail, raw_width, offset)
+        |> result.map(fn(page) { sandbox.Outcome(0, page, os.monotonic_ms() - started, -1) })
+      #(ToolResult(reply), None, None)
+    }
     RunFreeze(agent, file) ->
-      #(FreezeResult(freeze(config, scratch_root, agent, attempt, file)), None)
+      #(FreezeResult(freeze(config, scratch_root, agent, attempt, file)), None, None)
     RunVerify(environment, grant, directory, digest) ->
-      #(VerifyResult(Ok(verify(config.state, environment, grant, directory, digest))), None)
-    RunDiscussion(work) -> #(DiscussionResult(github_ops.run(work)), None)
-    RefusedTool(reason) -> #(ToolResult(Error(reason)), Some(store.RuntimeRefused))
-    Refused(effect) -> #(effect, None)
+      #(VerifyResult(Ok(verify(config.state, environment, grant, directory, digest))), None, None)
+    RunDiscussion(work) -> #(DiscussionResult(github_ops.run(work)), None, None)
+    RefusedTool(reason) -> #(ToolResult(Error(reason)), Some(store.RuntimeRefused), None)
+    Refused(effect) -> #(effect, None, None)
   }
 }
 
-fn tool_execution(observed: Result(#(sandbox.Outcome, Option(sandbox.ExecutorLimit)), String)) {
+fn tool_execution(observed) {
   case observed {
-    Ok(#(outcome, limit)) ->
-      #(ToolResult(Ok(outcome)), option.map(limit, store.ExecutorLimited))
-    Error(reason) -> #(ToolResult(Error(reason)), None)
+    Ok(completion) -> completion
+    Error(reason) -> #(ToolResult(Error(reason)), None, None)
+  }
+}
+
+fn run_tool(capture, environment, scratch_dir, class, argv, build_output) {
+  case capture {
+    LegacyTool -> {
+      let dir = option.unwrap(scratch_dir, "")
+      let #(outcome, limit) = case class, argv, build_output {
+        sandbox.Build, [file], Some(output) -> sandbox.build(environment, dir, output, file)
+        _, _, _ -> sandbox.run_observed(environment, dir, class, argv)
+      }
+      #(ToolResult(Ok(outcome)), option.map(limit, store.ExecutorLimited), None)
+    }
+    CaptureTool(reservation) -> {
+      let path = option.map(reservation, output_store.path)
+      case sandbox.run_captured(environment, scratch_dir, class, argv, build_output, path) {
+        Error(reason) -> #(ToolResult(Error(reason)), None, None)
+        Ok(sandbox.CapturedOutcome(outcome, limit, seen, lines, retained, omitted)) -> {
+          let #(reference, charged) = case reservation {
+            Some(reserved) -> case output_store.charge(reserved) {
+              Ok(bytes) -> #("Tool output ID " <> output_store.id(reserved), Some(bytes))
+              Error(_) -> #("No indexed tool output was retained", None)
+            }
+            None -> #("Indexed tool output storage limit reached; no raw result retained", None)
+          }
+          let description = reference <> "; observed " <> int.to_string(seen) <> " bytes, "
+            <> int.to_string(lines) <> " lines; retained "
+            <> int.to_string(case charged { Some(_) -> retained None -> 0 }) <> " bytes"
+            <> case omitted || charged == None { True -> "; raw output incomplete.\n" False -> ".\n" }
+          #(ToolResult(Ok(sandbox.Outcome(..outcome, output: description <> outcome.output))),
+            option.map(limit, store.ExecutorLimited), charged)
+        }
+      }
+    }
+  }
+}
+
+fn capture_plan(host: Host, claim: store.Claim, bound: BoundEffect) -> CapturePlan {
+  case bound, proof_action_wire.role(claim.agent) {
+    RunReadOnly(..), Some(_) | RunCommand(..), Some(_) | RunBuild(..), Some(_) -> {
+      let reservation = case host.output_root {
+        Some(root) -> output_store.reserve(host.db, root, claim) |> result.unwrap(None)
+        None -> None
+      }
+      CaptureTool(reservation)
+    }
+    _, _ -> LegacyTool
   }
 }
 
@@ -1743,14 +1840,27 @@ pub fn launch(turn: Turn, claim: store.Claim, effect: Effect) -> Turn {
 
 fn start_job(host: Host, claim: store.Claim, effect: Effect) -> Host {
   let #(host, bound) = bind(host, claim.agent, effect)
-  let work = work(host, claim.id, diagnostic_lane(effect, claim.agent.lane), bound)
+  let capture = capture_plan(host, claim, bound)
+  let reservation = case capture {
+    CaptureTool(reservation) -> reservation
+    LegacyTool -> None
+  }
+  let work = work(host, claim.id, diagnostic_lane(effect, claim.agent.lane), bound, capture)
   case factory.start_child(host.workers, work) {
     Ok(started) -> {
       let _ = process.monitor(started.pid)
       process.send(started.data, Nil)
-      Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None, None)))
+      Host(..host, active: dict.insert(host.active, claim.id,
+        Job(claim, started.pid, None, None, reservation, None)))
     }
     Error(_) -> {
+      case reservation {
+        Some(reserved) -> {
+          let _ = output_store.discard(host.db, reserved)
+          Nil
+        }
+        None -> Nil
+      }
       let _ = store.complete_observed(
         host.db, claim,
         case claim.agent.lane {

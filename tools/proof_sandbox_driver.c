@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +58,8 @@ static int write_all(int fd, const void *buf, size_t size) {
     return 0;
 }
 
+#include "proof_sandbox_capture.h"
+
 static int set_limit(int resource, rlim_t ceiling) {
     struct rlimit limit;
     if (getrlimit(resource, &limit) < 0) return -1;
@@ -72,6 +76,12 @@ static void track_peak(const struct rusage *usage) {
     if ((uint64_t)usage->ru_maxrss > peak) peak = (uint64_t)usage->ru_maxrss;
 }
 
+static int cancellation_requested(void) {
+    if (interrupted) return 1;
+    struct pollfd control = {STDIN_FILENO, POLLIN, 0};
+    return poll(&control, 1, 0) > 0 && control.revents;
+}
+
 static struct result liveness(void) {
     if (interrupted) return (struct result){CANCELLED, 130};
     if (now_ms() >= deadline) return (struct result){DEADLINE, 124};
@@ -81,15 +91,25 @@ static struct result liveness(void) {
     return (struct result){COMMAND, 0};
 }
 
-static struct result supervise(char *const argv[]) {
+static struct result supervise(char *const argv[], struct capture *capture) {
     struct result result = liveness();
     if (result.reason != COMMAND) return result;
     int pipe_fds[2];
-    if (pipe2(pipe_fds, O_CLOEXEC) < 0) goto fault;
+    if (pipe2(pipe_fds, O_CLOEXEC) < 0) {
+        if (!capture) goto fault;
+        capture->supervisor_fault = "could not open command output pipe";
+        capture->supervisor_errno = errno;
+        return (struct result){SETUP, 126};
+    }
     pid_t parent = getpid(), child = fork();
     if (child < 0) {
+        int error = errno;
         close(pipe_fds[0]);
         close(pipe_fds[1]);
+        if (capture) {
+            capture->supervisor_fault = "could not fork Bubblewrap";
+            capture->supervisor_errno = error;
+        }
         goto fault;
     }
     if (!child) {
@@ -118,13 +138,22 @@ static struct result supervise(char *const argv[]) {
     close(pipe_fds[1]);
     int source = pipe_fds[0], status = 0;
     int reaped = 0;
+    unsigned char chunk[32 * 1024];
     for (;;) {
         result = liveness();
         if (result.reason != COMMAND) break;
         struct rusage usage;
-        if (!reaped && wait4(child, &status, WNOHANG, &usage) == child) {
-            reaped = 1;
-            track_peak(&usage);
+        if (!reaped) {
+            pid_t waited = wait4(child, &status, WNOHANG, &usage);
+            if (waited == child) {
+                reaped = 1;
+                track_peak(&usage);
+            } else if (capture && waited < 0 && errno != EINTR) {
+                capture->supervisor_fault = "could not wait for Bubblewrap";
+                capture->supervisor_errno = errno;
+                result = (struct result){SETUP, 126};
+                break;
+            }
         }
         if (reaped && source < 0) {
             result.code = WIFEXITED(status) ? (unsigned)WEXITSTATUS(status) :
@@ -136,6 +165,10 @@ static struct result supervise(char *const argv[]) {
         int wait_ms = left > 50 ? 50 : left > 0 ? (int)left : 0;
         if (poll(watches, 2, wait_ms) < 0) {
             if (errno == EINTR) continue;
+            if (capture) {
+                capture->supervisor_fault = "could not poll command output pipe";
+                capture->supervisor_errno = errno;
+            }
             result = (struct result){SETUP, 126};
             break;
         }
@@ -145,19 +178,27 @@ static struct result supervise(char *const argv[]) {
         }
         if (watches[1].revents) {
             unsigned char overflow;
-            void *dst = used == capacity ? &overflow : output + used;
-            size_t want = used == capacity ? 1 : capacity - used;
+            void *dst = capture ? chunk : used == capacity ? &overflow : output + used;
+            size_t want = capture ? sizeof(chunk) : used == capacity ? 1 : capacity - used;
             ssize_t n = read(source, dst, want);
             if (n == 0) {
                 close(source);
                 source = -1;
             } else if (n > 0) {
+                if (capture) {
+                    cap_add(capture, chunk, (size_t)n);
+                    continue;
+                }
                 if (used == capacity) {
                     result = (struct result){OUTPUT_LIMIT, 125};
                     break;
                 }
                 used += (size_t)n;
             } else if (errno != EINTR && errno != EAGAIN) {
+                if (capture) {
+                    capture->supervisor_fault = "could not read command output pipe";
+                    capture->supervisor_errno = errno;
+                }
                 result = (struct result){SETUP, 126};
                 break;
             }
@@ -175,7 +216,7 @@ static struct result supervise(char *const argv[]) {
     }
     return result;
 fault:
-    note("sandbox: could not start Bubblewrap supervisor\n");
+    if (!capture) note("sandbox: could not start Bubblewrap supervisor\n");
     return (struct result){SETUP, 126};
 }
 
@@ -269,7 +310,7 @@ static struct result verify(const char *scratch, const char *file, const char *s
     substitute(build, source, stmt, olean, server, priv);
     substitute(checker, source, stmt, olean, server, priv);
     *phase = 1;
-    result = supervise(build);
+    result = supervise(build, NULL);
     if (result.reason != COMMAND || result.code) goto cleanup;
     if (!regular_output(olean, 1) ||
         !regular_output(server, 0) || !regular_output(priv, 0)) {
@@ -279,7 +320,7 @@ static struct result verify(const char *scratch, const char *file, const char *s
     }
     *phase = 2;
     *split = used;
-    result = supervise(checker);
+    result = supervise(checker, NULL);
 cleanup:
     fd = open(stage, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
@@ -295,6 +336,90 @@ fault:
     return result;
 }
 
+static int storage_full(int error) { return error == ENOSPC || error == EDQUOT; }
+
+static int capture_command(const char *path, char *const argv[]) {
+    struct capture capture = {.data = malloc(CAP_HEAD + CAP_TAIL)};
+    if (!capture.data) return cap_fault(CAP_RUN_FRAME, "could not allocate output capture", ENOMEM);
+    int artifact = -1, full = 0;
+    if (*path) {
+        artifact = cap_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        int error = artifact < 0 ? errno : 0;
+        if (artifact >= 0 && fchmod(artifact, 0600) < 0) {
+            error = errno;
+            close(artifact);
+            unlink(path);
+            artifact = -1;
+        }
+        if (error) {
+            if (storage_full(error)) full = error;
+            else {
+                free(capture.data);
+                return cap_fault(CAP_RUN_FRAME, "could not create private output artifact; command not started", error);
+            }
+        }
+    }
+
+    struct result result = supervise(argv, &capture);
+    struct cap_file file;
+    file.fd = artifact;
+    cap_index(&file, &capture);
+    if (cancellation_requested()) result = (struct result){CANCELLED, 130};
+    if (artifact >= 0) {
+        int failed = 0;
+        if (result.reason != CANCELLED &&
+            (cap_save(&file) < 0 || fchmod(artifact, 0400) < 0 || fsync(artifact) < 0))
+            failed = errno;
+        if (close(artifact) < 0 && !failed) failed = errno;
+        if (cancellation_requested()) result = (struct result){CANCELLED, 130};
+        if (failed || result.reason == CANCELLED) {
+            (void)unlink(path);
+            artifact = -1;
+            if (storage_full(failed)) full = failed;
+            else if (failed && result.reason != CANCELLED) {
+                free(capture.data);
+                return cap_fault(CAP_RUN_FRAME, "could not finalize output artifact after execution; command exit is not available", failed);
+            }
+        }
+    }
+    struct cap_text preview;
+    preview.used = 0;
+    int error = cap_preview(&file, &preview, artifact >= 0) < 0 ? errno : 0;
+    free(capture.data);
+    if (cancellation_requested()) {
+        result = (struct result){CANCELLED, 130};
+        if (artifact >= 0) (void)unlink(path);
+        artifact = -1;
+    }
+    const char *fault = "could not render command preview after execution; command exit is not available";
+    if (error) {
+        if (artifact >= 0) (void)unlink(path);
+        return cap_fault(CAP_RUN_FRAME, fault, error);
+    }
+
+    if (full && cap_printf(&preview, "Raw output unavailable (%s): "
+                          "original bytes [0,%" PRIu64 ") were not retained.\n",
+                          strerror(full), file.disk.bytes) < 0)
+        return cap_fault(CAP_RUN_FRAME, fault, errno);
+    if (result.reason == SETUP && cap_printf(&preview, "sandbox: %s: %s\n",
+        capture.supervisor_fault, strerror(capture.supervisor_errno)) < 0) {
+        if (artifact >= 0) (void)unlink(path);
+        return cap_fault(CAP_RUN_FRAME, fault, errno);
+    }
+    uint64_t retained = artifact < 0 ? 0 : file.disk.section[0].hi;
+    if (artifact >= 0 && file.disk.sections == 2) retained += CAP_TAIL;
+    uint64_t fields[] = {peak, file.disk.bytes, file.disk.lines, retained};
+    unsigned char metadata[34] = {(unsigned char)result.reason, (unsigned char)result.code};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        for (unsigned byte = 0; byte < 8; byte++)
+            metadata[2 + 8 * i + byte] = (unsigned char)(fields[i] >> (56 - byte * 8));
+    if (cap_reply(CAP_RUN_FRAME, 0, metadata, sizeof(metadata)) < 0 ||
+        write_all(STDOUT_FILENO, preview.data, preview.used) < 0) {
+        if (artifact >= 0) (void)unlink(path);
+    }
+    return 0;
+}
+
 static unsigned long number(const char *text, unsigned long lower, unsigned long upper) {
     char *end;
     errno = 0;
@@ -304,22 +429,38 @@ static unsigned long number(const char *text, unsigned long lower, unsigned long
 }
 
 int main(int argc, char *argv[]) {
+    if (argc == 8 && !strcmp(argv[1], "read-captured")) {
+        uint64_t start = number(argv[3], 0, INT64_MAX - 200);
+        uint64_t count = number(argv[4], 1, 200);
+        int tail = (int)number(argv[5], 0, 1), raw = (int)number(argv[6], 0, 1);
+        uint64_t offset = number(argv[7], 0, INT64_MAX);
+        if ((!start) != tail || (raw && (tail || count != 1)) || (!raw && offset))
+            return cap_fault(CAP_READ_FRAME, "invalid output page coordinates", 0);
+        (void)signal(SIGPIPE, SIG_IGN);
+        return cap_read_command(argv[2], start, count, tail, raw, offset);
+    }
     if (argc < 7 || argv[1][0] != '/') return 126;
     deadline = now_ms() + (int64_t)number(argv[2], 1, 1800000);
     capacity = number(argv[3], 1, 1024 * 1024);
     address_limit = (rlim_t)number(argv[4], 128, 65536) * 1024 * 1024;
-    output = malloc(capacity);
-    if (!output || prctl(PR_SET_CHILD_SUBREAPER, 1) < 0) return 126;
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) < 0) return 126;
     struct sigaction action = {.sa_handler = on_signal};
     if (sigemptyset(&action.sa_mask) || sigaction(SIGTERM, &action, NULL) ||
         sigaction(SIGINT, &action, NULL) || sigaction(SIGHUP, &action, NULL)) return 126;
     (void)signal(SIGPIPE, SIG_IGN);
+    if (argc >= 8 && !strcmp(argv[5], "run-captured")) {
+        const char *path = argv[6];
+        argv[6] = argv[1];
+        return capture_command(path, argv + 6);
+    }
+    output = malloc(capacity);
+    if (!output) return 126;
     unsigned phase = 0;
     size_t split = 0;
     struct result result;
     if (!strcmp(argv[5], "run")) {
         argv[5] = argv[1];
-        result = supervise(argv + 5);
+        result = supervise(argv + 5, NULL);
     } else if (!strcmp(argv[5], "verify") && argc >= 13) {
         unsigned long length = number(argv[9], 1, (unsigned long)argc - 12);
         /* A separator slot is needed for each child's argv[0] even though

@@ -5,6 +5,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import proof_runtime/generation
 import proof_runtime/store
 
 pub type Role {
@@ -20,6 +21,8 @@ pub type WireError {
 
 type FieldType {
   Text
+  Integer
+  Boolean
   TextArray
   Recipient
   FinishReason
@@ -31,9 +34,19 @@ type Action {
 
 const arg = [#("arg", Text)]
 
+const tool_output_fields = [
+  #("result_id", Text),
+  #("start_line", Integer),
+  #("line_count", Integer),
+  #("tail", Boolean),
+  #("raw_width", Boolean),
+  #("byte_offset", Integer),
+]
+
 const actions = [
   Action("search", None, arg),
   Action("read", None, arg),
+  Action("tool_output", None, tool_output_fields),
   Action("await", None, []),
   Action("write", None, [#("arg", Text), #("text", Text)]),
   Action("shell", None, arg),
@@ -111,6 +124,8 @@ fn action_schema(action: Action) -> json.Json {
 fn field_schema(kind: FieldType) -> json.Json {
   case kind {
     Text -> typed("string")
+    Integer -> typed("integer")
+    Boolean -> typed("boolean")
     TextArray ->
       json.object([#("type", json.string("array")), #("items", typed("string"))])
     Recipient ->
@@ -160,6 +175,52 @@ pub fn unwrap(role: Role, value: Dynamic) -> Result(Dynamic, WireError) {
         False -> Error(InvalidStructure)
       }
   }
+}
+
+pub type ToolOutputPage {
+  ToolOutputPage(
+    result_id: String,
+    start_line: Int,
+    line_count: Int,
+    tail: Bool,
+    raw_width: Bool,
+    byte_offset: Int,
+  )
+}
+
+// The queued and manual forms are bare commands, so they must enforce the
+// same exact fields even when they did not come through the strict envelope.
+@internal
+pub fn tool_output_decoder() -> decode.Decoder(Result(ToolOutputPage, String)) {
+  use step <- decode.then(decode.dynamic)
+  use result_id <- decode.field("result_id", decode.string)
+  use start_line <- decode.field("start_line", decode.int)
+  use line_count <- decode.field("line_count", decode.int)
+  use tail <- decode.field("tail", decode.bool)
+  use raw_width <- decode.field("raw_width", decode.bool)
+  use byte_offset <- decode.field("byte_offset", decode.int)
+  decode.success({
+    let exact = case object(step) {
+      Ok(fields) -> dict.size(fields) == list.length(tool_output_fields) + 1
+      Error(_) -> False
+    }
+    case exact,
+      generation.valid_fingerprint(result_id),
+      { tail && start_line == 0 || !tail && start_line >= 1 }
+        && line_count >= 1 && line_count <= 200
+        && byte_offset >= 0
+        && case raw_width {
+          True -> !tail && line_count == 1
+          False -> byte_offset == 0
+        }
+    {
+      False, _, _ -> Error("tool_output requires exactly the declared fields")
+      _, False, _ -> Error("tool_output result_id must be 64 lowercase hex digits")
+      _, _, False -> Error("invalid tool_output line range or byte offset")
+      True, True, True ->
+        Ok(ToolOutputPage(result_id, start_line, line_count, tail, raw_width, byte_offset))
+    }
+  })
 }
 
 fn get(fields: dict.Dict(Dynamic, Dynamic), key: String) -> Result(Dynamic, WireError) {

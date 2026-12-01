@@ -53,6 +53,11 @@ fn expected_format(name, extra_variants) {
   let common = [
     arg_variant("search"),
     arg_variant("read"),
+    variant(
+      "tool_output",
+      ",\"result_id\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"line_count\":{\"type\":\"integer\"},\"tail\":{\"type\":\"boolean\"},\"raw_width\":{\"type\":\"boolean\"},\"byte_offset\":{\"type\":\"integer\"}",
+      ",\"result_id\",\"start_line\",\"line_count\",\"tail\",\"raw_width\",\"byte_offset\"",
+    ),
     variant("await", "", ""),
     variant("write", ",\"arg\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}", ",\"arg\",\"text\""),
     arg_variant("shell"),
@@ -112,6 +117,7 @@ pub fn unwrap_requires_the_exact_root_and_action_member_sets_test() {
     "{\"command\":{\"action\":\"read\"}}",
     "{\"command\":{\"action\":\"write\",\"arg\":\"scratch\",\"body\":\"text\"}}",
     "{\"command\":{\"action\":\"spawn\",\"arg\":\"proof\",\"profile\":null}}",
+    "{\"command\":{\"action\":\"tool_output\",\"result_id\":\"\",\"start_line\":1,\"line_count\":1,\"tail\":false,\"raw_width\":false,\"byte_offset\":0,\"path\":\"/tmp/raw\"}}",
     "{\"command\":{\"action\":\"checkpoint\",\"route\":\"a\",\"observation\":\"b\"}}",
   ], fn(raw) {
     let assert Error(InvalidStructure) = proof_action_wire.unwrap(ProofLead, parse(raw))
@@ -141,6 +147,7 @@ pub fn unwrap_returns_unmodified_arguments_for_pinned_validation_test() {
     "{\"action\":\"read\",\"arg\":\"../outside\"}",
     "{\"action\":\"solve\",\"argv\":[]}",
     "{\"action\":\"send\",\"target\":3,\"text\":\"hi\"}",
+    "{\"action\":\"tool_output\",\"result_id\":\"opaque\",\"start_line\":10,\"line_count\":1,\"tail\":false,\"raw_width\":true,\"byte_offset\":8}",
     "{\"action\":\"send\",\"target\":\"abc\",\"text\":\"hi\"}",
     "{\"action\":\"finish\",\"arg\":\"not_a_desk_reason\"}",
   ], fn(body) {
@@ -148,4 +155,12 @@ pub fn unwrap_returns_unmodified_arguments_for_pinned_validation_test() {
       proof_action_wire.unwrap(ProofLead, parse("{\"command\":" <> body <> "}"))
     assert inner == parse(body)
   })
+}
+
+pub fn indexed_output_planner_rejects_wrong_argument_types_after_unwrap_test() {
+  let raw = parse("{\"command\":{\"action\":\"tool_output\",\"result_id\":\""
+    <> string.repeat("a", 64)
+    <> "\",\"start_line\":\"1\",\"line_count\":1,\"tail\":false,\"raw_width\":false,\"byte_offset\":0}}")
+  let assert Ok(inner) = proof_action_wire.unwrap(ProofLead, raw)
+  let assert Error(_) = decode.run(inner, proof_action_wire.tool_output_decoder())
 }

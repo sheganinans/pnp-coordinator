@@ -32,6 +32,17 @@ pub type ExecutorLimit {
   OutputLimit
 }
 
+pub type CapturedOutcome {
+  CapturedOutcome(
+    outcome: Outcome,
+    limit: Option(ExecutorLimit),
+    observed_bytes: Int,
+    observed_lines: Int,
+    retained_bytes: Int,
+    omitted: Bool,
+  )
+}
+
 /// The native driver's reason byte, not the subprocess exit status.
 @internal
 pub fn executor_limit(class: Class, reason: Int) -> Option(ExecutorLimit) {
@@ -51,6 +62,26 @@ fn execute(
   args: List(String),
   fault: Int,
 ) -> #(Int, Int, Int, Int, String, String)
+
+@external(erlang, "proof_sandbox_ffi", "execute_captured")
+fn execute_captured(
+  wall_ms: Int,
+  address_mib: Int,
+  args: List(String),
+  path: String,
+) -> Result(#(Int, Int, Int, Int, Int, Int, String), String)
+
+/// Read a page from a finalized host-private output artifact. Line positions
+/// are one-based; raw-width offsets are zero-based within the original line.
+@external(erlang, "proof_sandbox_ffi", "read_captured")
+pub fn read_captured(
+  path: String,
+  start_line: Int,
+  line_count: Int,
+  tail: Bool,
+  raw_width: Bool,
+  byte_offset: Int,
+) -> Result(String, String)
 
 @external(erlang, "proof_sandbox_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int
@@ -113,6 +144,64 @@ pub fn build(
   run_with_output(config, scratch, Build, [file], Some(output), fn(reason, outcome) {
     #(outcome, executor_limit(Build, reason))
   })
+}
+
+/// Capture a non-Verify command's output outside the sandbox. The caller owns
+/// publication and cleanup of the generated path; None keeps only a preview.
+/// A retention omission does not change the command's actual exit status.
+pub fn run_captured(
+  config: Config,
+  scratch: Option(String),
+  class: Class,
+  args: List(String),
+  output: Option(String),
+  path: Option(String),
+) -> Result(CapturedOutcome, String) {
+  let started = monotonic_ms()
+  use path <- result.try(case path {
+    Some(path) ->
+      case absolute(path) {
+        True -> Ok(path)
+        False -> Error("sandbox: expected an absolute private output artifact path\n")
+      }
+    None -> Ok("")
+  })
+  case class {
+    Verify -> Error("sandbox: Verify does not support indexed output capture\n")
+    _ -> {
+      let scratch = case scratch {
+        Some(path) -> path
+        None -> ""
+      }
+      let planned = result.map_error(plan(config, scratch, class, args, output), fn(message) {
+        "sandbox: " <> message <> "\n"
+      })
+      use argv <- result.try(planned)
+      let #(wall_ms, _, address_mib) = limits(class)
+      use reply <- result.try(execute_captured(wall_ms, address_mib, argv, path))
+      let #(reason, status, peak, bytes, lines, retained, preview) = reply
+      let preview = case reason, preview {
+        2, "" -> tool_deadline
+        2, _ -> tool_deadline <> "Partial output:\n" <> preview
+        4, "" -> "sandbox: cancelled\n"
+        4, _ -> "sandbox: cancelled\nPartial output:\n" <> preview
+        _, _ -> preview
+      }
+      let limit = case reason, retained > 0 && retained < bytes {
+        2, _ -> Some(Deadline)
+        _, True -> Some(OutputLimit)
+        _, _ -> None
+      }
+      Ok(CapturedOutcome(
+        Outcome(status, preview, monotonic_ms() - started, peak),
+        limit,
+        bytes,
+        lines,
+        retained,
+        retained < bytes,
+      ))
+    }
+  }
 }
 
 fn run_with_output(

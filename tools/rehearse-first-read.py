@@ -544,7 +544,7 @@ def fixture(top, token, inetrc, ca, captures, turn_budget=False):
         before = prompts(old)
         assert MARK not in before[old_scope]
         start(new, 'new', new_boot)
-        assert cli('status', new)['loop']['abi'] == 15
+        assert cli('status', new)['loop']['abi'] == 16
         cli('handoff', registry, 'cutover', 'new')
         assert cli('handoff', registry, 'admit', old_request) == old_id
         assert prompts(old) == before and old_scope not in prompts(new)
