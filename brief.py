@@ -448,6 +448,39 @@ def _frontier_section(ids, notes, blobs):
     return sections
 
 
+_TABLE_CIRCUIT_SIZE = re.compile(
+    r"PEqualNP\.MetaComplexity\.HasCircuitSize (?P<n>[0-9]+) "
+    r"\(PEqualNP\.MetaComplexity\.tableFun (?P=n) \[(?:(?:true|false)(?:, (?:true|false))*)?\]\) [0-9]+"
+)
+
+
+def _circuit_route(statement, match_pair):
+    # Recognize full, explicit signatures only; a gap title, a nearby proof,
+    # or an unrelated occurrence of a circuit name is not a premise.
+    text = " ".join(statement.split())
+    negative = text.startswith("¬")
+    if negative:
+        text = text[1:].lstrip()
+        if text.startswith("(") and text.endswith(")"):
+            text = text[1:-1].strip()
+    pair = match_pair(text)
+    if pair is None and not _TABLE_CIRCUIT_SIZE.fullmatch(text):
+        return None, None
+    if negative:
+        return None, (
+            "**Reduction-first lead:** Try transferring an applicable checked lower bound. Prove that the "
+            "map from a purported circuit preserves the exact promise and outputs, stays within the allowed "
+            "gate basis and fan-in, and incurs a gate cost that yields the required contradiction. "
+            "Check the cheapest premise that could rule out the transfer before formalizing it."
+        )
+    return pair, (
+        "**Alternate-witness lead:** If an earlier construction fails its first check, try a materially "
+        "different construction rather than tweaking the same near-witness. Validate the basis, fan-in, "
+        "wire and output semantics, and gate count. Independently replay every row required by the exact "
+        "statement (including diagonal and ordered rows when posted). Submit only the complete Lean-checked candidate."
+    )
+
+
 def brief(args):
     # The sandboxed checker imports receipt_fields, not the renderer.
     import pair_promise
@@ -460,14 +493,17 @@ def brief(args):
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
-    automatic = (len(note_ids) < 3 and gap.get("kind", "check") == "check"
-                 and "search_assignment" not in gap and only_core_imports(gap["imports"]))
+    ordinary = gap.get("kind", "check") == "check" and "search_assignment" not in gap
+    automatic = len(note_ids) < 3 and ordinary and only_core_imports(gap["imports"])
     notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
                                      if note_ids or automatic else ({}, (), None))
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
-    replay = (pair_promise.match_statement(statement)
-              if gap.get("kind", "check") == "check" and "search_assignment" not in gap
-              and "PEqualNP.Defs" in gap["imports"] else None)
+    replay = route = None
+    if ordinary and any(name in gap["imports"] for name in ("PEqualNP.Defs", "PEqualNP.Defs.MetaComplexity")):
+        replay, route = _circuit_route(statement, pair_promise.match_statement)
+        # Keep the existing replay eligibility separate from advisory proof leads.
+        if "PEqualNP.Defs" not in gap["imports"]:
+            replay = None
     if replay is not None:
         note_paths.update(pair_promise.ANCHORS)
     commit, present, examples, note_blobs = snapshot(
@@ -492,9 +528,7 @@ def brief(args):
             "## Submission goal",
             "Close the exact posted statement and mode with a complete one-file Lean candidate. "
             "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
-            "input or bound before formalizing. On a reoffer, compare the prior run to this statement and "
-            "reuse its applicable evidence; do not rerun excluded searches or retry an unchanged near-witness. "
-            "Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "input or bound before formalizing. Keep reusable helpers in the assigned file, not in unleased PRs.",
             "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
             "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
             "the chance the next check will close the proof, not with tool use or time spent.",
@@ -503,6 +537,17 @@ def brief(args):
             "bounded exclusion or no verdict is not a refutation. Stop on lease loss or confirmed settlement, "
             "not merely because a competing PR is open.",
         ])
+        sections.append(
+            "If handed retained `work.md`, compare the neighboring prior `brief.md` with this exact "
+            "statement SHA-256, mode, imports, and any assigned scope before carrying evidence forward. "
+            "For a match, put the first failed premise and its exact replay or check citation and bounds "
+            "in the current `work.md`; note what it rules out and choose the next discriminating check. "
+            "Do not infer a prior verdict, repeat a search already excluded at the same bounds, or retry an "
+            "unchanged near-witness. "
+            "A bounded search miss, timeout, or UNKNOWN is not a refutation."
+        )
+        if route is not None:
+            sections.append(route)
     if args.evidence:
         with args.evidence.open("rb") as src:
             data = src.read(65537)

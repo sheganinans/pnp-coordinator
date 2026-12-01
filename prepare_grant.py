@@ -86,7 +86,15 @@ def _checkout(base, tree, ref, gap, remaining):
     return 'sparse' if sparse else 'full'
 
 
-def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
+def _fetch_pin(timeout):
+    ref = subprocess.check_output(['bash', ROOT / 'proof.sh', 'fetch'], text=True, stderr=subprocess.DEVNULL,
+                                  timeout=timeout).strip()
+    if not lifecycle.BASE_SHA.fullmatch(ref):
+        raise ValueError('fetch did not return an exact accepted SHA')
+    return ref
+
+
+def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_pin=None):
     receipt_fd = receipt.fileno()
     receipt_path = f'/proc/self/fd/{receipt_fd}'
     # Child diagnostics can contain credential-bearing URLs or receipt data.
@@ -107,8 +115,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
             phases[name] = round(time.monotonic() - start, 3)
 
     if ref is None:
-        ref = timed('fetch', subprocess.check_output, ['bash', ROOT / 'proof.sh', 'fetch'],
-                    text=True, stderr=quiet, timeout=remaining()).strip()
+        ref = timed('fetch', _fetch_pin, remaining()) if batch_pin is None else batch_pin(remaining, timed)
     _guard_stop(work)
     report = run / 'race-dispatch.json'
     with report.open('wb') as out:
@@ -136,7 +143,8 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes):
     return ref, present
 
 
-def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=WORK, clock=time.time):
+def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=WORK, clock=time.time,
+            batch_pin=None):
     """Prepare under the caller's ownership lock; watcher calls require armed intake."""
     if not desk.valid_gap(gap):
         raise ValueError('invalid gap ID')
@@ -158,7 +166,7 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                 level = 'not posted'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
-            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes)
+            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
         current_token, _ = _current_receipt(work, gap, expected_lease, clock)
         if current_token != token:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')

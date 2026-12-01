@@ -9,6 +9,9 @@ astGrep:
 modelRoles:
   default: openai-codex/gpt-6.2-sol:high
   web: openai-codex/gpt-5.6-luna
+tier:
+  openai: ultrafast
+  subagent: ultrafast
 task:
   enableLsp: true
   maxRecursionDepth: 2

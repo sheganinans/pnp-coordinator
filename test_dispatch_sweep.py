@@ -43,6 +43,7 @@ class DispatchSweep(unittest.TestCase):
         self.calls = []
         self.expected_notes = ()
         self.do_prepare = self.ready_files
+        self.prepare_files = prepare_grant._prepare_files
         patcher = patch.object(prepare_grant, '_prepare_files', side_effect=self.external_files)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -66,7 +67,7 @@ class DispatchSweep(unittest.TestCase):
         db.execute('INSERT INTO request(id,action,gap,lease,sent,floor) VALUES (?,?,?,?,?,?)',
                    ('request-' + lease, action, gap, lease, NOW, NOW))
 
-    def external_files(self, work, run, ref, receipt, evidence, notes):
+    def external_files(self, work, run, ref, receipt, evidence, notes, *, batch_pin=None):
         self.assertEqual(work, self.work)
         self.assertEqual((ref, evidence, notes), (None, None, self.expected_notes))
         receipt.seek(0)
@@ -406,6 +407,93 @@ class DispatchSweep(unittest.TestCase):
         self.assertIn(f'dispatch queued-release {GAP}', self.messages)
         self.assertFalse(any(line.startswith(f'dispatch ready {GAP} ') for line in self.messages))
         self.assertNotIn('run', self.status()['held'][0])
+
+    def test_preparation_batch_reuses_one_fresh_pin_but_checks_each_receipt(self):
+        first = self.grant(1)
+        second_gap, later_gap = 'L-meta-43', 'L-meta-44'
+        second = self.grant(2, second_gap)
+        self.arm()
+        entered_fetch, release_fetch, in_second_race, release_race = (Event() for _ in range(4))
+        next_pin = 'b' * 40
+        fetched, races = [], []
+        run_command = subprocess.run
+
+        def fetch(timeout):
+            self.assertGreater(timeout, 0)
+            fetched.append(timeout)
+            if len(fetched) == 1:
+                entered_fetch.set()
+                if not release_fetch.wait(5):
+                    raise TimeoutError('fixture waited for release of the batch fetch')
+                return BASE
+            return next_pin
+
+        def checkout(base, tree, ref, gap, remaining):
+            tree.mkdir()
+            return 'sparse'
+
+        def command(args, *rest, **options):
+            script = Path(args[1]).name if len(args) > 1 and isinstance(args[1], Path) else None
+            if script == 'race.py':
+                posted, token = brief.receipt_fields(Path(args[args.index('--receipt') + 1]))
+                races.append((posted['id'], token, args[args.index('--ref') + 1]))
+                present = token == second
+                if present:
+                    in_second_race.set()
+                    if not release_race.wait(5):
+                        raise TimeoutError('fixture waited for release of the second race')
+                options['stdout'].write(json.dumps({'present': present}).encode())
+            elif script not in ('proof.sh', 'brief.py'):
+                return run_command(args, *rest, **options)
+
+        with (patch.object(prepare_grant, '_prepare_files', wraps=self.prepare_files),
+              patch.object(prepare_grant, '_fetch_pin', side_effect=fetch),
+              patch.object(prepare_grant, '_checkout', side_effect=checkout),
+              patch.object(subprocess, 'run', side_effect=command),
+              self.sweep() as sweep):
+            try:
+                sweep.step()
+                self.assertTrue(entered_fetch.wait(5))
+                self.assertEqual({row['state'] for row in self.status()['held']}, {'unprepared'})
+                release_fetch.set()
+                self.assertTrue(in_second_race.wait(5))
+                ready = sweep.in_flight[first].result(timeout=5)
+                sweep.step()
+                self.assertFalse(sweep.in_flight[second].done())
+                states = {row['gap']: row['state'] for row in self.status()['held']}
+                self.assertEqual(states, {GAP: 'ready', second_gap: 'unprepared'})
+                self.assertEqual(len(fetched), 1)
+            finally:
+                release_fetch.set()
+                release_race.set()
+            settled = sweep.in_flight[second].result(timeout=5)
+            self.assertEqual((ready['ref'], settled['ref'], settled['state']), (BASE, BASE, 'settled'))
+            records = [json.loads((Path(job['run']) / 'prepare-timings.json').read_text()) for job in (ready, settled)]
+            self.assertTrue(all({'fetch_batch_wait', 'race'} <= record.keys() for record in records))
+            self.assertEqual(sum('fetch' in record for record in records), 1)
+
+            later = self.grant(3, later_gap)
+            sweep.step()
+            independent = sweep.in_flight[later].result(timeout=5)
+            self.assertEqual(independent['ref'], next_pin)
+            record = json.loads((Path(independent['run']) / 'prepare-timings.json').read_text())
+            self.assertIn('fetch', record)
+            self.assertNotIn('fetch_batch_wait', record)
+            self.assertEqual(len(fetched), 2)
+        self.assertCountEqual(races, [(GAP, first, BASE), (second_gap, second, BASE), (later_gap, later, next_pin)])
+
+    def test_preparation_batch_does_not_share_failed_fetch(self):
+        batch_pin = dispatch_sweep._BatchPin(self.work)
+
+        def timed(_, function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        with patch.object(prepare_grant, '_fetch_pin', side_effect=[TimeoutError(), BASE]) as fetch:
+            with self.assertRaises(TimeoutError):
+                batch_pin(lambda: 1, timed)
+            self.assertEqual(batch_pin(lambda: 1, timed), BASE)
+            self.assertEqual(batch_pin(lambda: 1, timed), BASE)
+        self.assertEqual(fetch.call_count, 2)
 
     def test_queued_pending_then_stranded_decisions_are_deduped(self):
         lease = self.grant(1)

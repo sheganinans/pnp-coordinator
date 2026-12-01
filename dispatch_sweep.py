@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 import time
 
 import desk
@@ -136,6 +137,28 @@ def _alert(event, gap, fields):
     return f'dispatch {event} {gap}{suffix}'
 
 
+class _BatchPin:
+    """Share one successful fresh fetch among the workers selected by a sweep step."""
+
+    def __init__(self, work):
+        self.work = work
+        self.lock = Lock()
+        self.pin = None
+
+    def __call__(self, remaining, timed):
+        if not timed('fetch_batch_wait', self.lock.acquire, timeout=remaining()):
+            raise TimeoutError('preparation batch pin deadline exceeded')
+        try:
+            if self.pin is None:
+                # Waits and failures affect only these prepare workers. A failed
+                # fetch never replaces an independent member's attempt to fetch.
+                prepare_grant._guard_stop(self.work)
+                self.pin = timed('fetch', prepare_grant._fetch_pin, remaining())
+            return self.pin
+        finally:
+            self.lock.release()
+
+
 class Sweep:
     def __init__(self, work, executor, *, clock=time.time, emit=print):
         self.work = work
@@ -181,6 +204,7 @@ class Sweep:
         held = {row['lease'] for row in rows}
         self.outcomes = {lease: outcome for lease, outcome in self.outcomes.items() if lease in held}
         alerts = {}
+        batch = []
         for row in rows:
             lease, gap = row['lease'], row['gap']
             projected = _project(self.work, row, now, stopped)
@@ -197,9 +221,13 @@ class Sweep:
                 if state != 'ready':
                     alerts[lease, event] = _alert(event, gap, fields)
             elif (armed and state == 'unprepared' and lease not in self.in_flight
-                  and len(self.in_flight) < desk.CAPACITY):
-                self.in_flight[lease] = self.executor.submit(
-                    prepare_grant.prepare, gap, None, None, expected_lease=lease, work=self.work, clock=self.clock)
+                  and len(self.in_flight) + len(batch) < desk.CAPACITY):
+                batch.append((lease, gap))
+        batch_pin = _BatchPin(self.work) if len(batch) > 1 else None
+        for lease, gap in batch:
+            self.in_flight[lease] = self.executor.submit(
+                prepare_grant.prepare, gap, None, None, expected_lease=lease, work=self.work,
+                clock=self.clock, batch_pin=batch_pin)
         for key, line in alerts.items():
             if self.reported.get(key) != line:
                 self.emit(line)
