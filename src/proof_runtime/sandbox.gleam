@@ -27,6 +27,22 @@ pub type Outcome {
   Outcome(status: Int, output: String, duration_ms: Int, peak_kib: Int)
 }
 
+pub type ExecutorLimit {
+  Deadline
+  OutputLimit
+}
+
+/// The native driver's reason byte, not the subprocess exit status.
+@internal
+pub fn executor_limit(class: Class, reason: Int) -> Option(ExecutorLimit) {
+  case class, reason {
+    Verify, _ -> None
+    _, 2 -> Some(Deadline)
+    _, 3 -> Some(OutputLimit)
+    _, _ -> None
+  }
+}
+
 @external(erlang, "proof_sandbox_ffi", "execute")
 fn execute(
   wall_ms: Int,
@@ -71,7 +87,19 @@ pub fn run(
   class: Class,
   args: List(String),
 ) -> Outcome {
-  run_with_output(config, scratch, class, args, None)
+  run_with_output(config, scratch, class, args, None, fn(_, outcome) { outcome })
+}
+
+@internal
+pub fn run_observed(
+  config: Config,
+  scratch: String,
+  class: Class,
+  args: List(String),
+) -> #(Outcome, Option(ExecutorLimit)) {
+  run_with_output(config, scratch, class, args, None, fn(reason, outcome) {
+    #(outcome, executor_limit(class, reason))
+  })
 }
 
 /// Run only the pinned Lean compile, with private scratch read-only and exactly
@@ -81,8 +109,10 @@ pub fn build(
   scratch: String,
   output: String,
   file: String,
-) -> Outcome {
-  run_with_output(config, scratch, Build, [file], Some(output))
+) -> #(Outcome, Option(ExecutorLimit)) {
+  run_with_output(config, scratch, Build, [file], Some(output), fn(reason, outcome) {
+    #(outcome, executor_limit(Build, reason))
+  })
 }
 
 fn run_with_output(
@@ -91,7 +121,8 @@ fn run_with_output(
   class: Class,
   args: List(String),
   output: Option(String),
-) -> Outcome {
+  observe: fn(Int, Outcome) -> a,
+) -> a {
   let started = monotonic_ms()
   let fault = case class {
     Verify -> 3
@@ -138,7 +169,7 @@ fn run_with_output(
     "", 4 -> "sandbox: cancelled\n"
     text, _ -> text
   }
-  Outcome(verdict, output, monotonic_ms() - started, peak)
+  observe(reason, Outcome(verdict, output, monotonic_ms() - started, peak))
 }
 
 fn limits(class: Class) -> #(Int, Int, Int) {

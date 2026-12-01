@@ -43,7 +43,12 @@ pub type Config {
 }
 
 type Job {
-  Job(claim: store.Claim, pid: process.Pid, cancelled_at: Option(Int))
+  Job(
+    claim: store.Claim,
+    pid: process.Pid,
+    cancelled_at: Option(Int),
+    tool_diagnostic: Option(store.ToolDiagnostic),
+  )
 }
 
 type Background {
@@ -52,7 +57,7 @@ type Background {
 
 type Message {
   Request(protocol.Request, process.Subject(String))
-  Completion(Int, EffectResult, store.Metrics)
+  Completion(Int, process.Pid, EffectResult, store.Metrics, Option(store.ToolDiagnostic))
   Down(process.Down)
   Tick
   Alarm(String, Int)
@@ -561,15 +566,21 @@ fn handle_running(host: Host, policy: Dynamic, message: Message, reload_scope: O
     ReloadFromAgent(claim, digest) ->
       #(activate_claim(host, reload_scope, claim, digest), policy)
     Request(request, reply) -> handle_operator(host, policy, request, reply)
-    Completion(id, observed, metrics) ->
+    Completion(id, sender, observed, metrics, diagnostic) ->
       case dict.get(host.active, id) {
-        Ok(Job(claim:, cancelled_at: None, ..)) -> {
+        Ok(Job(claim:, pid:, cancelled_at: None, ..) as job) if sender == pid -> {
           // Settle the external receipt once, before handing the resulting
           // fact to policy. A policy retry never repeats this operation.
           let result = case observed, claim.agent.lane {
             DiscussionResult(outcome), "discussion" ->
               DiscussionResult(github_ops.settle(host.db, outcome))
             other, _ -> other
+          }
+          let host = case diagnostic {
+            Some(_) -> Host(..host, active: dict.insert(
+              host.active, id, Job(..job, tool_diagnostic: diagnostic),
+            ))
+            None -> host
           }
           run_policy(host, policy, EffectFinished(claim, result, metrics))
         }
@@ -873,12 +884,17 @@ fn attempt_policy(
   // The guarded process requests SQL from this owner. All accepted SQL has
   // finished before guard_step returns, even if we had to kill the policy.
   let assert Ok(Nil) = journal.begin_event(host.db)
+  let staged_tool = stage_tool_completion(host, event)
   let outcome = guard_step(fn() {
     let #(turn, policy) = step_v15(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
     use #(effects, policy, response) <- result.try(outcome)
+    case staged_tool {
+      Some(attempt) -> store.discard_tool_diagnostic(host.db, attempt)
+      None -> Nil
+    }
     // SQL from the guarded policy has stopped; record success in that same
     // savepoint before exposing either the reply or any deferred effects.
     use _ <- result.try(case admission {
@@ -908,6 +924,22 @@ fn attempt_policy(
       let assert Ok(Nil) = journal.abort_event(host.db)
       Error(reason)
     }
+  }
+}
+
+// Stage on every guarded try (including rollback/reload retries). A failed
+// policy event rolls back both the completion and its observation.
+fn stage_tool_completion(host: Host, event: Event) -> Option(Int) {
+  case event {
+    EffectFinished(claim, ToolResult(_), _) ->
+      case dict.get(host.active, claim.id) {
+        Ok(Job(cancelled_at: None, tool_diagnostic: Some(code), ..)) -> {
+          store.stage_tool_diagnostic(host.db, claim, code)
+          Some(claim.id)
+        }
+        _ -> None
+      }
+    _ -> None
   }
 }
 
@@ -1200,18 +1232,19 @@ type BoundEffect {
   RunFreeze(agent: Int, file: String)
   RunVerify(environment: sandbox.Config, grant: store.Grant, directory: String, digest: String)
   RunDiscussion(github_ops.Work)
+  RefusedTool(String)
   Refused(EffectResult)
 }
 
 // Bind durable permissions and checker inputs on the dispatcher. Neither the
 // journal connection nor a closure from the replaceable loop enters a worker.
-fn work(state: Host, attempt: Int, bound: BoundEffect) -> Work {
+fn work(state: Host, attempt: Int, diagnostic_lane: Bool, bound: BoundEffect) -> Work {
   let config = state.config
   let scratch_root = state.scratch_root
   let inbox = state.inbox
   fn() {
     let started = os.monotonic_ms()
-    let outcome = execute(config, scratch_root, attempt, bound)
+    let #(outcome, diagnostic) = execute(config, scratch_root, attempt, bound)
     let elapsed = os.monotonic_ms() - started
     let metrics = case outcome {
       ModelResult(_, Ok(turn)) ->
@@ -1229,7 +1262,11 @@ fn work(state: Host, attempt: Int, bound: BoundEffect) -> Work {
         store.Metrics(elapsed, result.peak_kib, -1, -1, -1, -1, -1, None)
       _ -> store.Metrics(elapsed, -1, -1, -1, -1, -1, -1, None)
     }
-    process.send(inbox, Completion(attempt, outcome, metrics))
+    let diagnostic = case diagnostic_lane {
+      True -> diagnostic
+      False -> None
+    }
+    process.send(inbox, Completion(attempt, process.self(), outcome, metrics, diagnostic))
   }
 }
 
@@ -1306,7 +1343,7 @@ fn bind(state: Host, a: store.Agent, effect: Effect) -> #(Host, BoundEffect) {
           }
       }
       case permitted {
-        Error(reason) -> #(state, Refused(ToolResult(Error(reason))))
+        Error(reason) -> #(state, RefusedTool(reason))
         Ok(Nil) -> {
           let #(state, environment) = sandbox_for(state, a)
           #(state, case environment, class {
@@ -1354,25 +1391,25 @@ fn bind(state: Host, a: store.Agent, effect: Effect) -> #(Host, BoundEffect) {
 fn bind_build(db: store.Db, a: store.Agent, environment: sandbox.Config, argv: List(String)) -> BoundEffect {
   // Preserve the existing policy wire shape, but never execute its argv in
   // the build namespace. The host constructs the pinned invocation and mounts.
-  let plan = case argv {
+  let refusal = "build requires the pinned compiler and a top-level .lean file"
+  case argv {
     ["lean", "-j", "2", "-o", output, input] -> {
       let file = string.drop_start(input, 2)
       case string.starts_with(input, "./") && lean_file(file) && output == input <> ".olean" {
         True -> {
-          use _ <- result.try(case a.role {
+          let registered = case a.role {
             "persistent" -> Ok(Nil)
             _ -> build_scratch.register(db, a.id)
-          })
-          Ok(RunBuild(environment, a.id, file))
+          }
+          case registered {
+            Ok(Nil) -> RunBuild(environment, a.id, file)
+            Error(reason) -> Refused(ToolResult(Error(reason)))
+          }
         }
-        False -> Error("build requires the pinned compiler and a top-level .lean file")
+        False -> RefusedTool(refusal)
       }
     }
-    _ -> Error("build requires the pinned compiler and a top-level .lean file")
-  }
-  case plan {
-    Ok(bound) -> bound
-    Error(reason) -> Refused(ToolResult(Error(reason)))
+    _ -> RefusedTool(refusal)
   }
 }
 
@@ -1396,22 +1433,27 @@ fn args_fit(argv: List(String), remaining: Int, bytes: Int) -> Bool {
   }
 }
 
-fn execute(config: Config, scratch_root: Option(String), attempt: Int, effect: BoundEffect) -> EffectResult {
+fn execute(
+  config: Config,
+  scratch_root: Option(String),
+  attempt: Int,
+  effect: BoundEffect,
+) -> #(EffectResult, Option(store.ToolDiagnostic)) {
   case effect {
     RunModel(account, prompt, action_role) ->
-      ModelResult(account, case config.provider {
+      #(ModelResult(account, case config.provider {
         Some(client) -> provider.complete(client, account, prompt, action_role)
         None -> Error(provider.Unknown("model provider is not configured"))
-      })
+      }), None)
     RunReadOnly(environment, argv) ->
-      ToolResult(Ok(sandbox.run(environment, "", sandbox.ReadOnly, argv)))
+      tool_execution(Ok(sandbox.run_observed(environment, "", sandbox.ReadOnly, argv)))
     RunCommand(environment, agent, class, argv) ->
-      ToolResult({
+      tool_execution({
         use dir <- result.try(scratch(config, scratch_root, agent))
-        Ok(sandbox.run(environment, dir, class, argv))
+        Ok(sandbox.run_observed(environment, dir, class, argv))
       })
     RunBuild(environment, agent, file) ->
-      ToolResult({
+      tool_execution({
         use dir <- result.try(scratch(config, scratch_root, agent))
         use output <- result.try(
           build_scratch.prepare(option.unwrap(scratch_root, config.state), agent)
@@ -1419,11 +1461,32 @@ fn execute(config: Config, scratch_root: Option(String), attempt: Int, effect: B
         )
         Ok(sandbox.build(environment, dir, output, file))
       })
-    RunFreeze(agent, file) -> FreezeResult(freeze(config, scratch_root, agent, attempt, file))
+    RunFreeze(agent, file) ->
+      #(FreezeResult(freeze(config, scratch_root, agent, attempt, file)), None)
     RunVerify(environment, grant, directory, digest) ->
-      VerifyResult(Ok(verify(config.state, environment, grant, directory, digest)))
-    RunDiscussion(work) -> DiscussionResult(github_ops.run(work))
-    Refused(effect) -> effect
+      #(VerifyResult(Ok(verify(config.state, environment, grant, directory, digest))), None)
+    RunDiscussion(work) -> #(DiscussionResult(github_ops.run(work)), None)
+    RefusedTool(reason) -> #(ToolResult(Error(reason)), Some(store.RuntimeRefused))
+    Refused(effect) -> #(effect, None)
+  }
+}
+
+fn tool_execution(observed: Result(#(sandbox.Outcome, Option(sandbox.ExecutorLimit)), String)) {
+  case observed {
+    Ok(#(outcome, limit)) ->
+      #(ToolResult(Ok(outcome)), option.map(limit, store.ExecutorLimited))
+    Error(reason) -> #(ToolResult(Error(reason)), None)
+  }
+}
+
+fn diagnostic_lane(effect: Effect, lane: String) -> Bool {
+  case effect, lane {
+    Command(sandbox.ReadOnly, _), "cheap"
+    | Command(sandbox.Cheap, _), "cheap"
+    | Command(sandbox.Diagnostic, _), "diagnostic"
+    | Command(sandbox.Solver, _), "solver"
+    | Command(sandbox.Build, _), "build" -> True
+    _, _ -> False
   }
 }
 
@@ -1680,11 +1743,12 @@ pub fn launch(turn: Turn, claim: store.Claim, effect: Effect) -> Turn {
 
 fn start_job(host: Host, claim: store.Claim, effect: Effect) -> Host {
   let #(host, bound) = bind(host, claim.agent, effect)
-  case factory.start_child(host.workers, work(host, claim.id, bound)) {
+  let work = work(host, claim.id, diagnostic_lane(effect, claim.agent.lane), bound)
+  case factory.start_child(host.workers, work) {
     Ok(started) -> {
       let _ = process.monitor(started.pid)
       process.send(started.data, Nil)
-      Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None)))
+      Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None, None)))
     }
     Error(_) -> {
       let _ = store.complete_observed(

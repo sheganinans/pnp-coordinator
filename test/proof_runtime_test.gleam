@@ -5,10 +5,12 @@ import gleam/string
 import gleeunit
 import proof_runtime/codex_auth
 import proof_runtime/console_facts
+import proof_runtime/journal
 import proof_runtime/loop
 import proof_runtime/model
 import proof_runtime/provider
 import proof_runtime/runtime
+import proof_runtime/sandbox
 import proof_runtime/store
 import sqlight
 
@@ -118,6 +120,155 @@ pub fn late_model_result_after_scope_resolution_cannot_emit_a_diagnostic_test() 
   let assert Error("attempt was not running") =
     loop.complete_effect(db, claim, None, observed, no_metrics())
   let assert [] = console_facts.events(db, cursor, 100)
+}
+
+pub fn native_tool_diagnostics_commit_only_the_bounded_code_test() {
+  list.each(
+    [
+      #("cheap", sandbox.ReadOnly, 2, 124, Some("deadline")),
+      #("diagnostic", sandbox.Diagnostic, 3, 125, Some("output_limit")),
+      #("solver", sandbox.Solver, 2, 124, Some("deadline")),
+      #("build", sandbox.Build, 3, 125, Some("output_limit")),
+      #("cheap", sandbox.Cheap, 0, 124, None),
+      #("cheap", sandbox.Cheap, 0, 125, None),
+      #("diagnostic", sandbox.Diagnostic, 1, 126, None),
+      #("solver", sandbox.Solver, 4, 130, None),
+    ],
+    fn(example) {
+      let #(lane, class, reason, status, expected) = example
+      let outcome = sandbox.Outcome(status, synthetic_tool_output, 1, 2)
+      let observed = runtime.ToolResult(Ok(outcome))
+      let diagnostic = case sandbox.executor_limit(class, reason) {
+        Some(limit) -> Some(store.ExecutorLimited(limit))
+        None -> None
+      }
+      check_tool_diagnostic(lane, observed, diagnostic, expected)
+    },
+  )
+  check_tool_diagnostic(
+    "build",
+    runtime.ToolResult(Error(synthetic_tool_output)),
+    Some(store.RuntimeRefused),
+    Some("runtime_refused"),
+  )
+}
+
+pub fn native_tool_diagnostics_exclude_verify_uncertain_and_cancelled_attempts_test() {
+  let assert None = sandbox.executor_limit(sandbox.Verify, 2)
+  let assert None = sandbox.executor_limit(sandbox.Verify, 3)
+  check_tool_diagnostic(
+    "verify",
+    runtime.VerifyResult(Ok(#("fixture-digest", "failed", sandbox.Outcome(2, synthetic_tool_output, 1, 2)))),
+    Some(store.RuntimeRefused),
+    None,
+  )
+
+  let db = grant_journal()
+  let claim = tool_claim(db, "uncertain", "cheap")
+  let cursor = console_facts.cursor(db)
+  let assert Ok(Nil) = journal.begin_event(db)
+  store.stage_tool_diagnostic(db, claim, store.RuntimeRefused)
+  let assert Ok(Nil) = store.complete(db, claim, store.Uncertain("fixture interruption"), no_metrics())
+  store.discard_tool_diagnostic(db, claim.id)
+  let assert Ok(Nil) = journal.commit_event(db)
+  let assert [] = tool_diagnostic_events(db, cursor)
+
+  let late = tool_claim(db, "cancelled", "build")
+  let assert Ok(Nil) = store.resolve(db, late.agent.scope, "fixture cancellation")
+  let cursor = console_facts.cursor(db)
+  let assert Ok(Nil) = journal.begin_event(db)
+  store.stage_tool_diagnostic(db, late, store.RuntimeRefused)
+  let assert Error("attempt was not running") =
+    loop.complete_effect(db, late, None, runtime.ToolResult(Error(synthetic_tool_output)), no_metrics())
+  store.discard_tool_diagnostic(db, late.id)
+  let assert Ok(Nil) = journal.commit_event(db)
+  let assert [] = console_facts.events(db, cursor, 100)
+}
+
+pub fn native_tool_diagnostics_follow_exact_attempt_and_policy_commit_test() {
+  let db = grant_journal()
+  let first = tool_claim(db, "original-tool", "cheap")
+  let other = tool_claim(db, "other-tool", "cheap")
+  let cursor = console_facts.cursor(db)
+  let result = runtime.ToolResult(Error(synthetic_tool_output))
+
+  let assert Ok(Nil) = journal.begin_event(db)
+  store.stage_tool_diagnostic(db, store.Claim(..first, agent: other.agent), store.RuntimeRefused)
+  let assert Ok(Nil) = loop.complete_effect(db, first, None, result, no_metrics())
+  let assert [] = tool_diagnostic_events(db, cursor)
+  let assert Ok(Nil) = journal.abort_event(db)
+
+  let assert Ok(Nil) = journal.begin_event(db)
+  store.stage_tool_diagnostic(db, first, store.RuntimeRefused)
+  let assert Ok(Nil) = loop.complete_effect(db, other, None, result, no_metrics())
+  let assert [] = tool_diagnostic_events(db, cursor)
+  let assert Ok(Nil) = loop.complete_effect(db, first, None, result, no_metrics())
+  let assert [_] = tool_diagnostic_events(db, cursor)
+  let assert Ok(Nil) = journal.abort_event(db)
+  let assert [] = console_facts.events(db, cursor, 100)
+
+  let assert Ok(Nil) = journal.begin_event(db)
+  store.stage_tool_diagnostic(db, first, store.RuntimeRefused)
+  // A successful policy step may return without completing the attempt.
+  store.discard_tool_diagnostic(db, first.id)
+  let assert Ok(Nil) = journal.commit_event(db)
+  let assert Ok(Nil) = loop.complete_effect(db, first, None, result, no_metrics())
+  let assert [] = tool_diagnostic_events(db, cursor)
+}
+
+const synthetic_tool_output = "sandbox: deadline exceeded / output limit / fixture private text"
+
+fn tool_claim(db: store.Db, scope: String, lane: String) -> store.Claim {
+  let assert Ok(agent) = store.start(
+    db, scope, store.Grant("PEqualNP.Test", "True", "Test.lean"), "fixture", bootstrap_pin,
+  )
+  let assert Ok(Nil) = store.act(db, agent, lane, "fixture")
+  let assert Ok(claim) = store.next(db, lane)
+  claim
+}
+
+fn tool_diagnostic_events(db, cursor) {
+  console_facts.events(db, cursor, 100)
+  |> list.filter(fn(event) { event.kind == "native_tool_diagnostic_v1" })
+}
+
+fn check_tool_diagnostic(lane, observed, diagnostic, expected) {
+  let db = grant_journal()
+  let claim = tool_claim(db, "tool-diagnostic", lane)
+  let cursor = console_facts.cursor(db)
+  let assert Ok(Nil) = journal.begin_event(db)
+  case diagnostic {
+    Some(code) -> store.stage_tool_diagnostic(db, claim, code)
+    None -> Nil
+  }
+  let assert Ok(Nil) = loop.complete_effect(db, claim, None, observed, no_metrics())
+  store.discard_tool_diagnostic(db, claim.id)
+  let assert Ok(Nil) = journal.commit_event(db)
+  case expected {
+    Some(code) -> {
+      let assert [event] = tool_diagnostic_events(db, cursor)
+      let assert [finished] = console_facts.events(db, cursor, 100)
+        |> list.filter(fn(row) { row.kind == "finished" })
+      let assert True = event.detail == code
+      let assert True = event.attempt == claim.id
+      let assert True = event.agent == claim.agent.id
+      let assert True = event.scope == claim.agent.scope
+      let assert True = event.at == finished.at
+      let assert Ok(attempt) = console_facts.attempt(db, claim.id)
+      let assert True =
+        string.contains(attempt, "\"ended\":" <> int.to_string(event.at) <> ",")
+      let assert True = event.seq == finished.seq + 1
+      let cursor = console_facts.cursor(db)
+      let assert Error("attempt was not running") =
+        loop.complete_effect(db, claim, None, observed, no_metrics())
+      let assert [] = console_facts.events(db, cursor, 100)
+      Nil
+    }
+    None -> {
+      let assert [] = tool_diagnostic_events(db, cursor)
+      Nil
+    }
+  }
 }
 
 fn diagnostic_claim() -> #(store.Db, store.Claim) {

@@ -11,6 +11,7 @@ import proof_runtime/journal
 import proof_runtime/model
 import proof_runtime/os
 import proof_runtime/proof_memory
+import proof_runtime/sandbox
 import sqlight
 
 pub type Db =
@@ -104,6 +105,10 @@ CREATE TABLE IF NOT EXISTS events(
   queue_ms INTEGER, run_ms INTEGER, peak_kib INTEGER, input_tokens INTEGER, output_tokens INTEGER);
 CREATE INDEX IF NOT EXISTS timeline ON events(scope,seq);
 CREATE INDEX IF NOT EXISTS attempt_events ON events(attempt,kind) WHERE attempt>0;
+CREATE TEMP TABLE IF NOT EXISTS runtime_tool_observations(
+  attempt INTEGER PRIMARY KEY, agent INTEGER NOT NULL, scope TEXT NOT NULL,
+  lane TEXT NOT NULL CHECK(lane IN ('cheap','diagnostic','solver','build')),
+  code TEXT NOT NULL CHECK(code IN ('deadline','output_limit','runtime_refused')));
 CREATE TABLE IF NOT EXISTS model_metrics(
   attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
   cached_input_tokens INTEGER, cache_write_tokens INTEGER, first_token_ms INTEGER);
@@ -1224,6 +1229,77 @@ fn model_diagnostic_code(diagnostic: ModelDiagnostic) -> String {
   }
 }
 
+pub type ToolDiagnostic {
+  ExecutorLimited(sandbox.ExecutorLimit)
+  RuntimeRefused
+}
+
+pub const tool_diagnostic_kind = "native_tool_diagnostic_v1"
+
+fn tool_diagnostic_code(diagnostic: ToolDiagnostic) -> String {
+  case diagnostic {
+    ExecutorLimited(sandbox.Deadline) -> "deadline"
+    ExecutorLimited(sandbox.OutputLimit) -> "output_limit"
+    RuntimeRefused -> "runtime_refused"
+  }
+}
+
+/// The host stages this only inside its policy-event savepoint. The
+/// connection-local observation is never a durable fact by itself.
+@internal
+pub fn stage_tool_diagnostic(db: Db, claim: Claim, diagnostic: ToolDiagnostic) -> Nil {
+  let a = claim.agent
+  execute(
+    db,
+    "INSERT INTO temp.runtime_tool_observations(attempt,agent,scope,lane,code)
+     SELECT t.id,a.id,a.scope,t.lane,? FROM attempts t
+     JOIN agents a ON a.id=t.agent JOIN scopes s ON s.id=a.scope
+     WHERE t.id=? AND a.id=? AND a.scope=? AND t.lane=?
+       AND t.lane IN ('cheap','diagnostic','solver','build')
+       AND t.phase='running' AND a.phase='running' AND a.lane=t.lane
+       AND s.phase='open'",
+    [
+      sqlight.text(tool_diagnostic_code(diagnostic)),
+      sqlight.int(claim.id),
+      sqlight.int(a.id),
+      sqlight.text(a.scope),
+      sqlight.text(a.lane),
+    ],
+  )
+}
+
+/// A policy that does not complete the exact tool reply must not leave an
+/// observation behind for a later dispatch or worker-down completion.
+@internal
+pub fn discard_tool_diagnostic(db: Db, attempt: Int) -> Nil {
+  execute(db, "DELETE FROM temp.runtime_tool_observations WHERE attempt=?", [
+    sqlight.int(attempt),
+  ])
+}
+
+fn take_tool_diagnostic(db: Db, claim: Claim, transition: Transition) -> Option(String) {
+  let a = claim.agent
+  case a.lane, transition {
+    "cheap", Reply(_) | "diagnostic", Reply(_) | "solver", Reply(_) | "build", Reply(_) ->
+      case query(
+        db,
+        "DELETE FROM temp.runtime_tool_observations
+         WHERE attempt=? AND agent=? AND scope=? AND lane=? RETURNING code",
+        [
+          sqlight.int(claim.id),
+          sqlight.int(a.id),
+          sqlight.text(a.scope),
+          sqlight.text(a.lane),
+        ],
+        row_text(),
+      ) {
+        [code] -> Some(code)
+        _ -> None
+      }
+    _, _ -> None
+  }
+}
+
 /// A request and the server's raw terminal echo, not billing attribution.
 pub type ServiceTier {
   ServiceTier(requested: String, readback: Option(String))
@@ -1363,15 +1439,21 @@ pub fn complete_observed(
   let a = claim.agent
   journal.transaction(db, fn() {
     use _ <- result.try(authorize_transition(db, claim, transition))
-    use _ <- result.try(finish_attempt(db, claim, os.millis()))
+    let now = os.millis()
+    use _ <- result.try(finish_attempt(db, claim, now))
     use detail <- result.try(apply_transition(db, a, claim.id, transition))
+    let tool_diagnostic = take_tool_diagnostic(db, claim, transition)
+    let finished_at = case tool_diagnostic {
+      Some(_) -> now
+      None -> os.millis()
+    }
     execute(
       db,
       "INSERT INTO events(scope,agent,at,kind,detail,attempt,run_ms,peak_kib,input_tokens,output_tokens) VALUES(?,?,?,'finished',?,?,?,?,?,?)",
       [
         sqlight.text(a.scope),
         sqlight.int(a.id),
-        sqlight.int(os.millis()),
+        sqlight.int(finished_at),
         sqlight.text(detail),
         sqlight.int(claim.id),
         metric(metrics.run_ms),
@@ -1418,6 +1500,10 @@ pub fn complete_observed(
       "model", Some(code) ->
         attempt_event(db, a, claim.id, os.millis(), model_diagnostic_kind, model_diagnostic_code(code))
       _, _ -> Nil
+    }
+    case tool_diagnostic {
+      Some(code) -> attempt_event(db, a, claim.id, finished_at, tool_diagnostic_kind, code)
+      None -> Nil
     }
     Ok(Nil)
   })
