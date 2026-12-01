@@ -30,6 +30,8 @@ STOP = set("""theorem lemma by fun forall exists let have show from in if then e
 COMMON = set("val card size length mem univ map filter true false eval getD".split())
 IDENT = re.compile(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*")
 NUMERAL = re.compile(r"(?<![\w.'#])\d+(?![\w.'])")
+_THEOREM_NAME = re.compile(rb"(?m)^theorem[ \t]+([^\s:({]+)(?=[\s:({])")
+_BY = re.compile(rb":=\s*by\b")
 
 
 def family_signature(text):
@@ -160,15 +162,17 @@ def terms(text):
 def _declaration(path, data):
     # Cache only the accepted declaration, never the grant or full proof body.
     name = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".").encode()
-    decl = re.search(rb"(?m)^theorem[ \t]+" + re.escape(name) + rb"(?=[\s:({])", data)
-    if not decl:
-        return None
-    tail = data[decl.end():]
-    end = re.search(rb":=\s*by\b", tail) or re.search(rb":=", tail)
-    if not end:
-        return None
-    signature = tail[:end.start()].strip().removeprefix(b":").decode("utf-8", errors="replace")
-    return 1 + data.count(b"\n", 0, decl.start()), signature
+    for decl in _THEOREM_NAME.finditer(data):
+        if decl[1] != name:
+            continue
+        start = decl.end()
+        by = _BY.search(data, start)
+        end = by.start() if by else data.find(b":=", start)
+        if end == -1:
+            return None
+        signature = data[start:end].strip().removeprefix(b":").decode("utf-8", errors="replace")
+        return 1 + data.count(b"\n", 0, decl.start()), signature
+    return None
 
 
 def _example(path, line, signature, posted):

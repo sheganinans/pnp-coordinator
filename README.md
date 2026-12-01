@@ -237,6 +237,7 @@ Core-only grants (`Mathlib`, `PEqualNP.Defs`, and their submodules) get sparse d
 
 `brief.py` caches accepted declarations by path and blob and ranks the entire pinned corpus. The cache contains no grants or proof bodies; a cold or unavailable cache produces the same ranking from local Git without the Frontier archive.
 Pinned blob availability is checked locally in bounded Git request groups, including on warm cache hits; only misses read proof bodies.
+Cold extraction matches the exact theorem name with shared patterns and slices only the declaration, not the rest of the proof body.
 
 ### Upstream stops
 

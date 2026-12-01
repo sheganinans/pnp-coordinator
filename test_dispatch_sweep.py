@@ -654,6 +654,7 @@ class PreparedWorkspace(unittest.TestCase):
             name = f'L_fixture_{i:02}'
             proof = '--' + 'x' * 1_000_000 + '\n' if i == 0 else ''
             (parent / f'{name}.lean').write_text(
+                f'theorem PEqualNP.Outside.{name}_helper : True := by trivial\n'
                 f'theorem PEqualNP.Outside.{name} : {i} = {i} := by\n{proof}  rfl\n')
         old = self.commit_example('2 = 2')
         new = self.commit_example('3 = 3')
@@ -664,6 +665,7 @@ class PreparedWorkspace(unittest.TestCase):
         self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
         self.assertEqual(len(expected[2]), 41)
         self.assertTrue(expected[2][-1].same_text)
+        self.assertTrue(all(example.line == 2 for example in expected[2] if 'L_fixture_' in example.path))
         with patch.object(brief, '_declaration', side_effect=AssertionError('warm cache reread a proof body')):
             self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
         oid = expected[3][self.example]
