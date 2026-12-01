@@ -371,6 +371,15 @@ Use the running worker launcher and its bound state for persistent reports; resu
 
 If Omp marks notification delivery **stopped**, restore it immediately: preserve the last handled event, stop only the affected session reader, and start its replacement from this table. Do not restart any producer, clear a fence, or wait for the operator just to reattach. For journal catch-up use `journal --since '@SECONDS.MICROSECONDS' --once` with the timestamp printed on the last handled event; reconcile the inclusive boundary before following from the same point. For native catch-up use `native "$STATE" "$STOP_DIR" --once`, then reconcile any missed exact publication or release against the journal. `proc://JOB/streams` retains reader output after live notices stop. Read durable pending PR/policy/Discussion records on resume; a silent follower does not prove there are no pending items.
 
+### Proof turnover attribution
+
+Run `python3 tools/proof-turnover.py --desk-state "$STATE" --registry "$HANDOFF_ROOT" --since 168`
+for a read-only cohort of native takes acknowledged over the last seven days.
+It separates worker finish, release reservation, and desk reply clocks. A `410`
+before or after the latest directly acknowledged expiry is a receipt observation,
+not evidence of when or why the lease ended. Missing receipts yield no duration.
+Use this report to investigate slow closeouts, not to set a lease-age cutoff.
+
 ### Isolated verification
 
 Run `python3 tools/rehearse-intake.py` against a built shipment for the real managed registry, isolated TLS desk, process restart, capacity, pacing and STOP. Run `python3 tools/rehearse-publication.py` after `gleam test` for local smart-HTTP Git and fixture REST publication. That rehearsal uses fixture guard and beat results, not a kernel check or an upstream PR.
