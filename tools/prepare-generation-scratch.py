@@ -274,14 +274,12 @@ def prepare_leaf(parent_fd: int, leaf: str, binding: bytes, uid: int, gid: int, 
     return status
 
 
-def _remote(args, identity):
-    leaf = MOUNT + "/" + args.generation
-    try:
-        owner = pwd.getpwnam("ace")
-    except KeyError:
-        raise Refused("missing runtime account named ace") from None
-    if owner.pw_uid == 0:
-        raise Refused("expected a non-root runtime account named ace")
+@contextmanager
+def verified_scratch_mount(generation):
+    """Pin the approved mounted filesystem and its backing image while a leaf is prepared."""
+    if not NAME.fullmatch(generation):
+        raise Refused("expected a bounded single-component generation name")
+    leaf = MOUNT + "/" + generation
     with (_directory(DATA) as data_fd,
           _directory(os.path.basename(MOUNT), parent_fd=data_fd) as mount_fd):
         fcntl.flock(mount_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -297,6 +295,19 @@ def _remote(args, identity):
         mount_id = _verified_mount_id(raw, device, MOUNT, leaf)
         if _fd_mount_id(mount_fd) != mount_id:
             raise Refused("opened scratch directory is not the approved mount")
+        yield data_fd, mount_fd, data_mount_id, mount_id, mount_info, device, image
+
+
+def _remote(args, identity):
+    leaf = MOUNT + "/" + args.generation
+    try:
+        owner = pwd.getpwnam("ace")
+    except KeyError:
+        raise Refused("missing runtime account named ace") from None
+    if owner.pw_uid == 0:
+        raise Refused("expected a non-root runtime account named ace")
+    with verified_scratch_mount(args.generation) as opened:
+        data_fd, mount_fd, data_mount_id, mount_id, mount_info, device, image = opened
         with _directory(os.path.basename(STAGE), parent_fd=data_fd, mount_id=data_mount_id) as stage_fd:
             with (_directory(args.cwd[len(STAGE) + 1:], parent_fd=stage_fd, mount_id=data_mount_id) as cwd_fd,
                   _directory(args.state[len(STAGE) + 1:], parent_fd=stage_fd, mount_id=data_mount_id) as state_fd):

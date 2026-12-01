@@ -340,7 +340,17 @@ The five slots belong to the sole desk owner, not to individual worker generatio
 | Worker ABI, startup configuration, host capabilities, or policy meant only for fresh grants | [Spill to a new managed generation](#spill-new-intake-into-a-new-version). Never load a BEAM from `main` solely because it is current in Git. |
 | Capacity, lease servicing, intake pacing, STOP, or proof publication | Update the [native desk owner](#native-ordinary-desk-owner) under its separate single-owner rollout. A worker reload or spillover does not change these contracts. |
 
-For a new EC2 generation, Proof Ops stages the reviewed boot file and identifies the exact generation, unit, working directory, and state path. From the **host owner's machine**, prepare its scratch with the existing host-key-pinned root SSH alias:
+For a new EC2 generation, Proof Ops stages the reviewed boot file, picks a fresh generation name, and provisions the matching scratch leaf as `ace`:
+
+```sh
+sudo -n -- /usr/local/libexec/pnp-prepare-generation-scratch "$GENERATION"
+```
+
+The helper checks the approved loop mount and whole backing image, then creates only an `ace:ace` mode-`0700` direct child. It refuses existing names (including symlinks), invalid names, and the wrong filesystem. The JSON receipt identifies the new inode; it does not authorize or identify the boot. Proof Ops checks the staged boot digest, unit, working directory, state path, and the fresh leaf before launch. If the name is in use, verify the staged release's prior evidence or choose a new generation; do not repurpose the leaf.
+
+The host owner installs the reviewed `tools/provision-generation-scratch.py` and `tools/prepare-generation-scratch.py` at the command and private policy paths, pins the interpreter, and imports `tools/pnp-generation-scratch.nix` into the host's NixOS configuration. The module grants `ace` passwordless access to this exact command, not an interpreter or shell. Keep those owner artifacts outside worker sandboxes. To revoke delegation, remove the NixOS module import and regenerate the live sudoers policy; do not touch generation leaves.
+
+If the host owner intentionally provisions a generation instead, the existing host-key-pinned root SSH path can bind scratch to the exact reviewed boot and unit:
 
 ```sh
 python3 tools/prepare-generation-scratch.py \
@@ -351,7 +361,7 @@ python3 tools/prepare-generation-scratch.py \
 
 The command uses `pnp-ec2-admin` only to provision one fresh `ace:ace` mode-`0700` direct child of the approved scratch mount. The leaf name must equal the generation. It checks the reviewed boot bytes and the actual loop backing image, then returns a JSON receipt bound to the exact launch inputs. `--check` runs the same preflight without creating anything. Exact retries verify the root-only binding without writing, even after the worker has used the directory. An unbound existing leaf, interrupted preparation, different launch binding, symlink, or wrong mount is a refusal, not a repair. Existing manually provisioned roots stay valid for their current generations; this command never adopts them.
 
-Use the receipt to check the staged boot digest, unit, working directory, and state before launch. Provisioning never installs or starts a service, enables boot, enrolls a generation, or moves intake. Keep the owner SSH identity out of the EC2 worker, desk owner, and proof sandboxes.
+Use an owner-prepared receipt to check the staged boot digest, unit, working directory, and state before launch; neither provisioning path installs or starts services, enables boot, enrolls a generation, or moves intake. Keep the owner SSH identity out of the EC2 worker, desk owner, and proof sandboxes.
 
 For a worker-only spillover:
 
