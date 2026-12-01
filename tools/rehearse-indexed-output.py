@@ -321,6 +321,16 @@ for ((n=1; n<={LINES}; n++)); do printf 'row-%04d:%s\\n' "$n" '{FILL}'; done
         assert 'independent-scope' in exit_zero(reply)
         assert len(result_rows(db)) == len(before) + 1
         assert all(file.read_bytes() == content for file, content in fixtures.items())
+        _, reply = act(other, {'action': 'search', 'arg': ': True := trivial'})
+        hit = exit_zero(reply)
+        assert '/proof/Fixture.lean:1:example : True := trivial' in hit, hit
+        _, reply = act(other, {'action': 'search', 'arg': 'not a fixture literal'})
+        assert re.match(r'Exit 1 after [0-9]+ ms:\n', reply), reply
+        assert not list(db.execute(
+            "SELECT 1 FROM events e JOIN attempts a ON a.id=e.attempt "
+            "WHERE e.kind='native_tool_diagnostic_v1' AND a.agent=? "
+            "AND a.id=(SELECT max(id) FROM attempts WHERE agent=?)", (other, other)))
+        print('PASS: original literal search preserves exact hit and ordinary miss status.')
         print('PASS: scope storage exhausted; no-spool command finishes and another scope retains output.')
 
     print(f'PASS: ABI16 attempt {attempt[0]} retained {observed} bytes as {result_id}; '
