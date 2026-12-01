@@ -221,7 +221,8 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
                 emit('tool-diagnostic-health', 'diagnostic evidence incomplete')
             tool_incomplete = incomplete
             for code in codes:
-                emit('tool-diagnostic', code)
+                category = 'checker-fault' if code == provider_error_alerts.CHECKER_CODE else 'tool-diagnostic'
+                emit(category, code)
         if once:
             return 0 if (healthy and not stop_fault and slow_health is not True
                          and not provider_incomplete and not tool_incomplete) else 1
@@ -252,7 +253,7 @@ def main():
     native.add_argument('--evidence-state', type=Path, help='private reviewed proof evidence queue (watch only)')
     native.add_argument('--provider-errors', action='store_true', help='read committed Worker diagnostic codes')
     native.add_argument('--tool-diagnostics', action='store_true',
-                        help='read committed native tool diagnostic codes')
+                        help='read committed native tool diagnostics and Verify checker faults')
     native.add_argument('--once', action='store_true')
     pending = commands.add_parser('tool-pending', help='list one page of redacted unhandled tool alerts')
     pending.add_argument('alert_state', type=Path)

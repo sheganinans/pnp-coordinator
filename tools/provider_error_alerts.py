@@ -22,15 +22,16 @@ CODES = (
 )
 TOOL_KIND = 'native_tool_diagnostic_v1'
 TOOL_CODES = ('deadline', 'output_limit', 'runtime_refused')
+CHECKER_CODE = 'checker_infrastructure_fault'
 PAGE_SIZE = 64
 ALERTS_PER_SCOPE = 2
 PENDING_PAGE = 24
 TOOL_ID = re.compile(r'[a-f0-9]{64}\Z')
 
 
-def _page_query(codes, lane_predicate, end_predicate=''):
+def _page_query(codes, lane_predicate, end_predicate='', checker_branch=''):
     return f'''
-    SELECT e.seq, CASE WHEN e.kind COLLATE BINARY = ?
+    SELECT e.seq, CASE {checker_branch} WHEN e.kind COLLATE BINARY = ?
                   AND e.detail COLLATE BINARY IN ({','.join('?' for _ in codes)})
                   AND e.attempt>0 AND {lane_predicate} AND a.scope=e.scope
                   THEN CASE WHEN t.phase='running' THEN 0
@@ -48,7 +49,13 @@ def _page_query(codes, lane_predicate, end_predicate=''):
 PAGE = _page_query(CODES, "t.lane='model'")
 TOOL_PAGE = _page_query(
     TOOL_CODES, "t.lane COLLATE BINARY IN ('cheap','diagnostic','solver','build')",
-    "AND typeof(e.at)='integer' AND e.at=t.ended")
+    "AND typeof(e.at)='integer' AND e.at=t.ended",
+    # complete_observed writes the Verify verdict on the attempt-keyed finish.
+    # Its event time is sampled separately from the attempt end time.
+    f"""WHEN e.kind COLLATE BINARY='finished' AND e.detail COLLATE BINARY='infrastructure_fault'
+             AND e.attempt>0 AND a.scope=e.scope AND t.lane COLLATE BINARY='verify'
+             AND t.phase COLLATE BINARY='finished' AND typeof(t.ended)='integer' AND t.ended>0
+        THEN '{CHECKER_CODE}'""")
 
 
 def _open_receipt(db, scope, gap, route):
@@ -103,8 +110,8 @@ def _page(db, registry, router, scope, gap, take, route, tools):
             # If such a row is visible, leave it unconsumed rather than assuming a finish.
             if code == 0:
                 break
-            if code in allowed:
-                bit = (1 << allowed.index(code)) if tools else 0
+            if code in allowed or (tools and code == CHECKER_CODE):
+                bit = (1 << TOOL_CODES.index(code)) if tools and code in TOOL_CODES else 0
                 if not (seen & bit):
                     if len(codes) >= ALERTS_PER_SCOPE:
                         break  # Leave the next diagnostic for the following scan.
@@ -129,7 +136,8 @@ def pending_tools(state):
         rows = db.execute(
             'SELECT id, code FROM tool_diagnostic_pending ORDER BY rowid LIMIT ?', (PENDING_PAGE,),
         ).fetchall()
-        if any(not TOOL_ID.fullmatch(event_id) or code not in TOOL_CODES for event_id, code in rows):
+        if any(not TOOL_ID.fullmatch(event_id) or code not in (*TOOL_CODES, CHECKER_CODE)
+               for event_id, code in rows):
             raise ValueError('invalid pending tool diagnostic')
         return [{'id': event_id, 'code': code} for event_id, code in rows]
 

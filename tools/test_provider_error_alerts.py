@@ -19,6 +19,8 @@ KIND = 'native_provider_diagnostic_v1'
 PREFIX = 'ops alert provider-error '
 TOOL_KIND = 'native_tool_diagnostic_v1'
 TOOL_PREFIX = 'ops alert tool-diagnostic '
+CHECKER_CODE = 'checker_infrastructure_fault'
+CHECKER_PREFIX = 'ops alert checker-fault '
 LEASE = 'synthetic-provider-fixture-grant'
 GAP = 'L-provider-fixture'
 AGENT = 82739
@@ -136,7 +138,7 @@ class ProviderErrorAlerts(TestCase):
         else:
             # A fail-closed check may surface its own unhealthy status, but never a traceback/usage error.
             self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
-        lines = [line for line in result.stdout.splitlines() if line.startswith((PREFIX, TOOL_PREFIX))]
+        lines = [line for line in result.stdout.splitlines() if line.startswith((PREFIX, TOOL_PREFIX, CHECKER_PREFIX))]
         for line in lines:
             for private in (LEASE, GAP, self.scope, str(AGENT), str(ATTEMPT),
                             PROMPT, FINGERPRINT, GENERATION_ID, ROUTER_ID, str(self.generation)):
@@ -305,6 +307,94 @@ class ProviderErrorAlerts(TestCase):
             self.finish_attempt(db, 'output_limit', running, AGENT, self.scope, TOOL_KIND)
             self.assertEqual(self.watch(tool_opt_in=True), [])
         self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'output_limit'])
+
+    def test_checker_fault_requires_exact_finished_verify_result(self):
+        ended = self.now - 2_000
+        other = AGENT + 1
+        other_scope = self.admit('other-checker-grant', 'L-other-checker', 2, other)
+        fault = 'infrastructure_fault'
+        for i, (lane, phase, end, detail) in enumerate((
+            ('verify', 'finished', ended, 'rejected'),
+            ('build', 'finished', ended, fault),
+            ('Verify', 'finished', ended, fault),
+            ('verify', 'running', None, fault),
+            ('verify', 'finished', 0, fault),
+            ('verify', 'finished', ended, 'INFRASTRUCTURE_FAULT'),
+            ('verify', 'finished', ended, fault + ' ' + PROMPT),
+            ('verify', 'finished', ended, fault),
+        )):
+            attempt, agent = ATTEMPT + i, other if i == 7 else AGENT
+            sql(self.runtime, 'INSERT INTO attempts VALUES (?,?,?,?,?,?)',
+                attempt, agent, lane, ended - 1, phase, end)
+            self.event(ended + 1, 'finished', detail, attempt)
+        valid = ATTEMPT + 8
+        self.start_attempt(valid, lane='verify')
+        sql(self.runtime, "UPDATE attempts SET phase='finished',ended=? WHERE id=?", ended, valid)
+        self.event(ended, 'candidate_infrastructure_fault', 'd' * 64, attempt=0)
+        self.event(ended, 'finished', fault, attempt=0)
+        self.event(ended, 'FINISHED', fault, attempt=valid)
+        self.event(ended, TOOL_KIND, CHECKER_CODE, attempt=valid)
+        self.event(ended, 'finished', fault, attempt=valid, scope=other_scope)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        self.assertEqual(self.pending_command('tool-pending'), [])
+        # The producer samples the finish event timestamp separately from ended.
+        self.event(ended + 1, 'finished', fault, attempt=valid)
+        self.assertEqual(self.watch(), [])
+        self.assertEqual(self.watch(tool_opt_in=True), [CHECKER_PREFIX + CHECKER_CODE])
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+
+    def test_checker_fault_repeats_with_distinct_ids_and_survives_lost_stdout(self):
+        self.commit_attempt('deadline', lane='cheap', kind=TOOL_KIND)
+        self.assertEqual(self.watch(tool_opt_in=True), [TOOL_PREFIX + 'deadline'])
+        for attempt in range(ATTEMPT + 1, ATTEMPT + 4):
+            self.start_attempt(attempt, lane='verify')
+            ended = self.now - 2_000
+            sql(self.runtime, "UPDATE attempts SET phase='finished',ended=? WHERE id=?", ended, attempt)
+            self.event(ended, 'finished', 'infrastructure_fault', attempt=attempt)
+        # Discard the first scan's stdout-equivalent list; pending was committed.
+        self.assertEqual(scan_tools(self.owner, self.registry, self.state, self.now, lambda: True),
+                         ([CHECKER_CODE] * 2, False))
+        self.assertEqual(self.watch(tool_opt_in=True), [CHECKER_PREFIX + CHECKER_CODE])
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute('SELECT seen FROM tool_diagnostic_cursor').fetchall(), [(1,)])
+        (self.stop / 'STOP').touch()
+        sql(self.owner, 'UPDATE intake_leases SET terminal=1 WHERE lease=?', LEASE)
+        rows = self.pending_command('tool-pending')
+        self.assertEqual([row['code'] for row in rows], ['deadline', *([CHECKER_CODE] * 3)])
+        self.assertEqual(len({row['id'] for row in rows}), 4)
+        for row in rows:
+            self.assertEqual(set(row), {'id', 'code'})
+            self.assertRegex(row['id'], r'^[a-f0-9]{64}$')
+        self.assertEqual(self.pending_command('tool-ack', rows[2]['id']), {'removed': 1})
+        self.assertEqual(self.pending_command('tool-pending'), [*rows[:2], rows[3]])
+
+    def test_checker_fault_does_not_rewind_existing_tool_cursor(self):
+        self.start_attempt(lane='verify')
+        ended = self.now - 2_000
+        sql(self.runtime, "UPDATE attempts SET phase='finished',ended=? WHERE id=?", ended, ATTEMPT)
+        # Seed an existing cursor as written by the previous tool-only reader.
+        # Start with its real binding from the initial scan at seq 1.
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        sql(self.runtime, "INSERT INTO events VALUES (1352,?,?,?,'finished','infrastructure_fault',?)",
+            self.scope, AGENT, ended, ATTEMPT)
+        anchor = sha256(json.dumps((1352, AGENT, ended, ATTEMPT)).encode()).hexdigest()
+        sql(self.state, 'UPDATE tool_diagnostic_cursor SET seq=1352,anchor=?', anchor)
+        self.assertEqual(self.watch(tool_opt_in=True), [])
+        self.assertEqual(self.pending_command('tool-pending'), [])
+
+    def test_tool_alert_state_rejects_source_aliases(self):
+        for source in (self.owner, self.registry, self.runtime):
+            with self.subTest(source=source.name):
+                self.state.symlink_to(source)
+                with self.assertRaisesRegex(ValueError, 'alert state is a source database'):
+                    scan_tools(self.owner, self.registry, self.state, self.now, lambda: True)
+                for args in (('tool-pending',), ('tool-ack', 'a' * 64)):
+                    result = subprocess.run([sys.executable, str(WATCHER), args[0], str(self.state), *args[1:]],
+                                            text=True, capture_output=True, timeout=8)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('attachment failed', result.stdout)
+                self.state.unlink()
 
     def test_tool_scan_honors_stop_and_does_not_advance_provider_cursor(self):
         self.commit_attempt()
