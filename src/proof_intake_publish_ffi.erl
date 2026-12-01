@@ -269,7 +269,7 @@ prepare(Temp, Source, Guard, Owner, Gap, Pin, Lease, Name, Digest, Bytes, Assign
             {ok, _} ?= git(Control, Worktree, Environment, ["read-tree", Pin]),
             Assigned = <<"lean/PEqualNP/Outside/", Name/binary>>,
             {ok, <<>>} ?= git(Control, Worktree, Environment, ["ls-files", "--", Assigned]),
-            {ok, _} ?= git(Control, Worktree, Environment, ["checkout-index", "-a"]),
+            ok ?= checkout_guards(Control, Worktree, Environment),
             {ok, Dir} ?= make_parents(Worktree, [<<"lean">>, <<"PEqualNP">>, <<"Outside">>]),
             Staged = filename:join(Dir, Name),
             ok ?= file:write_file(Staged, Bytes, [raw, binary, exclusive]),
@@ -295,6 +295,7 @@ prepare(Temp, Source, Guard, Owner, Gap, Pin, Lease, Name, Digest, Bytes, Assign
             {ok, {Control, Repository, Environment, Commit}, Commit, Blob}
         else
             {error, {guard, Mode}} -> {error, <<"pinned upstream ", Mode/binary, " guard was not confirmed">>};
+            {error, {guard_checkout, Reason}} -> {error, Reason};
             _ -> stage_error()
         end
     catch
@@ -302,6 +303,24 @@ prepare(Temp, Source, Guard, Owner, Gap, Pin, Lease, Name, Digest, Bytes, Assign
     end.
 
 stage_error() -> {error, <<"cannot prepare an exact single-file commit from the pinned proof repository">>}.
+
+checkout_guards({Git, Timeout}, Dir, Env) ->
+    % Guards still see the entire immutable pinned tree. Only this local
+    % materialization gets a longer wall budget; no remote effect is reserved.
+    Args = git_args(["checkout-index", "-a"]),
+    case command_result(Timeout, Git, Dir, Env, Args, 60) of
+        {ok, _} -> ok;
+        {error, Cause} ->
+            Detail = case Cause of
+                {exit, 124} -> <<"deadline exceeded">>;
+                {exit, 137} -> <<"command killed">>;
+                {exit, Status} -> <<"command failed (exit ", (integer_to_binary(Status))/binary, ")">>;
+                collector_deadline -> <<"completion not observed before collector deadline">>;
+                output_limit -> <<"command output exceeded the capture limit">>;
+                port_error -> <<"command port could not be opened or monitored">>
+            end,
+            {error, {guard_checkout, <<"pinned guard tree checkout-index -a: ", Detail/binary>>}}
+    end.
 
 init_git(Control, Dir) ->
     git(Control, Dir, #{}, ["init", "--quiet", "--object-format=sha1", "--template=", "."]).
@@ -429,11 +448,18 @@ git_config([{Key, Value} | Rest], Number, Acc) ->
 
 git(Control, Dir, Env, Args) -> git(Control, Dir, Env, Args, 15).
 git({Git, Timeout}, Dir, Env, Args, Seconds) ->
-    command(Timeout, Git, Dir, Env,
-            ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "protocol.file.allow=never" | Args],
-            Seconds).
+    command(Timeout, Git, Dir, Env, git_args(Args), Seconds).
+
+git_args(Args) ->
+    ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "protocol.file.allow=never" | Args].
 
 command(Timeout, Program, Dir, Env, Args, Seconds) ->
+    case command_result(Timeout, Program, Dir, Env, Args, Seconds) of
+        {ok, _} = Ok -> Ok;
+        {error, _} -> error
+    end.
+
+command_result(Timeout, Program, Dir, Env, Args, Seconds) ->
     try
         % Do not inherit shell, credential, proxy, trace, or Git configuration
         % variables. The explicit Git authorization header exists only in the
@@ -451,7 +477,7 @@ command(Timeout, Program, Dir, Env, Args, Seconds) ->
         try collect(Port, erlang:monotonic_time(millisecond) + (Seconds + 3) * 1000, 0, [], false, false)
         after catch port_close(Port) end
     catch
-        _:_ -> error
+        _:_ -> {error, port_error}
     end.
 
 executable_path() ->
@@ -466,9 +492,9 @@ collect(Port, Deadline, Size, Chunks, End, Exited) ->
     receive
         {Port, {data, Bytes}} when Size + byte_size(Bytes) =< ?MAX_COMMAND ->
             collect(Port, Deadline, Size + byte_size(Bytes), [Bytes | Chunks], End, Exited);
-        {Port, {data, _}} -> error;
+        {Port, {data, _}} -> {error, output_limit};
         {Port, eof} -> collect(Port, Deadline, Size, Chunks, true, Exited);
         {Port, {exit_status, 0}} -> collect(Port, Deadline, Size, Chunks, End, true);
-        {Port, {exit_status, _}} -> error
-    after max(0, Deadline - erlang:monotonic_time(millisecond)) -> error
+        {Port, {exit_status, Status}} -> {error, {exit, Status}}
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) -> {error, collector_deadline}
     end.

@@ -13,6 +13,8 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -143,7 +145,7 @@ def call(args, env, data=None, timeout=20):
     return result.stdout
 
 
-def rehearse(root, paths):
+def rehearse(root, paths, checkout_budget):
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "LC_ALL": "C",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
@@ -419,6 +421,28 @@ if mode == "imports" and Path({str(reject)!r}).exists():
                         "FIX_LEASE": LEASE, "FIX_GAP": GAP, "FIX_PATH": str(frozen),
                         "FIX_EVENTS": str(events), "ERL_CRASH_DUMP": str(root / "erl-crash.dump"),
                         "FIX_ASSIGNMENT": json.dumps(ASSIGNMENT | {"not-guard-input": "redact me"})}
+    if checkout_budget:
+        # Fault injection only for checkout-index. The slow positive still
+        # executes real Git under the real requested GNU timeout.
+        timeout_bin = shlex.quote(shutil.which("timeout"))
+        bash_bin = shutil.which("bash")
+        assert bash_bin and "\n" not in bash_bin and " " not in bash_bin
+        mode = root / "checkout-mode"
+        wrapper = root / "timeout"
+        wrapper.write_text(f"""#!{bash_bin}
+set -eu
+if [[ "${{@: -2}}" == "checkout-index -a" ]]; then
+    [[ "$1 $2" == "--kill-after=2s 60s" ]] || exit 79
+    case "$(cat {shlex.quote(str(mode))})" in
+        slow) exec {timeout_bin} "$1" "$2" {shlex.quote(bash_bin)} -c 'sleep 19; exec "$@"' bash "${{@:3}}" ;;
+        deadline) exec {timeout_bin} "$1" 0.1s sleep 2 ;;
+        fail) echo private-stderr-sentinel >&2; exit 78 ;;
+    esac
+fi
+exec {timeout_bin} "$@"
+""")
+        wrapper.chmod(0o700)
+        runner_env["PATH"] = f"{root}:{runner_env['PATH']}"
 
     def run(action="poll", sha=digest, exact_pin=pin, **repair_env):
         observed = call(["erl", "+S", "2:2", "+SDio", "1", "+SDcpu", "1", "-noshell",
@@ -439,6 +463,19 @@ if mode == "imports" and Path({str(reject)!r}).exists():
         expect("pinned proof repository", "preflight", exact_pin="3" * 40)
         expect("checked SHA-256", sha="0" * 64)
         assert recorded() == [] and row() is None and not counts
+        if checkout_budget:
+            mode.write_text("fail")
+            assert run() == "ERROR pinned guard tree checkout-index -a: command failed (exit 78)"
+            mode.write_text("deadline")
+            assert run() == "ERROR pinned guard tree checkout-index -a: deadline exceeded"
+            assert recorded() == [] and row() is None and not counts
+            mode.write_text("slow")
+            expect("fork write is unresolved")
+            assert recorded() == ["gap", "imports", "closure", "write-gate", "write-gate"], recorded()
+            assert row()[0] == "push" and counts == {"push": 1}
+            print("PASS: >18s pinned full-tree checkout, exact guards and single push; "
+                  "deadline and nonzero have distinct redacted no-effect results")
+            return
         reject.touch()
         expect("imports guard")
         assert recorded() == ["gap", "imports"] and row() is None and not counts
@@ -562,6 +599,7 @@ if mode == "imports" and Path({str(reject)!r}).exists():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--beam-root", type=Path, default=ROOT / "build/dev/erlang")
+    parser.add_argument("--checkout-budget", action="store_true")
     args = parser.parse_args()
     paths = sorted(path.resolve() for path in args.beam_root.rglob("ebin") if path.is_dir())
     if not any((path / "proof_runtime@intake_publish.beam").exists() for path in paths):
@@ -570,7 +608,7 @@ def main():
     scratch = ROOT / ".workdir"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="publication-fixture-") as fixture:
-        rehearse(Path(fixture), paths)
+        rehearse(Path(fixture), paths, args.checkout_budget)
 
 
 if __name__ == "__main__":
