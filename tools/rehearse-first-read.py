@@ -30,6 +30,83 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 OBSERVATION = 'Replay exhausted exactly fixture inputs 0 through 7.'
+DELEGATION_CASE = 'delegation-fixture'
+PREMISE = 'Check only whether width one has a witness in fixtures 0 through 7.'
+REPORT = 'No width-one witness in inputs 0 through 7; no claim beyond that bound.'
+FINISH = {'action': 'finish', 'arg': 'missing_lemma'}
+
+
+def envelope(action):
+    return json.dumps({'command': action}, separators=(',', ':'))
+
+
+FINISH_BODY = envelope(FINISH)
+# Use a plausible finish wherever possible: accepting a prefix, duplicate key,
+# flat legacy body, or terminal before stream EOF could otherwise close a lead.
+FAULTS = {
+    'duplicate-terminal-fixture': (FINISH_BODY, 'post_terminal_output', 'uncertain'),
+    'flat-action-fixture': (json.dumps(FINISH), 'action_structure_rejected', 'waiting'),
+    'duplicate-key-fixture': (
+        '{"command":{"action":"await","action":"finish","arg":"missing_lemma"}}',
+        'malformed_action', 'waiting'),
+    'malformed-fixture': (
+        FINISH_BODY + ' fixture-private-tail-must-not-be-diagnostic',
+        'malformed_action', 'waiting'),
+    'truncated-action-fixture': (FINISH_BODY[:-1], 'malformed_action', 'waiting'),
+    'structural-fixture': (
+        envelope(FINISH | {'arg': 1}), 'action_structure_rejected', 'waiting'),
+    'wrong-role-fixture': (
+        envelope({'action': 'report', 'arg': 'missing_lemma'}), 'action_role_rejected', 'waiting'),
+    'unknown-action-fixture': (
+        envelope(FINISH | {'action': 'finish_typo'}), 'action_rejected', 'waiting'),
+}
+
+
+def assert_action_format(request, lead):
+    fmt = request['text']['format']
+    assert fmt['type'] == 'json_schema' and fmt['strict'] is True
+    assert fmt['name'] == ('pnp_proof_lead_v1' if lead else 'pnp_proof_specialist_v1')
+    root = fmt['schema']
+    assert root['type'] == 'object' and root['additionalProperties'] is False
+    assert root['required'] == ['command'] and set(root['properties']) == {'command'}
+
+    core = {name: {'arg'} for name in ('search', 'read', 'shell', 'lean', 'build', 'spawn')}
+    core |= {'write': {'arg', 'text'}, 'send': {'target', 'text'}, 'solve': {'argv'}, 'await': set()}
+    core |= ({'submit': {'arg'}, 'finish': {'arg'},
+              'checkpoint': {'route', 'observation', 'next_check'}}
+             if lead else {'report': {'arg'}})
+    actual = {}
+    for branch in root['properties']['command']['anyOf']:
+        assert branch['type'] == 'object' and branch['additionalProperties'] is False
+        props = branch['properties']
+        assert sorted(branch['required']) == sorted(props)
+        assert props['action']['type'] == 'string'
+        name, = props['action']['enum']
+        assert name not in actual
+        actual[name] = set(props) - {'action'}
+        for field in actual[name] - {'target', 'argv'}:
+            assert props[field]['type'] == 'string', (name, field)
+        if name == 'solve':
+            assert props['argv']['type'] == 'array' and props['argv']['items']['type'] == 'string'
+        elif name == 'send':
+            assert {choice['type'] for choice in props['target']['anyOf']} == {'integer', 'string'}
+        elif name == 'finish':
+            assert set(props['arg']['enum']) == {
+                'hypothesis_too_weak', 'missing_lemma', 'statement_seems_false',
+                'does_not_elaborate', 'out_of_time', 'other',
+            }
+    assert actual == core, (actual, core)
+
+    # Complete assistant actions from durable flat history must be rewrapped
+    # for the model, not left with a different shape from new outputs.
+    history = []
+    for item in request['input']:
+        if item['role'] == 'assistant':
+            for part in item['content']:
+                wrapped = json.loads(part['text'])
+                assert set(wrapped) == {'command'} and 'action' in wrapped['command'], wrapped
+                history.append(wrapped['command'])
+    return history
 
 
 def fixture_jwt():
@@ -109,25 +186,41 @@ def native_provider(top):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             tier = request['service_tier']
             assert self.headers['X-Codex-Routing-Hint'] == 'model=gpt-6.2-sol;tier=' + tier
+            developer, brief, *_ = request['input']
+            assert developer['role'] == 'developer' and brief['role'] == 'user'
+            instruction = '\n'.join(part['text'] for part in developer['content'])
+            lead = 'You own this exact grant' in instruction
+            specialist = 'Answer only the delegated premise' in instruction
+            assert lead != specialist, instruction
+            history = assert_action_format(request, lead)
+            assignment = '\n'.join(part['text'] for part in brief['content'])
             bodies = [part['text'] for item in request['input'] for part in item['content']]
             first = not captures[tier]
             captures[tier].append(bodies)
-            if first and tier == 'priority':
-                action = {'action': 'checkpoint', 'route': 'Bounded fixture replay',
-                          'observation': OBSERVATION,
-                          'next_check': 'Test the changed premise exactly once.'}
-            elif any('close fixture run' in item for item in bodies):
-                action = {'action': 'finish', 'arg': 'missing_lemma'}
-            else:
-                action = {'action': 'await'}
-            fault = next((tag for tag in ('malformed-fixture', 'structural-fixture', 'duplicate-fixture')
-                          if tag not in injected and any(tag in body for body in bodies)), None)
-            argument = 1 if fault == 'structural-fixture' else 'missing_lemma'
-            text = json.dumps({'action': 'finish', 'arg': argument} if fault else action)
+            fault = next((tag for tag in FAULTS if tag in assignment and tag not in injected), None)
             if fault:
                 injected.add(fault)
-            if fault == 'malformed-fixture':
-                text += ' fixture-private-tail-must-not-be-diagnostic'
+                text = FAULTS[fault][0]
+            elif specialist:
+                assert PREMISE in assignment
+                text = envelope({'action': 'report', 'arg': REPORT})
+            elif DELEGATION_CASE in assignment:
+                if any(REPORT in body for body in bodies):
+                    assert {'action': 'spawn', 'arg': PREMISE} in history
+                    text = FINISH_BODY
+                elif DELEGATION_CASE not in injected:
+                    injected.add(DELEGATION_CASE)
+                    text = envelope({'action': 'spawn', 'arg': PREMISE})
+                else:
+                    text = envelope({'action': 'await'})
+            elif first and tier == 'priority':
+                text = envelope({'action': 'checkpoint', 'route': 'Bounded fixture replay',
+                                 'observation': OBSERVATION,
+                                 'next_check': 'Test the changed premise exactly once.'})
+            elif any('close fixture run' in item for item in bodies):
+                text = FINISH_BODY
+            else:
+                text = envelope({'action': 'await'})
             events = [
                 {'type': 'response.output_item.done', 'item': {
                     'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
@@ -135,7 +228,7 @@ def native_provider(top):
                 {'type': 'response.completed', 'response': {
                     'status': 'completed', 'model': 'gpt-6.2-sol', 'service_tier': 'default'}},
             ]
-            if fault == 'duplicate-fixture':
+            if fault == 'duplicate-terminal-fixture':
                 events.append(events[-1])
             self.reply('text/event-stream',
                        ''.join(f'data: {json.dumps(event)}\n\n' for event in events).encode())
@@ -236,10 +329,32 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
     print('PASS: checkpoint survived real prompt compaction; exact settled reoffer carried one note across generations, drift omitted')
 
     socket_path = new / 'operator.sock'
-    for number, tag, code, phase in [
-            (20, 'malformed-fixture', 'malformed_action', 'waiting'),
-            (21, 'structural-fixture', 'action_structure_rejected', 'waiting'),
-            (22, 'duplicate-fixture', 'post_terminal_output', 'uncertain')]:
+    cursor = call(socket_path, 'status')['cursor']
+    before = len(new_turns)
+    scope, original = intake(19)
+    sent = document(f'{DELEGATION_CASE}.json',
+                    json.loads(original.read_text()) | {'prompt': DELEGATION_CASE})
+    agent = cli('handoff', registry, 'admit', sent)
+    wait_for(lambda: agent_phase(new, agent) == 'done')
+    with sqlite3.connect((new / 'runtime.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+        [(specialist, child_phase)] = db.execute(
+            "SELECT id,phase FROM agents WHERE scope=? AND parent=? AND role='specialist'",
+            (scope, agent)).fetchall()
+        assert child_phase == 'done'
+        actions = [json.loads(body) for (body,) in db.execute(
+            'SELECT body FROM prompt_items WHERE agent=? AND inbox_id IS NULL', (agent,))]
+        assert {'action': 'spawn', 'arg': PREMISE} in actions and FINISH in actions
+    done = call(socket_path, 'events', after=cursor, kind='agent_done', limit=100)['events']
+    assert [event['agent'] for event in done if event['scope'] == scope] == [specialist, agent], done
+    assert any(f'From {specialist}: {REPORT}' in turn for turn in new_turns[before:])
+    close = document('delegation-resolve.json',
+                     {'command': 'resolve', 'grant': scope, 'reason': FINISH['arg']})
+    cli('handoff', registry, 'route', scope, close)
+    assert call(socket_path, 'grant_status', scope=scope) == 'resolved'
+    print('PASS: strict lead spawned a specialist; its report reached the lead, which finished and settled')
+
+    fault_start = len(new_turns)
+    for number, (tag, (_, code, phase)) in enumerate(FAULTS.items(), start=20):
         scope, original = intake(number)
         sent = document(f'{tag}.json', json.loads(original.read_text()) | {'prompt': tag})
         cursor = call(socket_path, 'status')['cursor']
@@ -252,12 +367,23 @@ def memory_fixture(top, base, start, intake, cli, document, registry, token, cap
 
         event = wait_for(diagnose)
         assert event['detail'] == code, event
+        assert event['agent'] == agent, event
         attempt = call(socket_path, 'attempt', id=event['attempt'])
         assert attempt['provider_diagnostic'] == {'version': 1, 'code': code}, attempt
         assert 'fixture-private-tail' not in json.dumps(attempt)
         wait_for(lambda: agent_phase(new, agent) == phase)
+        finished = call(socket_path, 'events', after=cursor, kind='finished', limit=100)['events']
+        detail = 'uncertain' if phase == 'uncertain' else 'tool reply'
+        assert any(row['attempt'] == event['attempt'] and row['detail'] == detail
+                   for row in finished), finished
         assert call(socket_path, 'grant_status', scope=scope) == 'open'
-    print('PASS: real model producer classified malformed/structural and duplicate-terminal failures without executing finish')
+    for tag, (_, _, phase) in FAULTS.items():
+        # Bad producer output followed a clean terminal: it gets a fresh tool
+        # reply turn and then awaits. Uncertain transport must not issue a
+        # second POST, even while unrelated grants continue.
+        count = sum(any(tag in body for body in turn) for turn in new_turns[fault_start:])
+        assert count == (1 if phase == 'uncertain' else 2), (tag, count)
+    print('PASS: rejected malformed, wrong-role and unknown actions without finish; duplicate terminal did not replay')
 
 
 
@@ -327,7 +453,7 @@ def fixture(top, token, inetrc, ca, captures):
         before = prompts(old)
         assert MARK not in before[old_scope]
         start(new, 'new', new_boot)
-        assert cli('status', new)['loop']['abi'] == 14
+        assert cli('status', new)['loop']['abi'] == 15
         cli('handoff', registry, 'cutover', 'new')
         assert cli('handoff', registry, 'admit', old_request) == old_id
         assert prompts(old) == before and old_scope not in prompts(new)

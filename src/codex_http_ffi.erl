@@ -1,5 +1,5 @@
 -module(codex_http_ffi).
--export([stream/5, broker/3, rfc3339_ms/1]).
+-export([stream/5, broker/3, rfc3339_ms/1, action_schema_failure/1]).
 -include_lib("kernel/include/file.hrl").
 
 -define(CODEX_HOST, "chatgpt.com").
@@ -227,8 +227,39 @@ response(Wire, Bytes, Limit, Fold) ->
             {Wire2, _, Next, HeadLeft} = fields(Wire1, Rest, Left, <<"eof_before_headers">>, skip),
             response(Wire2, Next, HeadLeft, Fold);
         429 when Fold#fold.kind =:= stream -> fail(rate_limit(Wire1, Rest, Left));
+        Code when Fold#fold.kind =:= stream, (Code =:= 400 orelse Code =:= 422) ->
+            fail(action_schema_status(Code, Wire1, Rest, Left));
         Code -> fail(<<"http_status:", (integer_to_binary(Code))/binary>>)
     end.
+
+%% Only a bounded, exact machine error can distinguish an unsupported
+%% format from an ordinary 4xx. Never return provider message text.
+action_schema_status(Code, Wire0, Bytes, Limit) ->
+    Fallback = <<"http_status:", (integer_to_binary(Code))/binary>>,
+    Deadline = min(Wire0#wire.deadline, now_ms() + 1000),
+    Wire = Wire0#wire{deadline = Deadline},
+    try
+        {Wire1, Fields, Payload} = fields(Wire, Bytes, Limit, <<"eof_before_headers">>, #{}),
+        check_representation(Fields, broker),
+        Mode = framing(Fields, 8192),
+        ErrorFold = #fold{kind = stream, state = [], step = fun broker_part/2,
+                          finish = fun broker_end/1, left = 8192},
+        {ok, Json} = body(Mode, Wire1, Payload, ErrorFold),
+        {ok, Envelope} = proof_provider_ffi:strict_json(Json),
+        {ok, Failure} = action_schema_failure(Envelope),
+        Failure
+    catch _:_ -> Fallback end.
+
+action_schema_failure(#{<<"error">> := Error}) -> schema_error(Error);
+action_schema_failure(#{<<"response">> := #{<<"error">> := Error}}) -> schema_error(Error);
+action_schema_failure(Error) -> schema_error(Error).
+
+schema_error(#{<<"code">> := <<"invalid_json_schema">>}) ->
+    {ok, <<"action_schema_rejected">>};
+schema_error(#{<<"code">> := <<"unsupported_parameter">>, <<"param">> := Field})
+  when Field =:= <<"text.format">>; Field =:= <<"text.format.type">> ->
+    {ok, <<"action_schema_unsupported">>};
+schema_error(_) -> {error, nil}.
 
 %% Match the deployed bridge: a non-past, safe Unix-ms numeric hint or
 %% canonical GMT day/date, otherwise preserve the unqualified 429.

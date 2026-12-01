@@ -23,6 +23,7 @@ import proof_runtime/handoff
 import proof_runtime/journal
 import proof_runtime/mail_journal
 import proof_runtime/os
+import proof_runtime/proof_action_wire
 import proof_runtime/proof_inputs
 import proof_runtime/protocol
 import proof_runtime/provider
@@ -873,7 +874,7 @@ fn attempt_policy(
   // finished before guard_step returns, even if we had to kill the policy.
   let assert Ok(Nil) = journal.begin_event(host.db)
   let outcome = guard_step(fn() {
-    let #(turn, policy) = step_v14(turn, event, policy)
+    let #(turn, policy) = step_v15(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
@@ -1120,8 +1121,8 @@ fn load_approved(state: String, digest: String) -> Result(String, String)
 
 // Deliberately a qualified BEAM call, not a stored fun from the loaded module.
 // The Gleam FFI also lets the loop import its host's stable types without a cycle.
-@external(erlang, "proof_runtime@loop", "step_v14")
-fn step_v14(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+@external(erlang, "proof_runtime@loop", "step_v15")
+fn step_v15(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
 
 @external(erlang, "proof_reload_ffi", "loop_abi")
 fn loop_abi() -> Int
@@ -1192,7 +1193,7 @@ fn cancel_scope(host: Host, scope: String) -> Host {
 }
 
 type BoundEffect {
-  RunModel(Option(Int), provider.Prompt)
+  RunModel(Option(Int), provider.Prompt, Option(proof_action_wire.Role))
   RunReadOnly(environment: sandbox.Config, argv: List(String))
   RunCommand(environment: sandbox.Config, agent: Int, class: sandbox.Class, argv: List(String))
   RunBuild(environment: sandbox.Config, agent: Int, file: String)
@@ -1287,7 +1288,8 @@ fn sandbox_for(state: Host, a: store.Agent) -> #(Host, Result(sandbox.Config, St
 fn bind(state: Host, a: store.Agent, effect: Effect) -> #(Host, BoundEffect) {
   let db = state.db
   case effect {
-    Model(account, prompt) -> #(state, RunModel(account, prompt))
+    Model(account, prompt) ->
+      #(state, RunModel(account, prompt, provider.action_role(state.config.provider, a)))
     Discussion(operation) ->
       #(state, RunDiscussion(github_ops.bind(db, state.config.github, a, operation)))
     Command(sandbox.Verify, _) ->
@@ -1396,9 +1398,9 @@ fn args_fit(argv: List(String), remaining: Int, bytes: Int) -> Bool {
 
 fn execute(config: Config, scratch_root: Option(String), attempt: Int, effect: BoundEffect) -> EffectResult {
   case effect {
-    RunModel(account, prompt) ->
+    RunModel(account, prompt, action_role) ->
       ModelResult(account, case config.provider {
-        Some(client) -> provider.complete(client, account, prompt)
+        Some(client) -> provider.complete(client, account, prompt, action_role)
         None -> Error(provider.Unknown("model provider is not configured"))
       })
     RunReadOnly(environment, argv) ->

@@ -10,6 +10,7 @@ import gleam/string_tree.{type StringTree}
 import proof_runtime/codex_auth
 import proof_runtime/codex_request
 import proof_runtime/model
+import proof_runtime/proof_action_wire
 import proof_runtime/store
 
 pub type Config {
@@ -25,6 +26,17 @@ pub fn profile(config: Option(Config)) -> model.Profile {
   case config {
     Some(Codex(_, _, _, default)) -> default
     _ -> model.sol_high
+  }
+}
+
+@internal
+pub fn action_role(
+  config: Option(Config),
+  agent: store.Agent,
+) -> Option(proof_action_wire.Role) {
+  case config {
+    Some(Codex(..)) -> proof_action_wire.role(agent)
+    _ -> None
   }
 }
 
@@ -87,6 +99,8 @@ fn codex_diagnostic(reason: String) -> store.ModelDiagnostic {
     "eof_before_terminal" | "incomplete" -> store.StreamIncomplete
     "wrong_model" | "wrong_tier" -> store.StreamIdentityMismatch
     "post_terminal_event" -> store.PostTerminalOutput
+    "action_schema_rejected" -> store.ActionSchemaRejected
+    "action_schema_unsupported" -> store.ActionSchemaUnsupported
     "stream_framing" | "stream_limit" | "response_too_large"
     | "ambiguous_final_action" | "no_final_action" | "unexpected_output"
     | "refusal" | "provider_error" -> store.StreamVerification
@@ -146,6 +160,7 @@ pub fn complete(
   config: Config,
   account: Option(Int),
   prompt: Prompt,
+  action_role: Option(proof_action_wire.Role),
 ) -> Result(Turn, Failure) {
   case config, account {
     Config(endpoint, model, key_file), None ->
@@ -155,7 +170,8 @@ pub fn complete(
       case list.contains(accounts, id) {
         False -> Error(Unknown("model request account is not configured"))
         True ->
-          case codex_request.complete(token, id, tier, prompt.profile, prompt.session, prompt.instruction, prompt.context) {
+          case codex_request.complete(token, id, tier, prompt.profile, prompt.session,
+            prompt.instruction, prompt.context, action_role) {
             Ok(turn) -> Ok(Turn(turn.body, turn.input_tokens, turn.output_tokens,
               turn.cached_input_tokens, turn.cache_write_tokens, turn.first_token_ms,
               Some(store.ServiceTier(tier, turn.tier_readback))))

@@ -538,12 +538,13 @@ pub fn lead_finish(db: Db, scope: String, lead: Int) -> Option(String) {
 }
 
 @internal
+pub const ordinary_finish_reasons = [
+  "hypothesis_too_weak", "missing_lemma", "statement_seems_false",
+  "does_not_elaborate", "out_of_time", "other",
+]
+
 pub fn valid_ordinary_finish(reason: String) -> Bool {
-  case reason {
-    "hypothesis_too_weak" | "missing_lemma" | "statement_seems_false"
-    | "does_not_elaborate" | "out_of_time" | "other" -> True
-    _ -> False
-  }
+  list.contains(ordinary_finish_reasons, reason)
 }
 
 @internal
@@ -1179,6 +1180,8 @@ pub type ModelDiagnostic {
   StreamIncomplete
   StreamIdentityMismatch
   PostTerminalOutput
+  ActionSchemaRejected
+  ActionSchemaUnsupported
   UnclassifiedProviderFailure
   MalformedAction
   ActionStructureRejected
@@ -1208,6 +1211,8 @@ fn model_diagnostic_code(diagnostic: ModelDiagnostic) -> String {
     StreamIncomplete -> "stream_incomplete"
     StreamIdentityMismatch -> "stream_identity_mismatch"
     PostTerminalOutput -> "post_terminal_output"
+    ActionSchemaRejected -> "action_schema_rejected"
+    ActionSchemaUnsupported -> "action_schema_unsupported"
     UnclassifiedProviderFailure -> "unclassified_provider_failure"
     MalformedAction -> "malformed_action"
     ActionStructureRejected -> "action_structure_rejected"

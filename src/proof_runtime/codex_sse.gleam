@@ -374,7 +374,11 @@ fn model_matches(expected: String, readback: Option(String)) -> Bool {
   }
 }
 
+@external(erlang, "codex_http_ffi", "action_schema_failure")
+fn action_schema_failure(value: Dynamic) -> Result(String, Nil)
+
 fn provider_error() -> decode.Decoder(Event) {
+  use value <- decode.then(decode.dynamic)
   use outer <- decode.then(quota_error())
   use nested <- decode.optional_field("error", False, quota_error())
   let response_error =
@@ -386,7 +390,7 @@ fn provider_error() -> decode.Decoder(Event) {
   )
   decode.success(Fail(case outer || nested || response {
     True -> "rate_limit"
-    False -> "provider_error"
+    False -> result.unwrap(action_schema_failure(value), "provider_error")
   }))
 }
 
