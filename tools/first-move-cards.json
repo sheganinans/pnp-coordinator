@@ -1,0 +1,26 @@
+{
+  "schema": "reviewed-first-move-v1",
+  "proof_pin": "9bda5101a33b2efa1584a2f68053db2fb840c993",
+  "cards": [
+    {
+      "method": "live-wire-certificate-splitting",
+      "example": "PEqualNP/Outside/L_meta_114685.lean",
+      "example_sha256": "0984308cdc2d7b4403ccf76e1e1dc93cda10611091e293490398f1daa825c395",
+      "accepted_pr": 121644,
+      "anchors": {"run_live": 556, "exists_run": 686, "encL": 847, "lb_cert": 1228, "lower": 1301},
+      "requires": "Clean backward-referencing gates, an in-range output, and a nonconstant target; match ordered target and projection encodings, validated pruning and symmetry, and complete root and step coverage.",
+      "first_test": "Before replaying any block, check cap + 1 against the required lower bound and recompute the root encoding (mask, target, projections) in exact row order.",
+      "limits": "Reuse the normalization and block-composition pattern, not certificate data. A changed target, gate model, encoding or cap needs its own checked bridge. Passing one block is not an exclusion."
+    },
+    {
+      "method": "monotone2-witness-filter",
+      "example": "PEqualNP/Outside/L_meta_114475.lean",
+      "example_sha256": "4d381b7c0e7609ef9c79b32cc1d540413843f79567f9a1be52e63a2e057c53e5",
+      "accepted_pr": 120627,
+      "anchors": {"witness": 4603, "witness_eval": 4608, "monotone2B": 4632, "monotone2B_sound": 4637, "witness_mono": 4644},
+      "requires": "The exact goal uses the pinned Monotone2 predicate for a concrete witness, not only monotonicity of the target function.",
+      "first_test": "Scan the witness for any gate other than AND or OR or any fan-in above two; a violation rules out that witness for the exact Monotone2 predicate.",
+      "limits": "A passing gate-list check does not establish target semantics, valid wiring, size, or optimality. A failure rules out the witness, not the theorem."
+    }
+  ]
+}

@@ -354,6 +354,24 @@ Set `first_read` in an immutable managed boot profile to a list of at most 64 re
 
 The worker validates example bytes once against its pinned source at boot. An absent, ambiguous, mismatched, or ineligible entry gives no note. A matching new ordinary proof gets the exact pinned source reference and the two reviewed lines as optional evidence. The runtime copies no upstream prose and does no archive search or network lookups on admission. It retains the resulting prompt under the original scope and binds the effective note profile to the generation's state. Changing the profile requires [spillover to a fresh generation](#rolling-out-proof-worker-logic); it never rewrites reservation bytes or existing prompts. Do not populate a live profile with a guessed match.
 
+[`tools/first-move-cards.json`](tools/first-move-cards.json) holds reviewed, pinned methods, not live assignment bindings. When the desk offers a matching proof, compare its exact statement and gate model to the recorded preconditions. Share the accepted anchor and first test with that exact worker if applicable; otherwise omit it. Only promote a verified exact module/statement match into a future managed profile. A card is not permission to work an unleased statement.
+
+### Measure proof throughput without touching intake
+
+Run from the reviewed operator release, using the running owner's state and bound managed registry:
+
+```sh
+python3 tools/proof-throughput.py --desk-state "$STATE" --registry "$HANDOFF_ROOT" --since 24
+python3 tools/proof-throughput.py --desk-state "$STATE" --registry "$HANDOFF_ROOT" --since 24 --github-accepted
+python3 tools/proof-family-review.py --desk-state "$STATE" --observations "$REVIEWED_FAILURES"
+```
+
+The first report is offline and read-only. It separates confirmed takes, exact worker admissions, model and Lean timings, and confirmed publication. A publication phase is not a checker verdict. An absent exact timestamp or incomplete occupancy is unknown, not zero; an open scope is right-censored at the observation time. Compare admission cohorts at comparable ages and on comparable proof families.
+
+`--github-accepted` adds bounded, read-only GitHub confirmation for up to eight exact native publications. It counts only the matching PR head and proof blob observed in a merge on accepted `main`. It does not count a local Lean pass, an open PR, or another owner's merge. Read the verification coverage alongside any rate; occupied proof-lead hours exclude idle fleet capacity and are not CPU or model hours. A partial read gives at most an observed lower bound, not a complete success rate.
+
+For family triage, review a natural cluster using exact take and worker records. Provide a private JSON list with `take_attempt`, `matcher_sha256`, `family`, `category`, and `reason`. Use short label slugs for `family` and `reason`; categories are `unsupported-shape`, `missing-data`, `safety-refusal`, `local-check-failure`, and `upstream-verdict`. Record one deciding observation per take; repeated copies do not count twice, and conflicting or unjoined observations are excluded. Inspect one exact eligible case against the pin before calling a family unsupported. These commands do not infer reasons from prompts, launch a watcher, set a refusal threshold, or change routing or release.
+
 ### Attach alerts to an Omp session
 
 Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one job for each row if already running. These commands tail existing systemd and SQLite sources or wait for durable mail; they never start a second poller, touch the desk, or launch proof work.
