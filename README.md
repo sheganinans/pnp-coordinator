@@ -361,13 +361,30 @@ Use a worktree at the reviewed `main` revision. Check `proc://` first; adopt one
 | Source | Command from the worktree | Omp Bash job |
 |---|---|---|
 | Systemd journals: native owner, workers, STOP feed, confirmed-PR observer, exact own-PR feedback, GitHub inbox, authorized new upstream Discussions, gap mentions, upstream status/policy, checked recovery | `exec python3 tools/ops-alerts.py journal` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
-| Native occupancy, exact scope endings, overdue desk readback, publication, STOP freshness, slow proof phases | `exec python3 tools/ops-alerts.py native "$STATE" "$STOP_DIR" --registry "$REGISTRY_DB" --alert-state "$ALERT_DB"` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
+| Native occupancy, exact scope endings, overdue desk readback, publication, STOP freshness, slow proof phases and reviewed proof evidence | `exec python3 tools/ops-alerts.py native "$STATE" "$STOP_DIR" --registry "$REGISTRY_DB" --alert-state "$ALERT_DB" --evidence-state "$EVIDENCE_DB"` | `async: true`, `timeout: 0`, `notify: "^ops alert "` |
 | Persistent workflow reports, per managed generation | `exec "$WORKER_LAUNCHER" watch-reports "$WORKER_STATE" "$CURSOR"` | `async: true`, `timeout: 0`, `notify: "^gleam-report "` |
 | Durable Project Lead mailbox | `exec python3 tools/coord-mail.py ops wait` | `async: true`, `timeout: 0`, **no** `notify`; job completion returns the exact message IDs |
 
 `STATE` is the running desk owner's bound state directory; `STOP_DIR` contains the trusted `checked-at` file and optional `STOP` marker. Derive both from the deployed owner configuration, not a development tree. The mailbox tool uses the shared on-host spool at `/var/lib/pnp-coordination/mailbox`; keep messages and acknowledgements out of Git. On resume run `tools/coord-mail.py ops inbox`. For each returned ID, use `tools/coord-mail.py ops read ID`, record the decision with `tools/coord-mail.py ops ack ID DECISION`, and rearm exactly one waiter. Reply with `--reply-to ID` when needed. A wakeup does not authorize an action.
 
 Bind `REGISTRY_DB` to the owner's managed `handoff.sqlite3` and `ALERT_DB` to a separate file in a private persistent operator directory. Keep the same cursor when reattaching. The existing two-second native reader reports no durable lead model claim after 60 seconds from grant readback, exact verification queued for 60 seconds or claimed for 480 seconds, and unresolved local publication or release after 60 seconds. A claim is not provider input or a build/kernel start. The observer uses first valid observation when a durable phase timestamp is unavailable, distinguishes upstream review from local closeout, and pauses slow alerts on STOP or stale STOP evidence without changing safety alerts. It never changes a proof deadline, releases or retries work, or contacts an upstream service. To roll back, reattach the previous native reader without the two slow-phase flags; preserve `ALERT_DB`.
+
+### Review proof evidence
+
+Proof Ops reviews the source, then runs `python3 tools/proof_evidence_alerts.py --state "$EVIDENCE_DB" review < reviewed.json`. Use a dedicated local private database outside the runtime trees; the deployed default is `~/.local/state/pnp/proof-evidence-alerts/evidence.sqlite3`. `status` reports pending and delivered counts. The existing native reader sends public research notices to Lead's durable mailbox and private findings to the Ops pane. Its watch mode drains the queue; `--once` does not. Use the exact same database when reattaching. To roll back this lane only, omit `--evidence-state` and retain the database.
+
+The input is one JSON object with `kind` and `reviewed`, not a raw agent report. Review these fields against the exact evidence before submitting:
+
+| `kind` | `reviewed` fields and qualification |
+|---|---|
+| `pair` | `proofs`: two objects with `pr`, `head`, `blob`, `gap`, `mode`, `statement_sha256`, and `acceptance` (`kind`: `upstream_acceptance` or `canonical_landing`, `url`: exact receipt or landing). `comparison`: `classification` (`different_argument` or `different_construction`), `source_anchor` (public Discussion, PR comment or cited pinned code). Check compatible definitions and the same posted proposition. Distinct files alone do not qualify. |
+| `premise` | `gap`, `statement_sha256`, `assumptions_sha256`, `lean_mode`, `premise`, `run`, `evidence_sha256`, `independence_group`, `result`. Only a specifically diagnosed `failed` reaches matching; `passed`, `timeout` and `inconclusive` do not. Use opaque, stable run and group IDs, not lease receipts. A copied result or retry is not an independent check. |
+| `certificate` | `gap`, `candidate_sha256`, `check_evidence_sha256`, `basis`. With `bytes`, give the exact candidate file length as `bytes`; it must exceed 524288. With `cold_dependency`, give trusted measured `dependency_ms`, `build_ms`, `full_ms` from the same exact cold check. Notify when dependency rebuild alone takes at least 60 seconds and more than half the measured full check. A slow whole build is not a dependency measurement. Keep the exact closure, environment and checker pin in the evidence record. |
+| `method` | `source_url` (exact public Discussion event), `example` (`commit`, `path` on accepted main), `format_url`, `reproduced_scope`, `classification` (`regeneration`). Review what the source actually reproduced and its provenance, including uncovered cases. This goes to Lead only, never as another Ops page for a Discussion already observed. |
+
+These are reviewed-evidence alerts, not automatic proof comparison or inference from worker prose. They do not add remote polling, write to proof journals, or change checker and desk behavior.
+
+### Worker reports and notification recovery
 
 Use the running worker launcher and its bound state for persistent reports; resume from the last processed `cursor`. For a new subscription with no backlog requirement, start at `status.data.cursor`. Adopt the existing subscriber for each generation; do not unlink its lock. Keep the Project Lead mailbox separate from the Gleam workflow inbox.
 

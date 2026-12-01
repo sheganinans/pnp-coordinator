@@ -12,6 +12,7 @@ import subprocess
 import time
 from contextlib import closing
 
+import proof_evidence_alerts
 import slow_proof_alerts
 
 OWNER = 'pnp-gleam-desk-owner.service'
@@ -142,11 +143,12 @@ def native_snapshot(path, now_ms):
     return counts, issues, confirmed, ended
 
 
-def watch_native(state, stop_dir, once, registry=None, alert_state=None):
+def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidence_state=None):
     old_counts, old_issues, old_confirmed, healthy = None, set(), None, True
     publication_since = {}
     old_ended = None
     slow_health = None
+    evidence_healthy = None
     while True:
         now = time.time()
         stop_fault = stop_health(stop_dir, now)
@@ -192,6 +194,16 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None):
                 emit('slow-proof', message)
         if once:
             return 0 if healthy and not stop_fault and slow_health is not True else 1
+        if evidence_state is not None:
+            try:
+                proof_evidence_alerts.deliver(evidence_state, emit)
+                if evidence_healthy is not True:
+                    emit('proof-evidence', 'attached to the reviewed evidence outbox')
+                evidence_healthy = True
+            except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError):
+                if evidence_healthy is not False:
+                    emit('proof-evidence', 'delivery unavailable; reviewed evidence retained')
+                evidence_healthy = False
         time.sleep(2)
 
 
@@ -206,17 +218,21 @@ def main():
     native.add_argument('stop_dir', type=Path, help='trusted directory containing checked-at and optional STOP')
     native.add_argument('--registry', type=Path, help='bound managed handoff.sqlite3 for slow-phase evidence')
     native.add_argument('--alert-state', type=Path, help='private local slow-phase cursor database')
+    native.add_argument('--evidence-state', type=Path, help='private reviewed proof evidence queue (watch only)')
     native.add_argument('--once', action='store_true')
     args = parser.parse_args()
     if args.source == 'native' and bool(args.registry) != bool(args.alert_state):
         native.error('--registry and --alert-state must be provided together')
+    if args.source == 'native' and args.once and args.evidence_state is not None:
+        native.error('--evidence-state requires the persistent reader')
     try:
         if args.source == 'journal':
             watch_journal(args.since, args.once)
         else:
             os.umask(0o077)
             return watch_native(args.state.resolve(), args.stop_dir, args.once,
-                                args.registry.resolve() if args.registry else None, args.alert_state)
+                                args.registry.resolve() if args.registry else None, args.alert_state,
+                                args.evidence_state)
     except BrokenPipeError:
         return 1
     except (OSError, ValueError, RuntimeError):
