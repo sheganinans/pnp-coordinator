@@ -1,0 +1,3 @@
+# The sealed terminal has no network or provider credentials.
+startup:
+  setupWizard: false

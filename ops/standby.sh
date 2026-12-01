@@ -49,6 +49,7 @@ case ${1:-status} in
         no_authority
         cd -- "$root"
         args=(--profile pnp-standby --config /workspace/ops/ec2-isolated.yml
+              --config /workspace/ops/ec2-standby.yml
               --no-extensions --no-skills --no-tools --no-lsp --offline
               --model openai-codex/gpt-6.2-sol --service-tier ultrafast --thinking high
               --session-dir /standby/sessions)
