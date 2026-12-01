@@ -116,6 +116,11 @@ class PublicationBoundaries(unittest.TestCase):
                 publish.verify(work, candidate(), stage)
             self.assertIn('timed out after 1s', (stage / 'check.log').read_text())
             self.assertFalse((stage / 'publisher-ready.json').exists())
+            (timings_path,) = stage.glob('attempt.*/check-timings.json')
+            timings = json.loads(timings_path.read_text())
+            self.assertEqual(set(timings), {'staging_s', 'sandbox_s'})
+            self.assertGreaterEqual(timings['staging_s'], 0)
+            self.assertGreaterEqual(timings['sandbox_s'], 1)
             command.return_value = [sys.executable, '-c', 'raise SystemExit(124)']
             with patch.object(publish, 'CHECK_TIMEOUT', 10):
                 with self.assertRaisesRegex(publish.PublishError, r'exit 124') as result:
@@ -242,6 +247,48 @@ class PublicationBoundaries(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('git'), 'local Git required')
 class LocalCommit(unittest.TestCase):
+    def test_preparation_shares_current_accepted_objects_but_not_attempt_metadata(self):
+        git = Path(shutil.which('git')).resolve()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, '_tool', return_value=git):
+            root = Path(tmp)
+            work = root / '.workdir'
+            base, runtime = work / 'proofs', work / 'runtime'
+            (base / 'lean').mkdir(parents=True)
+            runtime.mkdir()
+            pubgit = publish._git
+            pubgit(base, 'init', '-q', '--object-format=sha1', '--template=')
+            pubgit(base, 'config', 'user.name', 'Fixture')
+            pubgit(base, 'config', 'user.email', 'fixture@example.net')
+            for name in ('lean-toolchain', 'lake-manifest.json'):
+                (base / 'lean' / name).write_text('fixture\n')
+                (runtime / name).write_text('fixture\n')
+            pubgit(base, 'add', 'lean')
+            pubgit(base, 'commit', '-qm', 'frozen pin')
+            pin = publish._digest(pubgit(base, 'rev-parse', 'HEAD'))
+            pubgit(base, 'commit', '--allow-empty', '-qm', 'new accepted head')
+            accepted = publish._digest(pubgit(base, 'rev-parse', 'HEAD'))
+            pubgit(base, 'checkout', '-q', '--detach', pin)
+            job = candidate(pin)
+            cache = work / 'verifier-objects.git'
+            for i, head in enumerate((pin, pin, accepted)):
+                pubgit(base, 'update-ref', publish.UPSTREAM_REF, head)
+                attempt = root / f'attempt.{i}'
+                attempt.mkdir()
+                with patch.object(publish, '_git', wraps=pubgit) as staged_git:
+                    verifier, tree, meta, _ = publish._prepare(work, attempt, job, publish._gap(job), runtime)
+                operations = staged_git.call_args_list
+                self.assertIn(call(base, 'rev-parse', '--verify', publish.UPSTREAM_REF), operations)
+                self.assertNotIn(call(tree, 'rev-parse', '--verify', publish.UPSTREAM_REF), operations)
+                self.assertEqual(sum('fetch' in op.args for op in operations), int(i != 1))
+                self.assertEqual(verifier, pin)
+                self.assertEqual(pubgit(tree, 'rev-parse', 'HEAD'), (pin + '\n').encode())
+                self.assertEqual(pubgit(tree, 'rev-parse', publish.UPSTREAM_REF), (head + '\n').encode())
+                self.assertEqual((meta / publish.UPSTREAM_REF).read_text(), head + '\n')
+                self.assertEqual((tree / '.git/objects/info/alternates').read_text(), str(cache / 'objects') + '\n')
+                self.assertEqual((tree / PATH).read_bytes(), SOURCE)
+            self.assertEqual((root / 'attempt.0/checker-meta/.git' / publish.UPSTREAM_REF).read_text(), pin + '\n')
+            self.assertEqual(pubgit(cache, 'for-each-ref', '--format=%(refname)'), (publish.CACHE_REF + '\n').encode())
+
     def test_preflight_checks_the_exact_accepted_path_and_readiness_pin(self):
         scratch = race.ROOT / '.workdir' / 'verify'
         scratch.mkdir(parents=True, exist_ok=True)

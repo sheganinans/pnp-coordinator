@@ -358,7 +358,7 @@ def _prepare(work, attempt, job, gap, runtime):
     (meta / 'HEAD').write_text(verifier + '\n')
     ref = meta / UPSTREAM_REF
     ref.parent.mkdir(parents=True)
-    ref.write_bytes(_git(tree, 'rev-parse', '--verify', UPSTREAM_REF))
+    ref.write_text(accepted + '\n', encoding='ascii')
     shutil.copyfile(base / '.git/index', meta / 'index')
 
     receipt = attempt / 'checker-receipt.json'
