@@ -99,6 +99,51 @@ class OmpRestorePlanTests(unittest.TestCase):
         preflight = check()
         self.assertEqual(preflight.returncode, 0, preflight.stderr)
 
+    @unittest.skipUnless(shutil.which('git'), 'local Git required')
+    def test_diagnostic_attach_follows_relocated_runtime_but_rejects_an_old_link(self):
+        script = self.root / 'proof.sh'
+        shutil.copyfile(Path(__file__).resolve().parent / 'proof.sh', script)
+        work = self.root / '.workdir'
+        tree = work / 'runs' / 'one' / 'tree'
+        (tree / 'lean').mkdir(parents=True)
+        subprocess.run(['git', '-C', str(tree), 'init', '-q'], env=self.env, check=True)
+        old, new = work / 'runtime-install.old', work / 'runtime-install.new'
+        for install in (old, new):
+            (install / 'elan/bin').mkdir(parents=True)
+            lake = install / 'elan/bin/lake'
+            lake.touch(mode=0o700)
+            prebuilt = install / 'packages/mathlib/.lake/build/lib/lean/Mathlib.olean'
+            prebuilt.parent.mkdir(parents=True)
+            prebuilt.touch()
+            for name in ('lean-toolchain', 'lake-manifest.json'):
+                (install / name).write_text('pin\n')
+                (tree / 'lean' / name).write_text('pin\n')
+        runtime = work / 'runtime'
+        runtime.symlink_to(old.name)
+        target = tree / 'lean/.lake/packages'
+
+        def attach():
+            return subprocess.run(['bash', str(script), 'attach'], capture_output=True, text=True,
+                                  env=self.env | {'PNP_TREE': str(tree)})
+
+        before = attach()
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(target.resolve(), old / 'packages')
+        link = target.readlink()
+        runtime.unlink()
+        runtime.symlink_to(new.name)
+        after = attach()
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(target.resolve(), new / 'packages')
+        self.assertEqual(target.readlink(), link)
+
+        target.unlink()
+        target.symlink_to(old / 'packages')
+        failed = attach()
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn('unexpected packages', failed.stderr)
+        self.assertEqual(target.resolve(), old / 'packages')
+
     def test_warm_object_cache_reports_missing_trusted_checkout(self):
         work = self.root / '.workdir'
         with (patch.object(runner.desk, 'WORK', work),

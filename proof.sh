@@ -29,7 +29,7 @@ verifier_lock() {
   flock "$1" 9 || fail 'verifier is in use; retry between checks'
 }
 attach() {
-  local tree=$1 packages target
+  local tree=$1 packages target lake linked_packages
   for f in lean/lean-toolchain lean/lake-manifest.json; do
     cmp -s "$tree/$f" "$runtime/${f#lean/}" || fail "runtime pins differ at $f; do not attach dependencies"
   done
@@ -40,7 +40,11 @@ attach() {
   if [[ -e $target || -L $target ]]; then
     [[ -L $target && $(realpath -e "$target") == "$packages" ]] || fail "unexpected packages at $target"
   else
-    ln -sr "$packages" "$target"
+    # ln --relative follows runtime to its physical install, leaving the
+    # tree attached to that old install after an approved runtime replacement.
+    lake=$(realpath -e "$tree/lean/.lake")
+    linked_packages=$(realpath -s --relative-to="$lake" "$(realpath -e "$work")/runtime/packages")
+    ln -s -- "$linked_packages" "$target"
   fi
 }
 case ${1:-help} in
