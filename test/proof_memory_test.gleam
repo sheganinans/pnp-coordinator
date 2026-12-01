@@ -2,6 +2,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/int
 import gleam/json
 import gleam/list
+import gleam/option.{None}
 import gleam/string
 import proof_runtime/os
 import proof_runtime/proof_memory
@@ -20,7 +21,7 @@ const native_prompt = "Allowed project imports: PEqualNP.Base. Assignment: fixtu
 
 const spec = store.Grant("PEqualNP.Outside.Exact", "∀ (é : Nat), é = é", "Exact.lean")
 
-const metrics = store.Metrics(0, -1, -1, -1, -1, -1, -1)
+const metrics = store.Metrics(0, -1, -1, -1, -1, -1, -1, None)
 
 fn scope(seed: String) -> String {
   "lease-" <> os.sha256(seed)

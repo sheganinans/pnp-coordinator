@@ -873,7 +873,7 @@ fn attempt_policy(
   // finished before guard_step returns, even if we had to kill the policy.
   let assert Ok(Nil) = journal.begin_event(host.db)
   let outcome = guard_step(fn() {
-    let #(turn, policy) = step_v13(turn, event, policy)
+    let #(turn, policy) = step_v14(turn, event, policy)
     #(list.reverse(turn.effects), policy, turn.response)
   }, policy_deadline_ms)
   let committed = {
@@ -1108,7 +1108,7 @@ fn activate_claim(state: Host, reload_scope, claim: store.Claim, digest) -> Host
           state.db,
           claim,
           store.LoopActivation(outcome),
-          store.Metrics(0, -1, -1, -1, -1, -1, -1),
+          store.Metrics(0, -1, -1, -1, -1, -1, -1, None),
         )
       installed(state, outcome)
     }
@@ -1120,8 +1120,8 @@ fn load_approved(state: String, digest: String) -> Result(String, String)
 
 // Deliberately a qualified BEAM call, not a stored fun from the loaded module.
 // The Gleam FFI also lets the loop import its host's stable types without a cycle.
-@external(erlang, "proof_runtime@loop", "step_v13")
-fn step_v13(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
+@external(erlang, "proof_runtime@loop", "step_v14")
+fn step_v14(turn: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic)
 
 @external(erlang, "proof_reload_ffi", "loop_abi")
 fn loop_abi() -> Int
@@ -1222,10 +1222,11 @@ fn work(state: Host, attempt: Int, bound: BoundEffect) -> Work {
           turn.cached_input_tokens,
           turn.cache_write_tokens,
           turn.first_token_ms,
+          turn.service_tier,
         )
       ToolResult(Ok(result)) | VerifyResult(Ok(#(_, _, result))) ->
-        store.Metrics(elapsed, result.peak_kib, -1, -1, -1, -1, -1)
-      _ -> store.Metrics(elapsed, -1, -1, -1, -1, -1, -1)
+        store.Metrics(elapsed, result.peak_kib, -1, -1, -1, -1, -1, None)
+      _ -> store.Metrics(elapsed, -1, -1, -1, -1, -1, -1, None)
     }
     process.send(inbox, Completion(attempt, outcome, metrics))
   }
@@ -1636,7 +1637,7 @@ fn worker_down(host: Host, pid: process.Pid) -> #(Host, Option(Event)) {
               "discussion" -> store.Reply("Discussion attempt interrupted; inspect pending write before sending again.")
               _ -> store.Uncertain("effect owner exited before a result committed")
             },
-            store.Metrics(-1, -1, -1, -1, -1, -1, -1),
+            store.Metrics(-1, -1, -1, -1, -1, -1, -1, None),
           )
           Nil
         }
@@ -1686,7 +1687,7 @@ fn start_job(host: Host, claim: store.Claim, effect: Effect) -> Host {
           "discussion" -> store.Reply("Discussion worker unavailable; inspect pending write before sending again.")
           _ -> store.Uncertain("failed to establish supervised attempt ownership")
         },
-        store.Metrics(-1, -1, -1, -1, -1, -1, -1),
+        store.Metrics(-1, -1, -1, -1, -1, -1, -1, None),
       )
       process.send(host.inbox, Tick)
       host
@@ -1737,7 +1738,7 @@ fn launch_discussion_page(host: Host, watch, request) -> Host {
 @internal
 pub fn start_usage(turn: Turn) -> #(Turn, Bool) {
   case turn.config.provider, background_running(turn, "usage") {
-    Some(provider.CodexBridge(..)), False ->
+    Some(provider.Codex(..)), False ->
       #(defer(Turn(..turn, background: ["usage", ..turn.background]), StartUsage), True)
     _, _ -> #(turn, False)
   }
