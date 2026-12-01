@@ -62,8 +62,9 @@ processes that detached from the original command's session.
 ## Advisory side-six witness
 
 On an exact leased positive, side-six `Monotone2`/`ReadsBack 12` statement, save
-only the posted Lean term as `statement.lean`. Where the reviewed helper is
-mounted as a tool, generate an **unchecked** candidate with:
+only the posted Lean term as `statement.lean`. Enable the reviewed helper in a
+managed generation only after an accepted example at the bound pin passes the
+unchanged trusted checker. Generate an **unchecked** candidate with:
 
 ```sh
 side-six-witness.py PEqualNP.Outside.L_meta_N statement.lean > side-six-draft.lean
