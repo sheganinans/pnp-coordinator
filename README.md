@@ -320,14 +320,14 @@ python3 lifecycle_runner.py replace-queued "$RUN" --revision N --sha256 "$OLD_SH
 
 Use the exact old submitted hash. Both digests are SHA-256 and the replacement must be in the same run's scratch. The transaction archives the old frozen bytes in the private journal and queues a new revision. An intervening checker claim, replacement, release, STOP, or publication state refuses the operation. This is not a checker rejection or a way to retry checked bytes; no runner restart is needed.
 
-If the checker has already claimed known-invalid bytes, Main can request cancellation after the matching runner version is loaded:
+Main may invalidate an exact active check after confirming a candidate defect or the exact assigned path already on trusted accepted main. Once the matching runner version is loaded, request cancellation:
 
 ```sh
 python3 lifecycle_runner.py cancel-check "$RUN" --revision N --sha256 "$OLD_SHA" \
-  --evidence 'Original lead’s exact local contradiction'
+  --evidence 'Exact candidate defect, or trusted accepted commit and path'
 ```
 
-`check_cancelling` fences off readiness and release-on-timeout but does not mean the process stopped. The current runner signals only its own matching checker group and keeps that slot occupied until the attempt is reaped. A successful exact transition archives the frozen bytes and emits ordinary `repair` with an explicit operator/no-verdict diagnostic; the original Worker can submit the correction. If a runner restart leaves no owned attempt to reconcile, the phase stays parked: do not launch or signal another check and do not infer that the old process is gone.
+`check_cancelling` fences off readiness and release-on-timeout but does not mean the process stopped. The runner signals only its own matching checker group and keeps that slot occupied until the attempt is reaped. The final transition archives the frozen bytes and records `repair` with an operator/no-verdict diagnostic. If a candidate defect prompted cancellation, the original Worker can submit corrected bytes. If the exact path is already accepted, use the existing scoped settlement and release; do not submit a replacement. If a runner restart leaves no owned attempt to reconcile, the phase stays parked: do not launch or signal another check or infer the old process is gone.
 
 Once the exact transition commits, local `repair`, `blocked`, `check-timeout` and `reconcile` notices carry a run basename and revision. A reconciliation notice also carries the pending phase; read the journal status for the diagnostic rather than parsing raw compiler or remote text. Deduplicate by topic, run, revision and pending phase, then check the authoritative row. Timeout becomes `release` with `out_of_time`, not `repair`; pending does not authorize replay. Older unstructured notices prompt an inventory check, not routing by gap alone. Only notify the original Worker for a still-current `repair`, and keep exact-head upstream feedback separate. A matched notice is not proof a designated idle turn handled it.
 

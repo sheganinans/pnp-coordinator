@@ -557,7 +557,7 @@ def request_check_cancel(work, run, revision, sha256, evidence, now=None):
     desk.require(type(revision) is int and revision > 0, "expected a positive checking revision")
     desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
     desk.require(isinstance(evidence, str) and evidence.strip() and len(evidence.encode()) <= MAX_EVIDENCE,
-                 "provide the original lead's short known-invalid evidence")
+                 "provide short evidence for invalidating this check")
     _, run = _run_paths(work, run)
     desk._guard_stop(work)
     with desk._local_writer(work) as db:
@@ -567,7 +567,7 @@ def request_check_cancel(work, run, revision, sha256, evidence, now=None):
                if _has_table(db) else None)
         desk.require(_check_cancellable(db, work, row, now), "only the exact live active check without effects can be cancelled")
         if row["phase"] == "checking":
-            message = _diagnostic(row, f"Operator requested cancellation of known-invalid bytes: {evidence.strip()}")
+            message = _diagnostic(row, f"Operator invalidated this check: {evidence.strip()}")
             db.execute("UPDATE lead_job SET phase=?,message=? WHERE lease=?",
                        (CHECK_CANCELLING, message, row["lease"]))
             row = db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone()
