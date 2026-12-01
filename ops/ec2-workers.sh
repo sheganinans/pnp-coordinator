@@ -61,6 +61,8 @@ case ${1:-status} in
             printf 'cd -- %q\n' "$root"
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u lifecycle_runner.py check-runtime
             printf '\n'
+            printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u lifecycle_runner.py warm-object-cache
+            printf '\n'
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u desk.py disarm
             printf '\n'
         fi

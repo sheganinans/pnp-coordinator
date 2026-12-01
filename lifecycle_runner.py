@@ -317,6 +317,7 @@ def main():
                      help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
     sub.add_parser('status', help='inspect recent redacted runs and phase timings')
     sub.add_parser('check-runtime', help='check destination Bubblewrap and pinned Lean layout without opening the desk')
+    sub.add_parser('warm-object-cache', help='seed the verifier cache from the trusted local accepted ref')
     retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
@@ -329,6 +330,16 @@ def main():
         if args.command == 'check-runtime':
             publisher._sandbox_runtime(desk.WORK)
             print('lifecycle runtime available')
+            return
+        if args.command == 'warm-object-cache':
+            try:
+                base = publisher._base(desk.WORK)
+                publisher._accepted_objects(desk.WORK, base)
+            except publisher.PublishError as exc:
+                p.exit(1, f'verifier object cache warmup failed: {exc}\n')
+            except LOCAL_FAILURE:
+                p.exit(1, 'verifier object cache warmup failed: check local checkout and cache access\n')
+            print('verifier accepted-object cache warmed')
             return
         if args.command == 'status':
             print(json.dumps(lifecycle.inventory(desk.WORK)))

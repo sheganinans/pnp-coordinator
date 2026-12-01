@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import os
 from pathlib import Path
 import shlex
@@ -6,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import lifecycle_runner as runner
 
 
 class OmpRestorePlanTests(unittest.TestCase):
@@ -26,19 +31,20 @@ class OmpRestorePlanTests(unittest.TestCase):
         return subprocess.run(['bash', str(self.script), *args], cwd=self.root.parent,
                               env=self.env, capture_output=True, text=True)
 
-    def test_restore_emits_disarm_then_only_selected_services(self):
+    def test_restore_emits_runtime_and_cache_preflights_before_disarm_and_services(self):
         runtime = Path(self.env['XDG_STATE_HOME']) / 'pnp/runtime'
         python = str(runtime / 'python/bin/python3')
         for args, level in (((), 'solid'), (('solid',), 'solid'), (('warmup',), 'warmup')):
             with self.subTest(args=args):
                 plan = self.plan('plan-restore', *args)
                 self.assertEqual(plan.returncode, 0, plan.stderr)
-                start, guard, cd, preflight, disarm, *units, end = map(shlex.split, plan.stdout.splitlines())
+                start, guard, cd, preflight, warm, disarm, *units, end = map(shlex.split, plan.stdout.splitlines())
                 self.assertEqual((start, guard, cd, end),
                                  (['('], ['set', '-e'], ['cd', '--', str(self.root)], [')']))
                 self.assertEqual(disarm[0], 'env')
                 self.assertEqual(disarm[-4:], [python, '-u', 'desk.py', 'disarm'])
                 self.assertEqual(preflight, disarm[:-2] + ['lifecycle_runner.py', 'check-runtime'])
+                self.assertEqual(warm, disarm[:-2] + ['lifecycle_runner.py', 'warm-object-cache'])
                 self.assertIn(f'PNP_BWRAP={self.root}/.workdir/lifecycle-bwrap/bin/bwrap', preflight)
                 self.assertIn('OMP_PROFILE=pnp-live', disarm)
                 self.assertIn(f'XDG_STATE_HOME={self.env["XDG_STATE_HOME"]}', disarm)
@@ -92,6 +98,59 @@ class OmpRestorePlanTests(unittest.TestCase):
         (work / 'runtime').symlink_to('runtime-install.new', target_is_directory=True)
         preflight = check()
         self.assertEqual(preflight.returncode, 0, preflight.stderr)
+
+    def test_warm_object_cache_reports_missing_trusted_checkout(self):
+        work = self.root / '.workdir'
+        with (patch.object(runner.desk, 'WORK', work),
+              patch.object(sys, 'argv', ['lifecycle_runner.py', 'warm-object-cache']),
+              redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(SystemExit) as stopped):
+            runner.main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(stderr.getvalue(), 'verifier object cache warmup failed: '
+                         'expected a direct trusted proof checkout under .workdir\n')
+        self.assertFalse(work.exists())
+
+    @unittest.skipUnless(shutil.which('git'), 'local Git required')
+    def test_warm_object_cache_uses_accepted_ref_and_skips_an_already_warm_pin(self):
+        work = self.root / '.workdir'
+        base = work / 'proofs'
+        base.mkdir(parents=True)
+        cache = work / 'verifier-objects.git'
+        pub = runner.publisher
+        git = Path(shutil.which('git')).resolve()
+        with (patch.object(runner.desk, 'WORK', work),
+              patch.object(runner.desk, 'authority', side_effect=AssertionError('opened desk authority')),
+              patch.object(runner, 'Runner', side_effect=AssertionError('opened lifecycle ledger')),
+              patch.object(pub, '_sandbox_runtime', side_effect=AssertionError('checked sandbox runtime')),
+              patch.object(pub, '_tool', return_value=git),
+              patch.object(sys, 'argv', ['lifecycle_runner.py', 'warm-object-cache']),
+              redirect_stdout(io.StringIO()) as stdout):
+            pubgit = pub._git
+            pubgit(base, 'init', '-q', '--object-format=sha1', '--template=')
+            pubgit(base, 'config', 'user.name', 'Fixture')
+            pubgit(base, 'config', 'user.email', 'fixture@example.net')
+            (base / 'accepted').write_bytes(b'fixture\n')
+            pubgit(base, 'add', 'accepted')
+            pubgit(base, 'commit', '-qm', 'accepted')
+            accepted = pub._digest(pubgit(base, 'rev-parse', 'HEAD'))
+            pubgit(base, 'update-ref', pub.UPSTREAM_REF, accepted)
+            pubgit(base, 'commit', '--allow-empty', '-qm', 'checker checkout')
+
+            runner.main()
+            self.assertEqual(pubgit(cache, 'for-each-ref', '--format=%(refname) %(objectname)'),
+                             f'{pub.CACHE_REF} {accepted}\n'.encode())
+            self.assertEqual(pubgit(cache, 'show', f'{pub.CACHE_REF}:accepted'), b'fixture\n')
+            for name in ('alternates', 'http-alternates'):
+                self.assertFalse(os.path.lexists(cache / 'objects/info' / name))
+            ref = cache / pub.CACHE_REF
+            before = ref.stat()
+            with patch.object(pub, '_git', wraps=pubgit) as operations:
+                runner.main()
+            self.assertFalse(any('fetch' in op.args for op in operations.call_args_list))
+            after = ref.stat()
+            self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            self.assertEqual(stdout.getvalue().splitlines(), ['verifier accepted-object cache warmed'] * 2)
 
     def test_restore_rejects_invalid_selection_without_printing_commands(self):
         for args in (('',), ('hard',), ('warmup', 'desk')):
