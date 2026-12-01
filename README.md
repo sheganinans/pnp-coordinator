@@ -26,6 +26,14 @@ For live grants, configure `"scratch_volume":{"root":"/mnt/pnp-data/pnp-gleam-sc
 
 On EC2 the root-owned `mnt-pnp\x2ddata-pnp\x2dgleam\x2dscratch.mount` unit is linked into `multi-user.target` under `/usr/local/lib/systemd/system/` and depends on the existing data mount. Do not truncate, sparsify, resize, copy over, or remount the live image to adjust capacity. The storage owner must qualify a replacement as a fresh generation rather than move an active scratch root.
 
+For a fresh EC2 worker generation, Proof Ops provisions the leaf as `ace` before starting the unit:
+
+```sh
+sudo -n -- /usr/local/libexec/pnp-prepare-generation-scratch "$GENERATION"
+```
+
+The host's NixOS provisioning rule authorizes this root-owned helper, not general root access. The helper refuses existing paths, symlinks, traversal and wrong mounts. Independently confirm that `/mnt/pnp-data/pnp-gleam-scratch/$GENERATION` is an empty, non-symlink `ace:ace` directory at mode `0700` on the approved mount, and bind that exact leaf in `scratch_volume.root`. If the helper refuses or its result is uncertain, reconcile the exact leaf and any existing generation binding without deleting or reusing it. This is workspace preparation only; it does not launch workers or change the active route.
+
 The startup `pin` is the bootstrap environment for persistent reads, research trees, old replay grants, and replay starts without an explicit pin. The owner may register another verified, immutable snapshot with `register_proof_inputs`; `start` can select it by exact `proof_pin`. A grant or research tree binds its environment at admission for all descendants. The same pin cannot be registered against different paths. An unknown pin refuses the entire admission. Retain the registered source, checker and compiled roots until all referencing work and required evidence are retired; registration is not a Git or toolchain attestation. `status.data.scopes` reports each open workspace's own pin; `status.data.proof_pin` is the bootstrap pin.
 
 For an EC2 rehearsal, run one standalone daemon under systemd with isolated state on EBS. An optional Omp session in tmux is an operator console: run the CLI from it, stage changes in a separate checkout, and load only reviewed artifacts. Neither tmux nor the operator connection owns or wakes proof work.
