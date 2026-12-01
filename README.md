@@ -72,6 +72,20 @@ Resume with `./proof-runtime events STATE AFTER` on the same journal. `data.even
 
 Every request uses the existing private Unix socket. The JSON envelope is `{"version":1,"command":"...","...":"command fields"}`; `version` defaults to `1`. The host validates the envelope and handles the privileged loader; the loop interprets the other command names and renders views. A reviewed loop can add a view or change event filters without changing the transport. Read-only views do not enqueue work; accepted-for-processing control requests are audited by command name, without raw arguments. No stream, console daemon, or Omp session is required.
 
+### Omp runtime dashboard
+
+The optional `tools/gleam-dashboard.ts` extension is a read-only observer, not a second coordinator. Load it into Omp with `--extension /absolute/reviewed/tools/gleam-dashboard.ts`. Use `/gleam connect` for the existing laptop SSH route, `/gleam` for the detailed view, and `/gleam disconnect` to stop that session's reader. The same extension can use local collection in an EC2 tmux console. The collector uses the already installed Omp Bun engine; it installs no remote service and makes no model, desk, GitHub, or lease-renewal requests.
+
+For explicit auto-attachment, put `{"enabled":true,"mode":"ssh"}` in the operator checkout's `.omp/gleam-dashboard.json`; optional `sshConfig` is an absolute path (default `<cwd>/.workdir/ec2/ssh_config`). Use `"mode":"local"` on EC2. Alternatively set `PNP_GLEAM_DASHBOARD=ssh|local` before starting Omp; it takes precedence. Only main sessions attach. Disabling the extension or closing/switching the session stops its reader, not the runtime. Keep the collector and both TypeScript siblings together.
+
+The compact view distinguishes active proof trees, charged holdings, pending takes, owner pause, persisted STOP, upstream marker/freshness, and observation age. The detail view groups each held gap by its original owning generation and shows the lead and specialists, exact current attempt lane/state/times, last observed activity, acknowledged beat/expiry, publication, and release/closure state. A specialist does not consume another proof slot. A queued release or elapsed lease is not confirmed release.
+
+Only current, bound observations support activity claims. Missing sources, changed bindings, disconnected transport, and stale snapshots remain visible; they must not render as free slots or healthy workers. Runtime generations can differ from the future intake route and from repository `main`. Boot and active loop digests are separate facts.
+
+This view reads bounded, owner-private journal projections and read-only runtime status. Independent databases are sampled, not one fleet-wide transaction. It never prints lease credentials, prompts, command bodies, tool output, or private configuration. Opening the view and refreshing it do not acknowledge messages or trigger an agent turn. Dashboard observation is separate from durable actionable alert delivery.
+
+Targeted checks: `bun test ./tools/test_gleam_dashboard_snapshot.ts ./tools/test_gleam_dashboard.ts` using Bun 1.4.5 and the matching Omp 19.1 SDK dependencies for the TUI import. Fixtures exercise original-generation ownership, five charged versus two executing trees, specialist execution, pending takes, release uncertainty, acknowledged versus recovered beats, STOP recovery with a retained latch, changing bindings, query-only access, unknown values, stale snapshots and narrow layouts. They do not prove production deployment or provider performance; verify the actual Omp widget and per-slot view separately.
+
 ### Runtime alerts into Omp
 
 Persistent agents use `report` for a durable operator update. To alert one Omp session, run the following as that session's background Bash job with `notify: "^gleam-report "` and `timeout: 0`, using the already trusted SSH host and authorized runtime account:

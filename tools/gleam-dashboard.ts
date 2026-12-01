@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { matchesKey, truncateToWidth } from '@oh-my-pi/pi-tui';
 import type { DashboardSnapshot } from './gleam-dashboard-types';
-import { displayText, renderDashboard, renderDashboardWidget, type DashboardViewState } from './gleam-dashboard-view';
+import { connectionLabel, displayText, renderDashboard, renderDashboardWidget, type DashboardViewState } from './gleam-dashboard-view';
 
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_SOURCE_BYTES = 256 * 1024;
@@ -86,8 +86,12 @@ export default function gleamDashboard(api: ExtensionAPI): void {
   const state: DashboardViewState = { snapshot: null, status: 'disconnected', detail: '' };
 
   function repaint(): void {
-    if (context && configuration && context.mode === 'tui') {
-      context.ui.setWidget(WIDGET, () => ({ render: width => renderDashboardWidget(state, width), invalidate() {} }));
+    if (context && configuration) {
+      if (context.mode === 'tui') {
+        context.ui.setWidget(WIDGET, () => ({ render: width => renderDashboardWidget(state, width), invalidate() {} }));
+      } else if (context.mode === 'rpc') {
+        context.ui.setWidget(WIDGET, renderDashboardWidget(state, 100));
+      }
     }
     for (const render of repaints) render();
   }
@@ -258,7 +262,7 @@ export default function gleamDashboard(api: ExtensionAPI): void {
           page = Math.min(page, state.snapshot?.slots.length ?? 0);
           const lines = renderDashboard(state, width, page);
           offset = Math.max(0, Math.min(offset, lines.length - lastHeight));
-          const header = `Gleam | ${page === 0 ? 'Overview' : `Held tree ${page}/${state.snapshot?.slots.length ?? '?'}`} | ${offset + 1}-${Math.min(offset + lastHeight, lines.length)}/${lines.length}`;
+          const header = `Gleam ${connectionLabel(state)} | ${page === 0 ? 'Overview' : `Held tree ${page}/${state.snapshot?.slots.length ?? '?'}`} | ${offset + 1}-${Math.min(offset + lastHeight, lines.length)}/${lines.length}`;
           return [truncateToWidth(header, width), ...lines.slice(offset, offset + lastHeight), truncateToWidth('Tab/Shift+Tab: tree | Up/Down/PgUp/PgDn: scroll | Esc: close', width)];
         },
         invalidate() {},

@@ -32,12 +32,12 @@ export function elapsed(ms: number | null): string {
 const age = (at: number | null, now: number) => at === null ? '?' : at > now ? 'clock ahead' : `${elapsed(now - at)} ago`;
 const timestamp = (at: number | null) => at === null ? '?' : new Date(at).toISOString();
 
-export function dashboardCounts(snapshot: DashboardSnapshot): { working: number; unknown: number | null; held: number | null; headroom: number | null } {
+export function dashboardCounts(snapshot: DashboardSnapshot): { working: number | null; unknown: number | null; held: number | null; headroom: number | null } {
   const charged = snapshot.owner.available ? snapshot.owner.charged : null;
   const pending = snapshot.owner.available ? snapshot.owner.pendingTakes : null;
   const held = charged === null || pending === null || pending > charged ? null : charged - pending;
   const known = snapshot.slots.filter(slot => slot.available && slot.working !== null);
-  const working = known.filter(slot => slot.working === true).length;
+  const working = snapshot.owner.available ? known.filter(slot => slot.working === true).length : null;
   const unknown = held === null ? null : Math.max(0, held - known.length);
   const capacity = snapshot.owner.available ? snapshot.owner.capacity : null;
   return { working, unknown, held, headroom: capacity === null || charged === null ? null : Math.max(0, capacity - charged) };
@@ -50,11 +50,15 @@ function stopLine(snapshot: DashboardSnapshot): string {
   return `STOP marker=${snapshot.stop.marker} (${snapshot.stop.freshness}); latch=${fact(owner.available ? owner.stopped : null, 'SET', 'clear')}; armed=${fact(owner.available ? owner.armed : null, 'yes', 'no')}; pause=${paused.length ? paused.join(', ') : unknownPause ? '?' : snapshot.generations.length ? 'none' : '?'}`;
 }
 
-function observation(state: DashboardViewState, now: number): string {
+export function connectionLabel(state: DashboardViewState, now = Date.now()): string {
   const snapshot = state.snapshot;
   const stale = snapshot !== null && (now - snapshot.observedAt > STALE_AFTER_MS || snapshot.observedAt > now);
-  const status = state.status === 'live' ? stale ? 'STALE' : 'LIVE' : state.status.toUpperCase();
-  return `Gleam ${status} | observed ${snapshot ? age(snapshot.observedAt, now) : 'never'}${state.status !== 'live' && snapshot ? ' (last snapshot retained)' : ''}`;
+  return state.status === 'live' ? stale ? 'STALE' : 'LIVE' : state.status.toUpperCase();
+}
+
+function observation(state: DashboardViewState, now: number): string {
+  const snapshot = state.snapshot;
+  return `Gleam ${connectionLabel(state, now)} | observed ${snapshot ? age(snapshot.observedAt, now) : 'never'}${state.status !== 'live' && snapshot ? ' (last snapshot retained)' : ''}`;
 }
 
 export function renderDashboardWidget(state: DashboardViewState, width: number, now = Date.now()): string[] {
@@ -62,7 +66,7 @@ export function renderDashboardWidget(state: DashboardViewState, width: number, 
   const lines = [observation(state, now)];
   if (snapshot) {
     const totals = dashboardCounts(snapshot);
-    lines.push(`Working ${totals.working}${totals.unknown === null || totals.unknown > 0 ? ' known' : ''} | held ${count(totals.held)} | charged ${count(snapshot.owner.available ? snapshot.owner.charged : null)}/${count(snapshot.owner.available ? snapshot.owner.capacity : null)} | unknown ${count(totals.unknown)} | headroom ${count(totals.headroom)}`);
+    lines.push(`Working ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known' : ''} | held ${count(totals.held)} | charged ${count(snapshot.owner.available ? snapshot.owner.charged : null)}/${count(snapshot.owner.available ? snapshot.owner.capacity : null)} | unknown ${count(totals.unknown)} | headroom ${count(totals.headroom)}`);
     lines.push(stopLine(snapshot));
     lines.push(`ObservedAt ${timestamp(snapshot.observedAt)} | /gleam details`);
   } else lines.push('Working ? | held ? | unknown ? | /gleam connect');
@@ -115,7 +119,7 @@ export function renderDashboard(state: DashboardViewState, width: number, page =
     const totals = dashboardCounts(snapshot);
     const owner = snapshot.owner;
     lines.push('OVERVIEW',
-      `Working trees ${totals.working}${totals.unknown === null || totals.unknown > 0 ? ' known (others uncertain)' : ''}; held ${count(totals.held)}; charged ${count(owner.available ? owner.charged : null)}/${count(owner.available ? owner.capacity : null)}; unknown ${count(totals.unknown)}; headroom ${count(totals.headroom)}`,
+      `Working trees ${count(totals.working)}${totals.working !== null && (totals.unknown === null || totals.unknown > 0) ? ' known (others uncertain)' : ''}; held ${count(totals.held)}; charged ${count(owner.available ? owner.charged : null)}/${count(owner.available ? owner.capacity : null)}; unknown ${count(totals.unknown)}; headroom ${count(totals.headroom)}`,
       `Owner ${owner.available ? 'available' : 'UNAVAILABLE'} | PID ${count(owner.available ? owner.pid : null)} | pending takes ${count(owner.available ? owner.pendingTakes : null)} | pending operations ${count(owner.available ? owner.pendingOperations : null)}`,
       stopLine(snapshot), `STOP checked ${timestamp(snapshot.stop.checkedAt)} | persisted reason ${text(snapshot.stop.reason)} (not proof of upstream cause)`,
       `Future admission route ${snapshot.route.available ? text(snapshot.route.active) : 'UNKNOWN'} (never replaces an existing grant\'s original generation)`,
