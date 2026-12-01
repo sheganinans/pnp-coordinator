@@ -480,8 +480,8 @@ fn handle(state: State, event: Event) -> State {
     }
     runtime.EffectFinished(claim, observed, metrics) -> {
       let state = observe_limit(state, observed)
-      let next = interpret(claim.agent, observed)
-      let _ = store.complete(state.db, claim, next, metrics)
+      let _ =
+        complete_effect(state.db, claim, state.config.provider, observed, metrics)
       state
     }
     runtime.BackgroundFailed(_) | runtime.Wake(_) -> state
@@ -602,7 +602,7 @@ fn plan(state: State, claim: store.Claim) -> Plan {
             // A reload can change which resource lane a queued tool needs.
             False -> Local(store.Ready(plan_lane(next), a.action))
           }
-        Error(reason) -> Local(store.Reply(reason))
+        Error(error) -> Local(store.Reply(action_error_reason(error)))
       }
   }
 }
@@ -665,13 +665,58 @@ fn encode_step(step: Dynamic) -> StringTree
 @external(erlang, "proof_provider_ffi", "strict_json")
 fn strict_action_json(body: String) -> Result(Dynamic, Nil)
 
-fn parse_tool(a: store.Agent, body: String) -> Result(Plan, String) {
+type ActionError {
+  MalformedActionJson
+  InvalidActionStructure
+  OversizedAction
+  RejectedAction(String)
+}
+
+fn parse_tool(a: store.Agent, body: String) -> Result(Plan, ActionError) {
   case string.byte_size(body) <= 65_536 {
-    True ->
-      strict_action_json(body)
-      |> result.try(fn(step) { decode.run(step, tool(a)) |> result.replace_error(Nil) })
-      |> tool_result
-    False -> Error("action exceeds 64 KiB")
+    True -> {
+      use step <- result.try(
+        strict_action_json(body) |> result.replace_error(MalformedActionJson),
+      )
+      use decoded <- result.try(
+        decode.run(step, tool(a)) |> result.replace_error(InvalidActionStructure),
+      )
+      result.map_error(decoded, RejectedAction)
+    }
+    False -> Error(OversizedAction)
+  }
+}
+
+fn action_error_reason(error: ActionError) -> String {
+  case error {
+    MalformedActionJson | InvalidActionStructure ->
+      "invalid action JSON or arguments"
+    OversizedAction -> "action exceeds 64 KiB"
+    RejectedAction(reason) -> reason
+  }
+}
+
+fn action_diagnostic(error: ActionError) -> store.ModelDiagnostic {
+  case error {
+    MalformedActionJson -> store.MalformedAction
+    InvalidActionStructure | OversizedAction -> store.ActionStructureRejected
+    RejectedAction("Read-only reviewers report to their parent")
+    | RejectedAction("checkpoint is only available to an ordinary proof lead") ->
+      store.ActionRoleRejected
+    RejectedAction("proof grants use the generation model")
+    | RejectedAction("read path must be relative to the pinned source")
+    | RejectedAction("unavailable solver")
+    | RejectedAction("finish.arg must be exactly one allowed desk reason; keep evidence separately") ->
+      store.ActionPolicyRejected
+    RejectedAction("missing or oversized tool argument")
+    | RejectedAction("expected a solver executable and optional arguments")
+    | RejectedAction("expected a top-level scratch .lean file")
+    | RejectedAction("write requires a top-level scratch basename and bounded text")
+    | RejectedAction("expected an exact grant scope")
+    | RejectedAction("expected an exact scope") -> store.ActionStructureRejected
+    // The interpreter cannot distinguish an unknown action from a known
+    // action unavailable to this role in the shared catch-all.
+    RejectedAction(_) -> store.ActionRejected
   }
 }
 
@@ -1008,36 +1053,52 @@ fn maintainer_charter() -> String {
   <> "Distinguish staged, active, and verified. Record the active digest and the first matching production observation that would verify the change; do not manufacture live traffic. Roll back a regression through the authorized path without interrupting proofs. Deduplicate unchanged evidence, default to one active improvement, and otherwise wait for a material event or bounded reconciliation timer. Report decisions, blockers, and verified outcomes, not every observation."
 }
 
-fn interpret(agent: store.Agent, observed: EffectResult) -> store.Transition {
-  case observed {
-    ModelResult(_, Ok(turn)) -> model_action(agent, turn.body)
-    ModelResult(_, Error(provider.Unknown(reason))) -> store.Uncertain(reason)
-    ModelResult(_, Error(provider.Limited(_))) ->
-      store.Failed("Provider rate limited this request; not replayed")
-    ToolResult(Ok(outcome)) -> store.Reply(tool_reply(outcome))
+@internal
+pub fn complete_effect(
+  db: store.Db,
+  claim: store.Claim,
+  config: Option(provider.Config),
+  observed: EffectResult,
+  metrics: store.Metrics,
+) -> Result(Nil, String) {
+  let #(transition, diagnostic) = case observed {
+    ModelResult(_, Ok(turn)) -> case parse_tool(claim.agent, turn.body) {
+      Ok(Local(store.Checkpoint(_))) -> #(store.QueueCheckpoint(turn.body), None)
+      Ok(next) -> #(store.Ready(plan_lane(next), turn.body), None)
+      Error(error) ->
+        #(store.Reply(action_error_reason(error)), Some(action_diagnostic(error)))
+    }
+    ModelResult(_, Error(failure)) -> {
+      let diagnostic = provider.failure_diagnostic(config, failure)
+      let transition = case failure, diagnostic {
+        provider.Limited(_), _ ->
+          store.Failed("Provider rate limited this request; not replayed")
+        provider.Unknown(_), store.UnclassifiedProviderFailure ->
+          store.Uncertain("model provider failure was not classified")
+        provider.Unknown(reason), _ -> store.Uncertain(reason)
+      }
+      #(transition, Some(diagnostic))
+    }
+    ToolResult(Ok(outcome)) -> #(store.Reply(tool_reply(outcome)), None)
     ToolResult(Error(reason)) | FreezeResult(Error(reason)) ->
-      store.Reply(reason)
-    FreezeResult(Ok(#(path, digest))) -> store.Frozen(path, digest)
+      #(store.Reply(reason), None)
+    FreezeResult(Ok(#(path, digest))) -> #(store.Frozen(path, digest), None)
     VerifyResult(Ok(#(digest, verdict, outcome))) ->
-      store.Verdict(
-        digest,
-        verdict,
-        "Local verdict (not publication/upstream acceptance): "
-          <> verdict
-          <> "\n"
-          <> tool_reply(outcome),
+      #(
+        store.Verdict(
+          digest,
+          verdict,
+          "Local verdict (not publication/upstream acceptance): "
+            <> verdict
+            <> "\n"
+            <> tool_reply(outcome),
+        ),
+        None,
       )
-    VerifyResult(Error(reason)) -> store.Uncertain(reason)
-    runtime.DiscussionResult(outcome) -> store.Reply(discussion_reply(outcome))
+    VerifyResult(Error(reason)) -> #(store.Uncertain(reason), None)
+    runtime.DiscussionResult(outcome) -> #(store.Reply(discussion_reply(outcome)), None)
   }
-}
-
-fn model_action(agent: store.Agent, body: String) -> store.Transition {
-  case parse_tool(agent, body) {
-    Ok(Local(store.Checkpoint(_))) -> store.QueueCheckpoint(body)
-    Ok(next) -> store.Ready(plan_lane(next), body)
-    Error(reason) -> store.Reply(reason)
-  }
+  store.complete_observed(db, claim, transition, metrics, diagnostic)
 }
 
 fn tool_reply(outcome: sandbox.Outcome) -> String {
@@ -2325,6 +2386,7 @@ fn severity_of(kind: String) -> String {
     "agent_failed" | "candidate_infrastructure_fault" | "loop_policy_paused" -> "error"
     "uncertain" | "agent_uncertain" | "discussion_write_fenced" | "discussion_watch_failed"
     | "loop_policy_failed" | "loop_rolled_back" -> "warning"
+    kind if kind == store.model_diagnostic_kind -> "warning"
     _ -> "info"
   }
 }
@@ -2336,6 +2398,7 @@ fn event_json(event: facts.Event) -> json.Json {
     | "started" | "finished" | "message" | "model_account"
     | "discussion_watch_advanced" | "discussion_write_fenced"
     | "discussion_write_reconciled" -> event.detail
+    kind if kind == store.model_diagnostic_kind && event.attempt > 0 -> event.detail
     _ -> ""
   }
   json.object([

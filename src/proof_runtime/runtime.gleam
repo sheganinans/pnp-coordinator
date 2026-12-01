@@ -1631,13 +1631,17 @@ fn worker_down(host: Host, pid: process.Pid) -> #(Host, Option(Event)) {
           store.note(host.db, a.scope, a.id, "attempt_worker_exited",
             int.to_string(os.monotonic_ms() - at) <> " ms after cancel")
         None -> {
-          let _ = store.complete(
+          let _ = store.complete_observed(
             host.db, job.claim,
             case a.lane {
               "discussion" -> store.Reply("Discussion attempt interrupted; inspect pending write before sending again.")
               _ -> store.Uncertain("effect owner exited before a result committed")
             },
             store.Metrics(-1, -1, -1, -1, -1, -1, -1, None),
+            case a.lane {
+              "model" -> Some(store.ModelWorkerExited)
+              _ -> None
+            },
           )
           Nil
         }
@@ -1681,13 +1685,17 @@ fn start_job(host: Host, claim: store.Claim, effect: Effect) -> Host {
       Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None)))
     }
     Error(_) -> {
-      let _ = store.complete(
+      let _ = store.complete_observed(
         host.db, claim,
         case claim.agent.lane {
           "discussion" -> store.Reply("Discussion worker unavailable; inspect pending write before sending again.")
           _ -> store.Uncertain("failed to establish supervised attempt ownership")
         },
         store.Metrics(-1, -1, -1, -1, -1, -1, -1, None),
+        case claim.agent.lane {
+          "model" -> Some(store.ModelWorkerUnavailable)
+          _ -> None
+        },
       )
       process.send(host.inbox, Tick)
       host

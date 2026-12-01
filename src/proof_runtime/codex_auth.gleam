@@ -12,7 +12,8 @@ import proof_runtime/os
 
 const provider = "openai-codex"
 const usage_error = "Codex: OAuth broker usage not qualified"
-const credential_error = "Codex: OAuth broker credential not qualified"
+pub const credential_preflight_error = "Codex: OAuth broker credential not qualified"
+pub const credential_refresh_error = "Codex: OAuth broker credential refresh not qualified"
 
 pub type Credential {
   Credential(access: String, account: String, residency: Option(String))
@@ -41,16 +42,21 @@ fn broker(method: String, path: String, token_file: String) -> Result(String, St
 fn rfc3339_ms(value: String) -> Int
 
 pub fn credential(token_file: String, id: Int, scope: String) -> Result(Credential, String) {
-  use data <- result.try(broker("GET", "/v1/snapshot", token_file))
+  use data <- result.try(
+    broker("GET", "/v1/snapshot", token_file)
+    |> result.replace_error(credential_preflight_error),
+  )
   let decoder = {
     use now <- decode.field("serverNowMs", decode.int)
     use entries <- decode.field("credentials", decode.list(stored()))
     decode.success(#(now, entries))
   }
-  use #(now, entries) <- result.try(json.parse(data, decoder) |> result.replace_error(credential_error))
+  use #(now, entries) <- result.try(
+    json.parse(data, decoder) |> result.replace_error(credential_preflight_error),
+  )
   use entry <- result.try(case list.filter(entries, fn(e) { e.id == id }), now > 0 {
     [entry], True if entry.provider == provider -> Ok(entry)
-    _, _ -> Error(credential_error)
+    _, _ -> Error(credential_preflight_error)
   })
   use _ <- result.try(case list.any(entry.holds, fn(hold) {
     { hold.provider == provider || hold.provider == provider <> ":oauth" }
@@ -58,21 +64,27 @@ pub fn credential(token_file: String, id: Int, scope: String) -> Result(Credenti
       && hold.until > now
   }) {
     False -> Ok(Nil)
-    True -> Error(credential_error)
+    True -> Error(credential_preflight_error)
   })
-  use oauth <- result.try(option.to_result(entry.oauth, credential_error))
+  use oauth <- result.try(option.to_result(entry.oauth, credential_preflight_error))
   case oauth.expires <= os.millis() + 30_000 {
-    False -> access(oauth)
-    True -> {
-      let path = "/v1/credential/" <> int.to_string(id) <> "/refresh"
-      use data <- result.try(broker("POST", path, token_file))
-      use fresh <- result.try(json.parse(data, decode.field("entry", stored(), decode.success))
-        |> result.replace_error(credential_error))
-      case fresh.id == id && fresh.provider == provider, fresh.oauth {
-        True, Some(oauth) -> access(oauth)
-        _, _ -> Error(credential_error)
-      }
-    }
+    False -> access(oauth, credential_preflight_error)
+    True -> refresh_credential(token_file, id)
+  }
+}
+
+fn refresh_credential(token_file: String, id: Int) -> Result(Credential, String) {
+  let path = "/v1/credential/" <> int.to_string(id) <> "/refresh"
+  use data <- result.try(
+    broker("POST", path, token_file) |> result.replace_error(credential_refresh_error),
+  )
+  use fresh <- result.try(
+    json.parse(data, decode.field("entry", stored(), decode.success))
+    |> result.replace_error(credential_refresh_error),
+  )
+  case fresh.id == id && fresh.provider == provider, fresh.oauth {
+    True, Some(oauth) -> access(oauth, credential_refresh_error)
+    _, _ -> Error(credential_refresh_error)
   }
 }
 
@@ -107,12 +119,12 @@ fn oauth() -> decode.Decoder(OAuth) {
   }
 }
 
-fn access(oauth: OAuth) -> Result(Credential, String) {
+fn access(oauth: OAuth, invalid: String) -> Result(Credential, String) {
   use payload <- result.try(case string.split(oauth.access, "."), oauth.expires > os.millis() {
     [_, payload, _], True -> bit_array.base64_url_decode(payload)
       |> result.try(bit_array.to_string)
-      |> result.replace_error(credential_error)
-    _, _ -> Error(credential_error)
+      |> result.replace_error(invalid)
+    _, _ -> Error(invalid)
   })
   let claims = decode.field("https://api.openai.com/auth", {
     use id <- decode.field("chatgpt_account_id", decode.string)
@@ -127,12 +139,12 @@ fn access(oauth: OAuth) -> Result(Credential, String) {
     }
     decode.success(#(id, residency))
   }, decode.success)
-  use #(account, residency) <- result.try(json.parse(payload, claims) |> result.replace_error(credential_error))
+  use #(account, residency) <- result.try(json.parse(payload, claims) |> result.replace_error(invalid))
   // The OAuth endpoint verifies the token. Local claim extraction only fences
   // routing against the account the already-authenticated broker selected.
   case account != "" && option.unwrap(oauth.account, account) == account {
     True -> Ok(Credential(oauth.access, account, residency))
-    False -> Error(credential_error)
+    False -> Error(invalid)
   }
 }
 

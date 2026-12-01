@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Run local, provider-free managed admission and proof-context checks."""
+"""Rehearse managed first-read and model context inside a loopback-only sandbox."""
+import base64
+from contextlib import contextmanager
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -26,29 +32,130 @@ def sha(text):
 OBSERVATION = 'Replay exhausted exactly fixture inputs 0 through 7.'
 
 
-def mock_bridge(capture):
-    request = json.loads(sys.stdin.readline())
-    if request['op'] == 'refresh':
-        print(json.dumps({'ok': True, 'accounts': [
-            {'id': aid, 'remaining': 90, 'reset_expiry': 0} for aid in request['accounts']]}))
-        return
-    assert request['op'] == 'complete'
-    bodies = [item['body'] for item in request['context']]
-    first = not capture.exists()
-    fd = os.open(capture, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.write(fd, (json.dumps(bodies) + '\n').encode())
-    finally:
-        os.close(fd)
-    if first:
-        action = {'action': 'checkpoint', 'route': 'Bounded fixture replay',
-                  'observation': OBSERVATION, 'next_check': 'Test the changed premise exactly once.'}
-    elif any('close fixture run' in item for item in bodies):
-        action = {'action': 'finish', 'arg': 'missing_lemma'}
-    else:
-        action = {'action': 'await'}
-    print(json.dumps({'ok': True, 'body': json.dumps(action), 'input_tokens': 0,
-                      'output_tokens': 0}))
+def fixture_jwt():
+    claims = {'https://api.openai.com/auth': {'chatgpt_account_id': 'fixture-account'}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b'=').decode()
+    return 'e30.' + payload + '.fixture'
+
+
+@contextmanager
+def native_provider(top):
+    token = top / 'broker-token'
+    token.write_text('fixture-broker\n')
+    inetrc = top / 'inetrc'
+    inetrc.write_text('{lookup,[file]}.\n{host,{127,0,0,1},["chatgpt.com"]}.\n')
+    ca, ca_key, certificate, key, csr = [top / name for name in (
+        'ca.pem', 'ca-key.pem', 'server.pem', 'server-key.pem', 'server.csr')]
+
+    def openssl(*args):
+        subprocess.run(['openssl', *args], check=True, capture_output=True, timeout=10)
+
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+            '-subj', '/CN=First-read fixture only', '-addext', 'basicConstraints=critical,CA:true',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca, '-keyout', ca_key)
+    openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=chatgpt.com',
+            '-addext', 'subjectAltName=DNS:chatgpt.com', '-out', csr, '-keyout', key)
+    openssl('x509', '-req', '-in', csr, '-CA', ca, '-CAkey', ca_key, '-CAcreateserial',
+            '-copy_extensions', 'copy', '-days', '2', '-out', certificate)
+
+    jwt = fixture_jwt()
+    captures = {'priority': [], 'ultrafast': []}
+    injected = set()
+
+    class Base(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_):
+            pass
+
+        def reply(self, media, data):
+            self.send_response(200)
+            self.send_header('Content-Type', media)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(data)
+
+        def reply_json(self, data):
+            self.reply('application/json', json.dumps(data).encode())
+
+    class Broker(Base):
+        def do_POST(self):
+            assert self.headers['Authorization'] == 'Bearer fixture-broker'
+            assert self.path == '/v1/usage/stale?provider=openai-codex'
+            self.reply_json({'ok': True})
+
+        def do_GET(self):
+            assert self.headers['Authorization'] == 'Bearer fixture-broker'
+            now = int(time.time() * 1000)
+            if self.path == '/v1/snapshot':
+                self.reply_json({'serverNowMs': now, 'credentials': [{
+                    'id': 1, 'provider': 'openai-codex', 'credential': {
+                        'type': 'oauth', 'access': jwt, 'refresh': '__remote__',
+                        'expires': now + 3600000, 'accountId': 'fixture-account'}}]})
+            else:
+                assert self.path == '/v1/usage?provider=openai-codex'
+                self.reply_json({'generatedAt': now, 'reports': [{
+                    'provider': 'openai-codex', 'fetchedAt': now, 'metadata': {'credentialId': 1},
+                    'limits': [{'id': 'openai-codex:primary', 'scope': {'provider': 'openai-codex'},
+                                'amount': {'unit': 'percent', 'remaining': 90}}]}]})
+
+    class Responses(Base):
+        def do_POST(self):
+            assert self.path == '/backend-api/codex/responses'
+            assert self.headers['Authorization'] == 'Bearer ' + jwt
+            assert self.headers['ChatGPT-Account-Id'] == 'fixture-account'
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            tier = request['service_tier']
+            assert self.headers['X-Codex-Routing-Hint'] == 'model=gpt-6.2-sol;tier=' + tier
+            bodies = [part['text'] for item in request['input'] for part in item['content']]
+            first = not captures[tier]
+            captures[tier].append(bodies)
+            if first and tier == 'priority':
+                action = {'action': 'checkpoint', 'route': 'Bounded fixture replay',
+                          'observation': OBSERVATION,
+                          'next_check': 'Test the changed premise exactly once.'}
+            elif any('close fixture run' in item for item in bodies):
+                action = {'action': 'finish', 'arg': 'missing_lemma'}
+            else:
+                action = {'action': 'await'}
+            fault = next((tag for tag in ('malformed-fixture', 'structural-fixture', 'duplicate-fixture')
+                          if tag not in injected and any(tag in body for body in bodies)), None)
+            argument = 1 if fault == 'structural-fixture' else 'missing_lemma'
+            text = json.dumps({'action': 'finish', 'arg': argument} if fault else action)
+            if fault:
+                injected.add(fault)
+            if fault == 'malformed-fixture':
+                text += ' fixture-private-tail-must-not-be-diagnostic'
+            events = [
+                {'type': 'response.output_item.done', 'item': {
+                    'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+                    'content': [{'type': 'output_text', 'text': text}]}},
+                {'type': 'response.completed', 'response': {
+                    'status': 'completed', 'model': 'gpt-6.2-sol', 'service_tier': 'default'}},
+            ]
+            if fault == 'duplicate-fixture':
+                events.append(events[-1])
+            self.reply('text/event-stream',
+                       ''.join(f'data: {json.dumps(event)}\n\n' for event in events).encode())
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 14625), Broker) as broker, \
+            http.server.ThreadingHTTPServer(('127.0.0.1', 443), Responses) as responses:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        responses.socket = context.wrap_socket(responses.socket, server_side=True)
+        servers = (broker, responses)
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+        for thread in threads:
+            thread.start()
+        try:
+            yield token, inetrc, ca, captures
+        finally:
+            for server in servers:
+                server.shutdown()
+            for thread in threads:
+                thread.join()
 
 
 def wait_for(fn):
@@ -63,43 +170,38 @@ def wait_for(fn):
     raise AssertionError('fixture state did not arrive')
 
 
-def captured(path):
-    # The bridge appends each complete JSON line with one write.
-    return [json.loads(line) for line in path.read_text().splitlines()]
-
 
 def agent_phase(state, agent):
     with sqlite3.connect((state / 'runtime.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
         return db.execute('SELECT phase FROM agents WHERE id=?', (agent,)).fetchone()[0]
 
 
-def memory_fixture(top, base, start, intake, cli, document, registry):
+def memory_fixture(top, base, start, intake, cli, document, registry, token, captures):
     console = runpy.run_path(str(Path(__file__).with_name('maintainer-chat.py')))
     call = console['request']
     old, new = top / 'm1', top / 'm2'
-    cap, cap2 = top / 'first-capture', top / 'second-capture'
+    old_turns, new_turns = captures['priority'], captures['ultrafast']
 
-    def boot(name, capture):
+    def boot(name, tier):
         return document(name, base | {'provider': {
-            'kind': 'codex', 'executable': str(Path(sys.executable).resolve()),
-            'args': [str(Path(__file__).resolve()), '--bridge', str(capture)],
-            'accounts': [1]}})
+            'kind': 'codex', 'broker_token_file': str(token),
+            'service_tier': tier, 'accounts': [1]}})
 
-    start(old, 'memory-old', boot('m1.json', cap))
+    start(old, 'memory-old', boot('m1.json', 'priority'))
     cli('handoff', registry, 'cutover', 'memory-old')
     scope, original = intake(10)
     agent = cli('handoff', registry, 'admit', original)
     wait_for(lambda: agent_phase(old, agent) == 'waiting')
     old_socket = old / 'operator.sock'
-    assert OBSERVATION in '\n'.join(captured(cap)[-1])
+    assert OBSERVATION in '\n'.join(old_turns[-1])
     # Feed settled turns, not an uncontrolled queue. Old mail must leave
     # the actual model request while the sole structured checkpoint stays.
     for step in range(35):
         tag = f'unique-fixture-mail-{step:02d}!'
         call(old_socket, 'send', target=agent, text=tag)
-        wait_for(lambda: tag in '\n'.join(captured(cap)[-1])
+        wait_for(lambda: tag in '\n'.join(old_turns[-1])
                  and agent_phase(old, agent) == 'waiting')
-    final = '\n'.join(captured(cap)[-1])
+    final = '\n'.join(old_turns[-1])
     assert 'unique-fixture-mail-00!' not in final
     assert final.count(OBSERVATION) == 1 and 'Test the changed premise exactly once.' in final
     cursor = call(old_socket, 'status')['cursor']
@@ -111,12 +213,12 @@ def memory_fixture(top, base, start, intake, cli, document, registry):
     close = document('resolve.json', {'command': 'resolve', 'grant': scope, 'reason': 'missing_lemma'})
     cli('handoff', registry, 'route', scope, close)
     assert call(old_socket, 'grant_status', scope=scope) == 'resolved'
-    start(new, 'memory-new', boot('m2.json', cap2))
+    start(new, 'memory-new', boot('m2.json', 'ultrafast'))
     cli('handoff', registry, 'cutover', 'memory-new')
     reoffer, exact = intake(11)
     new_agent = cli('handoff', registry, 'admit', exact)
     wait_for(lambda: agent_phase(new, new_agent) == 'waiting')
-    reoffer_prompt = '\n'.join(captured(cap2)[0])
+    reoffer_prompt = '\n'.join(new_turns[0])
     assert reoffer_prompt.count(OBSERVATION) == 1
     assert '"lead_finish_recorded":true' in reoffer_prompt
     assert 'unique-fixture-mail-34!' not in reoffer_prompt
@@ -126,17 +228,45 @@ def memory_fixture(top, base, start, intake, cli, document, registry):
         if drift:
             near = document('changed-imports.json', json.loads(near.read_text()) | {
                 'prompt': 'Original assignment. Different allowed imports.'})
-        before = len(captured(cap2))
+        before = len(new_turns)
         different = cli('handoff', registry, 'admit', near)
         wait_for(lambda: agent_phase(new, different) == 'waiting')
-        assert OBSERVATION not in '\n'.join(captured(cap2)[before])
+        assert OBSERVATION not in '\n'.join(new_turns[before])
     assert call(new / 'operator.sock', 'grant_status', scope=reoffer) == 'open'
     print('PASS: checkpoint survived real prompt compaction; exact settled reoffer carried one note across generations, drift omitted')
 
+    socket_path = new / 'operator.sock'
+    for number, tag, code, phase in [
+            (20, 'malformed-fixture', 'malformed_action', 'waiting'),
+            (21, 'structural-fixture', 'action_structure_rejected', 'waiting'),
+            (22, 'duplicate-fixture', 'post_terminal_output', 'uncertain')]:
+        scope, original = intake(number)
+        sent = document(f'{tag}.json', json.loads(original.read_text()) | {'prompt': tag})
+        cursor = call(socket_path, 'status')['cursor']
+        agent = cli('handoff', registry, 'admit', sent)
+
+        def diagnose():
+            events = call(socket_path, 'events', after=cursor,
+                          kind='native_provider_diagnostic_v1', limit=100)['events']
+            return next((event for event in events if event['scope'] == scope), None)
+
+        event = wait_for(diagnose)
+        assert event['detail'] == code, event
+        attempt = call(socket_path, 'attempt', id=event['attempt'])
+        assert attempt['provider_diagnostic'] == {'version': 1, 'code': code}, attempt
+        assert 'fixture-private-tail' not in json.dumps(attempt)
+        wait_for(lambda: agent_phase(new, agent) == phase)
+        assert call(socket_path, 'grant_status', scope=scope) == 'open'
+    print('PASS: real model producer classified malformed/structural and duplicate-terminal failures without executing finish')
 
 
-def fixture(top):
-    env = {'PATH': os.environ['PATH'], 'HOME': str(top), 'ERL_FLAGS': '+S 2:2 +SDio 1 +SDcpu 1'}
+
+def fixture(top, token, inetrc, ca, captures):
+    env = {
+        'PATH': os.environ['PATH'], 'HOME': str(top), 'ERL_FLAGS': '+S 2:2 +SDio 1 +SDcpu 1',
+        'ERL_INETRC': str(inetrc), 'PNP_FIXTURE_CA': str(ca),
+        'ERL_AFLAGS': """-eval 'ok=public_key:cacerts_load(os:getenv("PNP_FIXTURE_CA"))'""",
+    }
     registry = top / 'r'
     old, new = top / 'o', top / 'n'
     source = top / 'accepted'
@@ -197,7 +327,7 @@ def fixture(top):
         before = prompts(old)
         assert MARK not in before[old_scope]
         start(new, 'new', new_boot)
-        assert cli('status', new)['loop']['abi'] == 13
+        assert cli('status', new)['loop']['abi'] == 14
         cli('handoff', registry, 'cutover', 'new')
         assert cli('handoff', registry, 'admit', old_request) == old_id
         assert prompts(old) == before and old_scope not in prompts(new)
@@ -219,7 +349,7 @@ def fixture(top):
         changed = document('drift.json', modified)
         assert 'different' in cli('handoff', registry, 'admit', changed, valid=False)
         print('PASS: exact pinned note only on a new matching scope; original reservations survive spillover and rollback; no provider or desk')
-        memory_fixture(top, base, start, intake, cli, document, registry)
+        memory_fixture(top, base, start, intake, cli, document, registry, token, captures)
     finally:
         for process in reversed(processes):
             process.terminate()
@@ -228,9 +358,10 @@ def fixture(top):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--bridge':
-        mock_bridge(Path(sys.argv[2]))
-    else:
-        os.umask(0o077)
-        with tempfile.TemporaryDirectory(prefix='gleam-first-read-') as tmp:
-            fixture(Path(tmp))
+    if len(sys.argv) != 1 or socket.if_nameindex() != [(1, 'lo')] or os.geteuid() != 0:
+        raise SystemExit('run in an isolated root-mapped sandbox with only loopback networking')
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='gleam-first-read-') as tmp:
+        top = Path(tmp)
+        with native_provider(top) as (token, inetrc, ca, captures):
+            fixture(top, token, inetrc, ca, captures)

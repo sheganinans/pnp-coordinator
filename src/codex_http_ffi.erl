@@ -59,7 +59,7 @@ broker_route(<<"POST">>, <<"/v1/credential/", Tail/binary>>) when byte_size(Tail
     end;
 broker_route(_, _) -> error.
 
-broker_part(Acc, Bytes) -> {ok, {reading, [Bytes | Acc]}}.
+broker_part(Acc, Bytes) -> {ok, [Bytes | Acc]}.
 broker_end([Bytes]) -> {ok, Bytes};
 broker_end(Acc) -> {ok, iolist_to_binary(lists:reverse(Acc))}.
 
@@ -387,7 +387,7 @@ framing(Fields, Limit) ->
 incomplete(#fold{kind = stream}) -> <<"eof_before_terminal">>;
 incomplete(#fold{kind = broker}) -> <<"incomplete_broker_response">>.
 
-body({fixed, 0}, _, _, Fold) -> finish(Fold);
+body({fixed, 0}, _, Rest, Fold) -> framed_end(Rest, Fold);
 body(chunk_size, Wire, Bytes, Fold) ->
     {Wire1, SizeLine, Rest, _} = line(Wire, Bytes, ?CHUNK_LINE_LIMIT, incomplete(Fold)),
     [Digits | Extension] = binary:split(SizeLine, <<";">>),
@@ -397,8 +397,8 @@ body(chunk_size, Wire, Bytes, Fold) ->
     end,
     case bounded_number(Digits, 16, Fold#fold.left) of
         0 ->
-            {_, skip, _, _} = fields(Wire1, Rest, ?HEADER_LIMIT, incomplete(Fold), skip),
-            finish(Fold);
+            {_, skip, Tail, _} = fields(Wire1, Rest, ?HEADER_LIMIT, incomplete(Fold), skip),
+            framed_end(Tail, Fold);
         Size -> body({chunk_data, Size}, Wire1, Rest, Fold)
     end;
 body(chunk_end, Wire, Bytes, Fold) ->
@@ -414,15 +414,7 @@ body({Kind, Count}, Wire, Bytes, Fold) ->
     Size = min(Count, byte_size(Bytes)),
     <<Part:Size/binary, Rest/binary>> = Bytes,
     Next = case {Kind, Count - Size} of
-        {chunk_data, 0} ->
-            %% Refuse bad framing already in hand without reading beyond an
-            %% explicit SSE terminal just to obtain the chunk delimiter.
-            case Rest of
-                <<"\r\n", _/binary>> -> chunk_end;
-                <<>> -> chunk_end;
-                <<"\r">> -> chunk_end;
-                _ -> fail(<<"invalid_http_response">>)
-            end;
+        {chunk_data, 0} -> chunk_end;
         {_, N} -> {Kind, N}
     end,
     deliver(Part, Next, Wire, Rest, Fold).
@@ -438,12 +430,18 @@ more_body(Mode, Wire, Bytes, Fold) ->
 deliver(Bytes, Next, Wire, Rest, #fold{step = Step, state = State, left = Left} = Fold)
   when byte_size(Bytes) =< Left ->
     case Step(State, Bytes) of
-        {ok, {reading, State1}} ->
+        {ok, State1} ->
             body(Next, Wire, Rest, Fold#fold{state = State1, left = Left - byte_size(Bytes)});
-        {ok, {settled, Turn}} -> {ok, Turn};
         {error, Reason} when is_binary(Reason) -> {error, Reason}
     end;
 deliver(_, _, _, _, _) -> fail(<<"response_too_large">>).
+
+%% On this fresh, non-pipelined connection a finite stream ends at its
+%% length or final trailer delimiter, not at socket close. Extra bytes in
+%% hand are invalid; don't wait for another read beyond the HTTP body.
+framed_end(<<>>, Fold) -> finish(Fold);
+framed_end(_, #fold{kind = stream}) -> fail(<<"invalid_http_response">>);
+framed_end(_, Fold) -> finish(Fold).
 
 finish(#fold{finish = End, state = State}) ->
     case End(State) of

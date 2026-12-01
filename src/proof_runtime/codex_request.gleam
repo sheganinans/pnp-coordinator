@@ -104,6 +104,6 @@ fn part(kind: String, body: String) -> json.Json {
 @external(erlang, "codex_http_ffi", "stream")
 fn stream(
   headers: List(#(String, String)), body: StringTree, initial: codex_sse.Stream,
-  step: fn(codex_sse.Stream, BitArray) -> Result(codex_sse.Progress, String),
+  step: fn(codex_sse.Stream, BitArray) -> Result(codex_sse.Stream, String),
   end: fn(codex_sse.Stream) -> Result(codex_sse.Turn, String),
 ) -> Result(codex_sse.Turn, String)

@@ -5,6 +5,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import gleam/string_tree.{type StringTree}
 import proof_runtime/codex_auth
 import proof_runtime/codex_request
@@ -46,6 +47,88 @@ pub type Usage {
 pub type Failure {
   Limited(retry_at: Int)
   Unknown(String)
+}
+
+/// Map only codes produced by the selected adapter. The error string crosses
+/// the existing host ABI; it is never copied into a diagnostic event.
+@internal
+pub fn failure_diagnostic(
+  config: Option(Config),
+  failure: Failure,
+) -> store.ModelDiagnostic {
+  case failure, config {
+    Limited(_), _ -> store.ProviderQuota
+    Unknown("model request has no confirmed provider account"), _
+    | Unknown("model provider is not configured"), _ -> store.ProviderPreflight
+    Unknown(reason), Some(Codex(..)) -> codex_diagnostic(reason)
+    Unknown(reason), Some(Config(..)) -> https_diagnostic(reason)
+    Unknown(_), None -> store.UnclassifiedProviderFailure
+  }
+}
+
+fn codex_diagnostic(reason: String) -> store.ModelDiagnostic {
+  case reason {
+    reason if reason == codex_auth.credential_preflight_error ->
+      store.BrokerCredentialPreflight
+    reason if reason == codex_auth.credential_refresh_error ->
+      store.BrokerCredentialRefresh
+    "model request account is not configured"
+    | "Codex: unqualified model, tier, session, or instruction"
+    | "Codex: request exceeds 128 KiB"
+    | "invalid_request_headers" -> store.ProviderPreflight
+    "http_status:" <> status -> http_diagnostic(status)
+    "invalid_http_response" | "http_line_too_large" | "eof_before_headers"
+    | "unsupported_content_encoding" | "unsupported_content_type"
+    | "unsupported_transfer_encoding" -> store.ProviderHttpProtocol
+    "transport_error" | "connect_failed" | "tls_handshake_failed"
+    | "tls_unavailable" | "tls_ca_unavailable" -> store.ProviderTransport
+    "idle_timeout" -> store.ProviderIdleTimeout
+    "total_timeout" -> store.ProviderTotalTimeout
+    "eof_before_terminal" | "incomplete" -> store.StreamIncomplete
+    "wrong_model" | "wrong_tier" -> store.StreamIdentityMismatch
+    "post_terminal_event" -> store.PostTerminalOutput
+    "stream_framing" | "stream_limit" | "response_too_large"
+    | "ambiguous_final_action" | "no_final_action" | "unexpected_output"
+    | "refusal" | "provider_error" -> store.StreamVerification
+    _ -> store.UnclassifiedProviderFailure
+  }
+}
+
+fn https_diagnostic(reason: String) -> store.ModelDiagnostic {
+  case reason {
+    "Provider endpoint must be an absolute HTTPS URL with no userinfo or fragment"
+    | "Provider key file does not contain a valid bearer token"
+    | "Provider key file exceeds the size limit"
+    | "Provider key file could not be read"
+    | "Provider key file was not found"
+    | "Provider key file is not readable"
+    | "Provider key file could not be opened" -> store.ProviderPreflight
+    "Provider returned HTTP " <> status -> http_diagnostic(status)
+    "Provider HTTPS request timed out" -> store.ProviderTimeout
+    "Provider HTTPS request failed" | "Provider HTTPS connection failed"
+    | "Provider TLS handshake failed"
+    | "Provider could not load trusted TLS CA certificates"
+    | "Provider requires OTP inets 9.6.2.3 or newer"
+    | "Provider could not start OTP HTTPS services"
+    | "Provider could not start its OTP HTTP client" -> store.ProviderTransport
+    "Provider response is not valid JSON"
+    | "Provider response has an invalid chat-completion envelope"
+    | "Provider response headers exceed the size limit"
+    | "Provider response body exceeds the size limit" ->
+      store.ProviderResponseVerification
+    _ -> store.UnclassifiedProviderFailure
+  }
+}
+
+fn http_diagnostic(raw_status: String) -> store.ModelDiagnostic {
+  case string.byte_size(raw_status) {
+    3 -> case int.parse(raw_status) {
+      Ok(429) -> store.ProviderQuota
+      Ok(status) if status >= 100 && status <= 599 -> store.ProviderHttpStatus
+      _ -> store.UnclassifiedProviderFailure
+    }
+    _ -> store.UnclassifiedProviderFailure
+  }
 }
 
 pub fn refresh(config: Config) -> Result(List(Usage), String) {

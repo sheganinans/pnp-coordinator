@@ -1162,6 +1162,63 @@ pub type Transition {
   Verdict(digest: String, verdict: String, body: String)
 }
 
+/// Durable model-attempt observations contain only an allowlisted code.
+pub type ModelDiagnostic {
+  BrokerCredentialPreflight
+  BrokerCredentialRefresh
+  ProviderPreflight
+  ProviderHttpStatus
+  ProviderHttpProtocol
+  ProviderTransport
+  ProviderTimeout
+  ProviderQuota
+  ProviderIdleTimeout
+  ProviderTotalTimeout
+  ProviderResponseVerification
+  StreamVerification
+  StreamIncomplete
+  StreamIdentityMismatch
+  PostTerminalOutput
+  UnclassifiedProviderFailure
+  MalformedAction
+  ActionStructureRejected
+  ActionRoleRejected
+  ActionPolicyRejected
+  ActionRejected
+  ModelWorkerUnavailable
+  ModelWorkerExited
+}
+
+pub const model_diagnostic_kind = "native_provider_diagnostic_v1"
+
+fn model_diagnostic_code(diagnostic: ModelDiagnostic) -> String {
+  case diagnostic {
+    BrokerCredentialPreflight -> "broker_credential_preflight"
+    BrokerCredentialRefresh -> "broker_credential_refresh"
+    ProviderPreflight -> "provider_preflight"
+    ProviderHttpStatus -> "http_status"
+    ProviderHttpProtocol -> "http_protocol"
+    ProviderTransport -> "transport"
+    ProviderTimeout -> "timeout"
+    ProviderQuota -> "quota"
+    ProviderIdleTimeout -> "idle_timeout"
+    ProviderTotalTimeout -> "total_timeout"
+    ProviderResponseVerification -> "response_verification"
+    StreamVerification -> "stream_verification"
+    StreamIncomplete -> "stream_incomplete"
+    StreamIdentityMismatch -> "stream_identity_mismatch"
+    PostTerminalOutput -> "post_terminal_output"
+    UnclassifiedProviderFailure -> "unclassified_provider_failure"
+    MalformedAction -> "malformed_action"
+    ActionStructureRejected -> "action_structure_rejected"
+    ActionRoleRejected -> "action_role_rejected"
+    ActionPolicyRejected -> "action_policy_rejected"
+    ActionRejected -> "action_rejected"
+    ModelWorkerUnavailable -> "model_worker_unavailable"
+    ModelWorkerExited -> "model_worker_exited"
+  }
+}
+
 /// A request and the server's raw terminal echo, not billing attribution.
 pub type ServiceTier {
   ServiceTier(requested: String, readback: Option(String))
@@ -1287,6 +1344,17 @@ pub fn complete(
   transition: Transition,
   metrics: Metrics,
 ) -> Result(Nil, String) {
+  complete_observed(db, claim, transition, metrics, None)
+}
+
+@internal
+pub fn complete_observed(
+  db: Db,
+  claim: Claim,
+  transition: Transition,
+  metrics: Metrics,
+  diagnostic: Option(ModelDiagnostic),
+) -> Result(Nil, String) {
   let a = claim.agent
   journal.transaction(db, fn() {
     use _ <- result.try(authorize_transition(db, claim, transition))
@@ -1340,6 +1408,11 @@ pub fn complete(
           ],
         )
       None -> Nil
+    }
+    case a.lane, diagnostic {
+      "model", Some(code) ->
+        attempt_event(db, a, claim.id, os.millis(), model_diagnostic_kind, model_diagnostic_code(code))
+      _, _ -> Nil
     }
     Ok(Nil)
   })

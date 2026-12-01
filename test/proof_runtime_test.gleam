@@ -3,7 +3,12 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
+import proof_runtime/codex_auth
 import proof_runtime/console_facts
+import proof_runtime/loop
+import proof_runtime/model
+import proof_runtime/provider
+import proof_runtime/runtime
 import proof_runtime/store
 import sqlight
 
@@ -31,10 +36,114 @@ pub fn model_attempt_distinguishes_the_requested_tier_from_a_default_echo_test()
     ..no_metrics(),
     service_tier: Some(store.ServiceTier("ultrafast", Some("default"))),
   )
-  let assert Ok(Nil) = store.complete(db, claim, store.Park, metrics)
+  let observed =
+    runtime.ModelResult(
+      None,
+      Ok(provider.Turn("{\"action\":\"await\"}", -1, -1, -1, -1, -1, metrics.service_tier)),
+    )
+  let assert Ok(Nil) = loop.complete_effect(db, claim, None, observed, metrics)
   let assert Ok(attempt) = console_facts.attempt(db, claim.id)
   let assert True = string.contains(attempt, "\"requested\":\"ultrafast\",\"readback\":\"default\"")
+  let assert True = string.contains(attempt, "\"provider_diagnostic\":null")
   let assert True = string.contains(store.trace(db, "tier", 0), "\"requested_tier\":\"ultrafast\",\"tier_readback\":\"default\"")
+}
+
+pub fn provider_diagnostics_are_committed_and_allowlisted_test() {
+  let codex = Some(provider.Codex("fixture token path", "priority", [31], model.sol_high))
+  let https = Some(provider.Config("fixture endpoint", "fixture model", "fixture key path"))
+  let fake_secret = "must-not-appear-in-the-event"
+  list.each(
+    [
+      #(codex, provider.Unknown(codex_auth.credential_preflight_error), "broker_credential_preflight", "uncertain"),
+      #(codex, provider.Unknown(codex_auth.credential_refresh_error), "broker_credential_refresh", "uncertain"),
+      #(codex, provider.Unknown("http_status:503"), "http_status", "uncertain"),
+      #(codex, provider.Unknown("tls_handshake_failed"), "transport", "uncertain"),
+      #(codex, provider.Limited(123), "quota", "failed"),
+      #(codex, provider.Unknown("idle_timeout"), "idle_timeout", "uncertain"),
+      #(codex, provider.Unknown("total_timeout"), "total_timeout", "uncertain"),
+      #(codex, provider.Unknown("eof_before_terminal"), "stream_incomplete", "uncertain"),
+      #(codex, provider.Unknown("wrong_tier"), "stream_identity_mismatch", "uncertain"),
+      #(codex, provider.Unknown("stream_framing"), "stream_verification", "uncertain"),
+      #(codex, provider.Unknown("post_terminal_event"), "post_terminal_output", "uncertain"),
+      #(https, provider.Unknown("Provider returned HTTP 429"), "quota", "uncertain"),
+      #(https, provider.Unknown("idle_timeout"), "unclassified_provider_failure", "uncertain"),
+      #(https, provider.Unknown("Provider returned HTTP 503 " <> fake_secret), "unclassified_provider_failure", "uncertain"),
+    ],
+    fn(row) {
+      let #(config, failure, code, phase) = row
+      let #(db, claim) = diagnostic_claim()
+      let cursor = console_facts.cursor(db)
+      let result = runtime.ModelResult(claim.account, Error(failure))
+      let assert Ok(Nil) = loop.complete_effect(db, claim, config, result, no_metrics())
+      assert_diagnostic(db, claim, cursor, code, phase)
+      let assert False = list.any(console_facts.events(db, cursor, 100), fn(event) {
+        string.contains(event.detail, fake_secret)
+      })
+      let committed = console_facts.cursor(db)
+      let assert Error("attempt was not running") =
+        loop.complete_effect(db, claim, config, result, no_metrics())
+      let assert [] = console_facts.events(db, committed, 100)
+    },
+  )
+}
+
+pub fn model_action_diagnostics_distinguish_parse_and_local_rejections_test() {
+  let cases = [
+    #("{\"action\":\"await\",\"action\":\"private model output\"}", "malformed_action"),
+    #("{\"action\":\"search\",\"arg\":1}", "action_structure_rejected"),
+    #("{\"action\":\"checkpoint\"}", "action_role_rejected"),
+    #("{\"action\":\"read\",\"arg\":\"../private model output\"}", "action_policy_rejected"),
+    #("{\"action\":\"private model output\"}", "action_rejected"),
+  ]
+  list.each(cases, fn(row) {
+    let #(body, code) = row
+    let #(db, claim) = diagnostic_claim()
+    let cursor = console_facts.cursor(db)
+    let observed = runtime.ModelResult(None, Ok(provider.Turn(body, 2, 3, -1, -1, -1, None)))
+    let assert Ok(Nil) = loop.complete_effect(db, claim, None, observed, no_metrics())
+    assert_diagnostic(db, claim, cursor, code, "tool reply")
+    let assert Ok(agent) = store.agent(db, claim.agent.id)
+    let assert "ready" = agent.phase
+    let assert False = list.any(console_facts.events(db, cursor, 100), fn(event) {
+      string.contains(event.detail, "private model output")
+    })
+  })
+}
+
+pub fn late_model_result_after_scope_resolution_cannot_emit_a_diagnostic_test() {
+  let #(db, claim) = diagnostic_claim()
+  let assert Ok(Nil) = store.resolve(db, claim.agent.scope, "closed before completion")
+  let cursor = console_facts.cursor(db)
+  let observed = runtime.ModelResult(None, Error(provider.Unknown("transport_error")))
+  let assert Error("attempt was not running") =
+    loop.complete_effect(db, claim, None, observed, no_metrics())
+  let assert [] = console_facts.events(db, cursor, 100)
+}
+
+fn diagnostic_claim() -> #(store.Db, store.Claim) {
+  let db = grant_journal()
+  let spec = store.Grant("PEqualNP.Test", "True", "Test.lean")
+  let assert Ok(_) = store.start(db, "diagnostic", spec, "private prompt", bootstrap_pin)
+  let assert Ok(claim) = store.next(db, "model")
+  #(db, claim)
+}
+
+fn assert_diagnostic(db, claim: store.Claim, cursor, code, outcome) {
+  let assert [finished, diagnostic] =
+    console_facts.events(db, cursor, 100)
+    |> list.filter(fn(event) { event.attempt == claim.id })
+  let assert "finished" = finished.kind
+  let assert True = finished.detail == outcome
+  let assert "native_provider_diagnostic_v1" = diagnostic.kind
+  let assert True = diagnostic.detail == code
+  let assert True = diagnostic.seq == finished.seq + 1
+  let assert True = diagnostic.agent == claim.agent.id
+  let assert True = diagnostic.scope == claim.agent.scope
+  let assert Ok(attempt) = console_facts.attempt(db, claim.id)
+  let assert True = string.contains(
+    attempt,
+    "\"provider_diagnostic\":{\"version\":1,\"code\":\"" <> code <> "\"}",
+  )
 }
 
 pub fn grants_can_exceed_five_without_allowing_duplicate_generations_test() {

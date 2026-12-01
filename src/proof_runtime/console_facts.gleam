@@ -91,6 +91,11 @@ const attempt_sql = "
       'cache_write_tokens',m.cache_write_tokens,'first_token_ms',m.first_token_ms),
     'service_tier',json(CASE WHEN tier.requested IS NOT NULL THEN json_object(
       'requested',tier.requested,'readback',tier.readback) END),
+    'provider_diagnostic',json((
+      SELECT json_object('version',1,'code',d.detail) FROM events AS d
+      WHERE d.attempt=t.id AND d.attempt>0 AND d.kind=?2
+        AND d.scope=a.scope AND d.agent=a.id
+    )),
     'candidate',json(CASE WHEN c.digest IS NOT NULL THEN json_object(
       'scope',c.scope,'digest',c.digest,'freeze_attempt',c.attempt) END)
   ) FROM attempts AS t JOIN agents AS a ON a.id=t.agent
@@ -112,13 +117,18 @@ const attempt_sql = "
     ELSE (SELECT digest FROM candidates WHERE attempt=t.id AND scope=a.scope
           ORDER BY digest LIMIT 1)
   END
-  WHERE t.id=?"
+  WHERE t.id=?1"
 
 /// Report the exact attempt, not its prompts, tool output, or artifact path.
 pub fn attempt(db: store.Db, id: Int) -> Result(String, String) {
   case id > 0 && id <= max_rowid {
     True ->
-      case query(db, attempt_sql, [sqlight.int(id)], row_text()) {
+      case query(
+        db,
+        attempt_sql,
+        [sqlight.int(id), sqlight.text(store.model_diagnostic_kind)],
+        row_text(),
+      ) {
         [value] -> bounded_payload(value, "attempt exceeds the console frame limit")
         _ -> Error("attempt not found")
       }
