@@ -34,6 +34,7 @@ SHA = re.compile(r'[a-f0-9]{40}')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 GIT_LOCAL = 45
 GIT_FETCH = 90
+GIT_COLD_CACHE_FETCH = 1800
 GH_TIMEOUT = 15
 CHECK_TIMEOUT = 15 * 60
 LOG_LIMIT = 128 * 1024
@@ -213,10 +214,11 @@ def _ok(result, label):
     return output
 
 
-def _git(tree, *args, data=None, env=None, deadline=GIT_LOCAL):
-    label = 'trusted Git operation'
-    return _ok(_exec([_tool('git'), '-C', tree, *args], label, _git_env() if env is None else env,
-                     data=data, deadline=deadline), label)
+def _git(tree, *args, data=None, env=None, deadline=GIT_LOCAL, label='trusted Git operation'):
+    result = _exec([_tool('git'), '-C', tree, *args], label, _git_env() if env is None else env,
+                   data=data, deadline=deadline, timeout_code=None)
+    _require(result[0] is not None, f'{label}: timed out after {deadline}s')
+    return _ok(result, label)
 
 
 def _digest(text):
@@ -270,7 +272,8 @@ def _accepted_objects(work, base):
             with tempfile.TemporaryDirectory(prefix='verifier-objects.', dir=work) as tmp:
                 seed = Path(tmp) / 'repo'
                 seed.mkdir()
-                _git(seed, 'init', '--bare', '--quiet', '--object-format=sha1', '--template=')
+                _git(seed, 'init', '--bare', '--quiet', '--object-format=sha1', '--template=',
+                     label='verifier object cache initialization')
                 seed.rename(cache)
         objects = cache / 'objects'
         _require(cache.resolve(strict=True) == cache and
@@ -278,12 +281,15 @@ def _accepted_objects(work, base):
                  all(p.is_dir() and not p.is_symlink() for p in (objects, objects / 'info', objects / 'pack')) and
                  not any(os.path.lexists(objects / 'info' / name) for name in ('alternates', 'http-alternates')),
                  'verifier object cache is not an independent accepted store')
-        head = _digest(_git(base, 'rev-parse', '--verify', UPSTREAM_REF))
-        if _git(cache, 'for-each-ref', '--format=%(objectname)', CACHE_REF) != (head + '\n').encode():
+        head = _digest(_git(base, 'rev-parse', '--verify', UPSTREAM_REF, label='trusted accepted ref read'))
+        cached = _git(cache, 'for-each-ref', '--format=%(objectname)', CACHE_REF,
+                      label='verifier object cache ref read')
+        if cached != (head + '\n').encode():
             _git(cache, '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
                  'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance',
-                 str(base), f'{UPSTREAM_REF}:{CACHE_REF}', deadline=GIT_FETCH)
-            head = _digest(_git(cache, 'rev-parse', '--verify', CACHE_REF))
+                 str(base), f'{UPSTREAM_REF}:{CACHE_REF}', deadline=GIT_FETCH if cached else GIT_COLD_CACHE_FETCH,
+                 label='verifier object cache local fetch')
+            head = _digest(_git(cache, 'rev-parse', '--verify', CACHE_REF, label='verifier object cache ref check'))
     return objects, head
 
 
@@ -317,25 +323,27 @@ def _defs_backing(base, backing):
 def _prepare(work, attempt, job, gap, runtime):
     base = _base(work)
     pin = _sha(job['base'])
-    verifier = _digest(_git(base, 'rev-parse', '--verify', 'HEAD^{commit}'))
-    _require(not _git(base, 'status', '--porcelain', '--untracked-files=all'), 'trusted verifier is not clean')
+    verifier = _digest(_git(base, 'rev-parse', '--verify', 'HEAD^{commit}', label='trusted verifier HEAD read'))
+    _require(not _git(base, 'status', '--porcelain', '--untracked-files=all', label='trusted verifier cleanliness check'),
+             'trusted verifier is not clean')
     tree = attempt / 'tree'
     tree.mkdir(mode=0o700)
-    _git(tree, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1')
+    _git(tree, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1', label='candidate Git initialization')
     objects, accepted = _accepted_objects(work, base)
     (tree / '.git/objects/info/alternates').write_text(str(objects) + '\n')
-    _git(tree, 'update-ref', UPSTREAM_REF, accepted)
-    _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF)
-    _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF)
-    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file']):
+    _git(tree, 'update-ref', UPSTREAM_REF, accepted, label='candidate accepted ref setup')
+    _git(tree, 'merge-base', '--is-ancestor', pin, UPSTREAM_REF, label='candidate pin ancestry check')
+    _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF, label='trusted verifier ancestry check')
+    if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file'], label='accepted candidate path check'):
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
     # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
     # complete index/objects for the checker's base and one-file diff checks.
     if only_core_imports(gap['imports']):
         _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
-             data=b'/*\n!/lean/PEqualNP/Outside/*\n')
-    _git(tree, 'checkout', '--quiet', '--detach', pin)
-    _require(not _git(tree, 'ls-tree', '-z', pin, '--', gap['file']), 'assigned path already exists at the frozen base')
+             data=b'/*\n!/lean/PEqualNP/Outside/*\n', label='candidate sparse checkout setup')
+    _git(tree, 'checkout', '--quiet', '--detach', pin, label='candidate checkout')
+    _require(not _git(tree, 'ls-tree', '-z', pin, '--', gap['file'], label='frozen candidate path check'),
+             'assigned path already exists at the frozen base')
     source = tree / gap['file']
     _require(source.parent.resolve() == source.parent and not os.path.lexists(source),
              'staged proof path is redirected or already exists')
@@ -350,7 +358,7 @@ def _prepare(work, attempt, job, gap, runtime):
 
     meta = attempt / 'checker-meta'
     meta.mkdir(mode=0o700)
-    _git(meta, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1')
+    _git(meta, '-c', 'init.templateDir=', 'init', '-q', '--object-format=sha1', label='checker Git metadata initialization')
     meta = meta / '.git'
     # The checker's worktree is mounted read-only; its independent Git metadata uses only the
     # accepted-only object store above. Keep its native absolute path for warm Lake traces.

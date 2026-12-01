@@ -2,6 +2,7 @@ from argparse import Namespace
 import hashlib
 import json
 from pathlib import Path
+from shlex import quote
 import shutil
 import subprocess
 import tempfile
@@ -245,6 +246,23 @@ class PublicationBoundaries(unittest.TestCase):
         self.assertEqual(gh.call_args, call('GET', f'contents/{PATH}', ('ref', MERGE)))
 
 
+class TrustedGitDeadline(unittest.TestCase):
+    def test_timeout_reports_phase_but_child_exit_124_is_an_ordinary_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            tool = tree / 'fixture-git'
+            tool.write_text('#!/bin/sh\nprintf "private diagnostic\\n" >&2\n'
+                            f'if [ "$3" = wait ]; then exec {quote(sys.executable)} '
+                            '-c "import time; time.sleep(30)"; fi\nexit 124\n')
+            tool.chmod(0o700)
+            label = 'candidate checkout'
+            with patch.object(publish, '_tool', return_value=tool):
+                with self.assertRaisesRegex(publish.PublishError, r'^candidate checkout: timed out after 0\.1s$'):
+                    publish._git(tree, 'wait', 'private argument', deadline=0.1, label=label)
+                with self.assertRaisesRegex(publish.PublishError, r'^candidate checkout: command failed \(exit 124\)$'):
+                    publish._git(tree, 'exit', 'private argument', label=label)
+
+
 @unittest.skipUnless(shutil.which('git'), 'local Git required')
 class LocalCommit(unittest.TestCase):
     def test_preparation_shares_current_accepted_objects_but_not_attempt_metadata(self):
@@ -270,6 +288,8 @@ class LocalCommit(unittest.TestCase):
             pubgit(base, 'checkout', '-q', '--detach', pin)
             job = candidate(pin)
             cache = work / 'verifier-objects.git'
+            cache.mkdir()
+            pubgit(cache, 'init', '--bare', '--quiet', '--object-format=sha1', '--template=')
             for i, head in enumerate((pin, pin, accepted)):
                 pubgit(base, 'update-ref', publish.UPSTREAM_REF, head)
                 attempt = root / f'attempt.{i}'
@@ -277,9 +297,17 @@ class LocalCommit(unittest.TestCase):
                 with patch.object(publish, '_git', wraps=pubgit) as staged_git:
                     verifier, tree, meta, _ = publish._prepare(work, attempt, job, publish._gap(job), runtime)
                 operations = staged_git.call_args_list
-                self.assertIn(call(base, 'rev-parse', '--verify', publish.UPSTREAM_REF), operations)
-                self.assertNotIn(call(tree, 'rev-parse', '--verify', publish.UPSTREAM_REF), operations)
-                self.assertEqual(sum('fetch' in op.args for op in operations), int(i != 1))
+                self.assertIn(call(base, 'rev-parse', '--verify', publish.UPSTREAM_REF,
+                                   label='trusted accepted ref read'), operations)
+                self.assertFalse(any(op.args == (tree, 'rev-parse', '--verify', publish.UPSTREAM_REF)
+                                     for op in operations))
+                fetches = [op for op in operations if 'fetch' in op.args]
+                self.assertEqual(fetches, [] if i == 1 else [
+                    call(cache, '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+                         'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+                         '--no-auto-maintenance', str(base), f'{publish.UPSTREAM_REF}:{publish.CACHE_REF}',
+                         deadline=1800 if i == 0 else 90, label='verifier object cache local fetch'),
+                ])
                 self.assertEqual(verifier, pin)
                 self.assertEqual(pubgit(tree, 'rev-parse', 'HEAD'), (pin + '\n').encode())
                 self.assertEqual(pubgit(tree, 'rev-parse', publish.UPSTREAM_REF), (head + '\n').encode())
