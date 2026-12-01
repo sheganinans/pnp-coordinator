@@ -18,9 +18,9 @@ workers=(
 )
 
 usage() {
-    printf 'Usage: bash ops/ec2-workers.sh status | plan [WORKER]\nWorkers:' >&2
+    printf 'Usage: bash ops/ec2-workers.sh status | plan [WORKER] | plan-restore [solid|warmup]\nWorkers:' >&2
     printf ' %s' "${units[@]%.service}" >&2
-    printf '\nUse the worker suffix (e.g. desk) with plan. Plan prints commands; it never starts services.\n' >&2
+    printf '\nUse the worker suffix (e.g. desk) with plan. Both plans only print commands.\n' >&2
     exit 2
 }
 
@@ -34,8 +34,13 @@ case ${1:-status} in
         exec systemctl --user show --property=Id,LoadState,ActiveState,SubState,MainPID,NRestarts,Transient,FragmentPath \
             -- "${units[@]}"
         ;;
-    plan)
+    plan|plan-restore)
         (( $# <= 2 )) || usage
+        restore_level=
+        if [[ $1 == plan-restore ]]; then
+            restore_level=${2-solid}
+            case $restore_level in solid|warmup) ;; *) usage ;; esac
+        fi
         paths=()
         for name in python git node gh omp npm uv tmux binutils bubblewrap patchelf yosys; do
             paths+=("$runtime/$name/bin")
@@ -44,19 +49,44 @@ case ${1:-status} in
                 "$HOME/.local/state/nix/profile/bin" "/etc/profiles/per-user/$(id -un)/bin"
                 /nix/var/nix/profiles/default/bin /run/current-system/sw/bin)
         worker_path=$(IFS=:; printf '%s' "${paths[*]}")
+        worker_env=(OMP_PROFILE=pnp-live "PATH=$worker_path")
+        if [[ -n $restore_level ]]; then
+            for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR; do
+                [[ ! -v $name ]] || worker_env+=("$name=${!name}")
+            done
+            printf '(\nset -e\n'
+            printf 'cd -- %q\n' "$root"
+            printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u desk.py disarm
+            printf '\n'
+        fi
+        unit_env=()
+        for item in "${worker_env[@]}"; do
+            unit_env+=("--setenv=$item")
+        done
         matched=0
         for spec in "${workers[@]}"; do
             read -r -a entry <<< "$spec"
             name=${entry[0]}
-            [[ -z ${2:-} || $name == "$2" ]] || continue
+            if [[ -n $restore_level ]]; then
+                case $name in
+                    desk) entry+=(--ordinary-only --level "$restore_level") ;;
+                    dispatch|lifecycle) ;;
+                    *) continue ;;
+                esac
+            else
+                [[ -z ${2:-} || $name == "$2" ]] || continue
+            fi
             matched=1
             printf '%q ' systemd-run --user "--unit=pnp-ec2-$name.service" "--working-directory=$root" \
                 --property=Type=exec --property=Restart=on-failure --property=RestartSec=5s \
                 --property=TimeoutStopSec=90s --property=KillMode=control-group \
-                --setenv=OMP_PROFILE=pnp-live "--setenv=PATH=$worker_path" \
+                "${unit_env[@]}" \
                 "$runtime/python/bin/python3" -u "${entry[@]:1}"
             printf '\n'
         done
+        if [[ -n $restore_level ]]; then
+            printf ')\n'
+        fi
         (( matched )) || usage
         ;;
     *) usage ;;

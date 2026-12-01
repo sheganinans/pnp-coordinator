@@ -16,13 +16,14 @@ from uuid import UUID
 import desk
 
 
-def receipt(n):
+def receipt(n, level="solid"):
     stem = f"L_meta_{n}"
     return {"gap": {"id": f"L-meta-{n}", "file": f"lean/PEqualNP/Outside/{stem}.lean",
                     "module": f"PEqualNP.Outside.{stem}", "imports": [], "statement": "True",
                     "context": "A sketched proof", "dead": ["old idea"]},
             "lease": {"id": str(UUID(int=n)), "expires_at": "2030-01-01T00:00:00Z",
-                      "renew": f"/desk/beat?lease={UUID(int=n)}"}, "shard": 1, "shards": 3}
+                      "renew": f"/desk/beat?lease={UUID(int=n)}",
+                      "terms": {"kind": "prove", "level": level}}}
 
 
 def reply(data=None, status=200, retry=None):
@@ -104,7 +105,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return beats
 
-    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True):
+    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True, level="solid"):
         jumps, requests = iter(jumps), iter(requests)
         starting = not self.status()["intake_armed"]
 
@@ -133,7 +134,10 @@ class DeskCommands(unittest.TestCase):
             observed = (self.now, action, params)
             expected = next(requests, None)
             self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
-            self.assertEqual(observed, expected[:3])
+            when, wanted, wanted_params, *_ = expected
+            if wanted == "next" and "hard" not in wanted_params:
+                wanted_params = wanted_params | {"level": level}
+            self.assertEqual(observed, (when, wanted, wanted_params))
             response = expected[3]
             self.calls.append((action, params.copy()))
             if isinstance(response, BaseException):
@@ -142,7 +146,7 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
-            desk.main(["schedule", *(["--ordinary-only"] if ordinary_only else [])],
+            desk.main(["schedule", "--level", level, *(["--ordinary-only"] if ordinary_only else [])],
                       work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
         self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
         log = out.getvalue() + err.getvalue()
@@ -151,6 +155,40 @@ class DeskCommands(unittest.TestCase):
             if "lease" in params:
                 self.assertNotIn(params["lease"], log)
         return log
+
+    def test_selected_schedule_admits_exact_warmup_and_another_is_only_capacity(self):
+        start = self.now
+        self.run_schedule(level="warmup", jumps=[start + 15], requests=[
+            (start, "next", {"handle": desk.HANDLE}, reply(receipt(1, "warmup"))),
+            (start + 15, "next", {"handle": desk.HANDLE, "another": "1"},
+             reply({"gap": None, "nearest": {"level": "solid"}})),
+        ])
+        self.assertEqual([row["gap"] for row in self.status()["active"]], ["L-meta-1"])
+        with desk.writer(self.work) as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT s.level,r.outcome FROM request_ordinary_level s JOIN request r ON r.id=s.request "
+                "ORDER BY r.rowid"
+            )], [("warmup", "grant L-meta-1"), ("warmup", "empty")])
+
+    def test_wrong_selected_grant_preserved_not_admitted_or_replayed(self):
+        body = receipt(1, "hard")
+        self.cmd("next", response=reply(body), code=2)
+        self.assertEqual(self.status()["active"], [])
+        [pending] = self.status()["pending"]
+        self.cmd("next", "--level", "warmup", code=2)
+        with desk.writer(self.work) as db:
+            row = db.execute(
+                "SELECT s.level,r.status,r.body,r.outcome FROM request_ordinary_level s "
+                "JOIN request r ON r.id=s.request WHERE r.id=?", (pending["id"],)
+            ).fetchone()
+        self.assertEqual((row[0], row[1], json.loads(row[2]), row[3]), ("solid", 200, body, None))
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+
+    def test_selected_null_gap_with_grant_identity_stays_pending(self):
+        self.cmd("next", response=reply({"gap": None, "lease_id": str(UUID(int=1))}), code=2)
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
 
     def test_explicit_disarm_survives_scheduler_restart(self):
         self.cmd("arm")
@@ -519,7 +557,7 @@ class DeskCommands(unittest.TestCase):
         self.now = start + 20
         self.cmd("next", code=2)
         self.advance()
-        self.assertEqual(self.cmd("next", response=reply(status=429, retry="900"), code=1), "rate_limited")
+        self.assertEqual(self.cmd("next", response=reply({}, status=429, retry="900"), code=1), "rate_limited")
         self.assert_timing(self.now + 5, self.now + 15)
         self.advance()
         self.assertEqual(self.cmd("next", response=reply({"retry_after_s": 600}, status=429, retry="1"),
@@ -722,7 +760,8 @@ class DeskCommands(unittest.TestCase):
         ordinary = {"handle": desk.HANDLE, "another": "1"}
         hard = ordinary | {"hard": "1"}
         no_telemetry = reply({"gap": None, "retry_after_s": 600})
-        standard = reply({"gap": None, "retry_after_s": 300}, status=201, retry="900")
+        standard = reply({"gap": None, "retry_after_s": 300}, retry="900")
+        legacy_hard = reply({"gap": None, "retry_after_s": 300}, status=201, retry="900")
         log = self.run_schedule(
             before_arm=at_first_sleep, ordinary_only=False,
             jumps=[start + n for n in (4, 5, 58, 59, 118, 119, 178, 179, 193, 194)],
@@ -734,7 +773,7 @@ class DeskCommands(unittest.TestCase):
                 (start + 59, "next", ordinary, backlog),
                 (start + 119, "next", hard, no_telemetry),
                 (start + 179, "next", ordinary, standard),
-                (start + 194, "next", hard, standard),
+                (start + 194, "next", hard, legacy_hard),
             ],
         )
         self.assertIn(f"release released {first}", log)
@@ -841,7 +880,7 @@ class DeskCommands(unittest.TestCase):
         log = self.run_schedule(
             jumps=[start + n for n in (14, 15, 29, 30)],
             requests=[
-                (start, "next", params, reply(status=429, retry="900")),
+                (start, "next", params, reply({}, status=429, retry="900")),
                 (start + 15, "next", params, empty),
                 (start + 30, "next", params, empty),
             ],
@@ -958,7 +997,7 @@ class DeskCommands(unittest.TestCase):
                    second_due - 1, second_due, grant_at - 1, grant_at],
             requests=[
                 (start, "next", params, first_response),
-                (start + 15, "next", params, reply(status=429, retry="40")),
+                (start + 15, "next", params, reply({}, status=429, retry="40")),
                 (start + 30, "next", params, reply(receipt(1), retry="900")),
                 (first_due, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second_due, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
@@ -1044,7 +1083,7 @@ class DeskCommands(unittest.TestCase):
         expired = [i for i, line in enumerate(lines) if line.startswith("lease expired L-meta-1;")]
         self.assertEqual((len(risk), len(expired)), (1, 1))
         self.assertLess(risk[0], expired[0])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
         self.assertEqual(self.status()["intake"], {
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
@@ -1300,13 +1339,13 @@ class DeskCommands(unittest.TestCase):
         self.cmd("schedule", sleep=park, code=2)
         self.cmd("release", gap, "other", code=2)
         self.assertEqual(self.status()["queued_releases"], [{"gap": gap, "reason": "other"}])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
 
     def test_next_preserves_expired_grant_without_retrying(self):
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
         self.assertEqual(self.cmd("next", response=reply(data), code=1), "grant L-meta-1")
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
         state = self.status()
         self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
         self.assertEqual(state["undispatched"], ["L-meta-1"])

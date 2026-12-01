@@ -91,6 +91,26 @@ For a planned Main restart with active leads, use `python3 desk.py drain` instea
 
 The `pnp-ec2-*.service` workers use transient user units. Linger keeps the user manager alive after SSH disconnect; it does not restore those units after a reboot. `bash ops/ec2-workers.sh status` shows expected units, process state, PID and restart count. `bash ops/ec2-workers.sh plan` prints the deployed commands; add a suffix such as `desk` to print only one. Neither command starts, stops, or arms anything. The Omp-service recipes below apply to non-EC2 supervision only.
 
+**Staged Omp return:** Proof Ops runs the following on the authorized EC2 owner, from the exact deployed coordinator checkout and dedicated live XDG environment, to print the limited restore recipe:
+
+```sh
+bash ops/ec2-workers.sh plan-restore         # ordinary solid only
+bash ops/ec2-workers.sh plan-restore warmup  # ordinary warmup only, when selected
+```
+
+The recipe uses that checkout's `.workdir`, the dedicated `pnp-live` profile and worker PATH. Its first action is `desk.py disarm`; do not proceed if it fails. The only service commands are the ordinary-only desk scheduler at the selected level, dispatch preparation (`dispatch_sweep.py watch`) and the lifecycle runner. Proof Ops reviews and runs only the missing or replacement units after reconciling the outgoing writer and existing units. Do not adopt a desk with a different selector. No repair, policy, prune, frontier, or observer is started by this recipe. Printing the recipe changes nothing, and it neither launches Main nor arms admission.
+
+Do not start the disarmed scheduler on stale predecessor state: disarm blocks new grants, not queued releases or renewals. Keep old journals and quarantines as evidence; the restored active state must have reconciled effect custody and the latest retry floor. For each new ordinary take the exact level is recorded with the send intent and checked against the captured prove grant before admission. The selector does not change reconciliation of older requests with no recorded level.
+
+If the original plain Omp Main still owns the exact JSONL, attach to its existing tmux pane; do not rerun Omp:
+
+```sh
+state=${XDG_STATE_HOME:-$HOME/.local/state}/pnp
+"$state/runtime/tmux/bin/tmux" -S "$XDG_RUNTIME_DIR/pnp-live/tmux" attach-session -t pnp-main
+```
+
+For a native replacement, keep intake paused and reconcile outstanding work and writes. In that pane, record the exact original JSONL, ask plain Omp to exit gracefully, and wait until the original process has exited and released the transcript. In the same persistent pane, from the deployed checkout, run `bash ops/native-main.sh run "$SESSION_FILE"` with that exact file, not a latest-session lookup. Verify the same transcript and the native `attached` event. Do not open a second Main or run the manual launcher alongside the native host. Proof Ops alone starts the live units and arms intake after reconciliation and readiness checks.
+
 After an authorized outage, verify the sole owner, parked laptop, exact live transcript, pinned runtime/profile and trusted upstream STOP state. Reattach to the existing Main using `~/.local/state/pnp/runtime/tmux/bin/tmux -S "$XDG_RUNTIME_DIR/pnp-live/tmux" attach-session -t pnp-main`; if it is gone, use the exact saved session and the [native terminal recipe](#native-live-terminal), never a new transcript. Reconcile pending desk writes, remote publication and native attempts before replacing their workers; preserve every quarantine. Adopt any healthy unit. Run only the reviewed command for a missing unit, after confirming no legacy Omp replacement owns it. Check the current PID and startup journal for each unit (`journalctl --user -u pnp-ec2-NAME.service`); then check desk, dispatch, lifecycle and frontier status as in the resume checklist. The lifecycle runner must report two check slots unless a different bound was authorized.
 
 When the scheduler starts on a restored owner, keep intake disarmed or explicitly draining until Main, worker readiness and held jobs are reconciled. `arm` while draining permits known held work to prepare and publish while keeping `next` stopped. Verify actual native receipts before clearing the drain. Do not enable any unit for boot or run the whole plan over an existing cohort.

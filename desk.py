@@ -163,6 +163,9 @@ CREATE TABLE IF NOT EXISTS request (
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
     mode TEXT NOT NULL CHECK(mode IN ('ordinary','hard','named')));
+CREATE TABLE IF NOT EXISTS request_ordinary_level (
+    request TEXT PRIMARY KEY REFERENCES request(id),
+    level TEXT NOT NULL CHECK(level IN ('solid','warmup')));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -570,12 +573,56 @@ def response_object(raw):
     return obj if isinstance(obj, dict) else None
 
 
+def _selected_take(body, level, handle, *, empty, throttled=False):
+    def matches(data, **fields):
+        return all(data.get(key, value) == value for key, value in fields.items())
+
+    def owner(data):
+        return matches(data, handle=handle, owner=handle, owner_handle=handle)
+
+    def marked(data, granted):
+        return data.get("granted", granted) is granted
+
+    require(isinstance(body, dict) and owner(body) and marked(body, not empty),
+            "selected take response has conflicting binding")
+    if empty:
+        require(all(body.get(key) is None for key in ("gap", "lease", "gap_id", "lease_id", "grant"))
+                and (throttled or body.get("error") is None)
+                and type(body.get("paused", False)) is bool,
+                "selected empty response carries possible grant")
+        return
+
+    gap, lease = body.get("gap"), body.get("lease")
+    require(isinstance(gap, dict) and isinstance(lease, dict), "selected take is missing its grant")
+    terms = lease.get("terms")
+    require(isinstance(terms, dict) and terms.get("level") == level and terms.get("kind") == "prove",
+            "selected take did not grant its exact prove level")
+    for data in (body, gap, lease, terms):
+        require(owner(data) and marked(data, True) and matches(data, kind="prove", level=level)
+                and data.get("sharded", False) is False
+                and (data.get("shards") is None or type(data["shards"]) is int and data["shards"] == 1)
+                and all(data.get(key) is None for key in
+                        ("shard", "shard_id", "shard_index", "shard_count", "shard_total")),
+                "selected take has contradictory or sharded grant details")
+    require(matches(body, gap_id=gap.get("id"), lease_id=lease.get("id"))
+            and matches(lease, gap_id=gap.get("id"), lease_id=lease.get("id")),
+            "selected take has conflicting lease or gap identity")
+    if "gap" in lease:
+        bound = lease["gap"]
+        require(bound == gap.get("id") or isinstance(bound, dict) and bound.get("id") == gap.get("id")
+                and owner(bound), "selected take has a conflicting nested gap")
+
+
 def apply_reply(db, req, reply, received, a, now):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
+    selector = (db.execute("SELECT level FROM request_ordinary_level WHERE request=?", (req["id"],)).fetchone()
+                if action == "next" else None)
     if reply.status == 429:
         body = response_object(reply.body)
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
+        if selector:
+            _selected_take(body, selector[0], a["handle"], empty=True, throttled=True)
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
         close_lease(db, req, "gone")
@@ -584,6 +631,9 @@ def apply_reply(db, req, reply, received, a, now):
     body = response_object(reply.body)
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
+        if selector:
+            require(reply.status == 200, "selected take did not return HTTP 200")
+            _selected_take(body, selector[0], a["handle"], empty="gap" in body and body["gap"] is None)
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
             return "empty", 1
         gap, token, expiry = grant(body)
@@ -652,7 +702,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     scheduled = schedule_work is not None
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
-    target = reason = gap = None
+    target = reason = gap = selector = None
     isolated = set()
     if action == "next":
         fences = _lease_fences(db) if scheduled else {}
@@ -666,6 +716,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             params["another"] = "1"
         if args.hard:
             params["hard"] = "1"
+        else:
+            selector = getattr(args, "level", None) or "solid"
+            require(selector in ("solid", "warmup"), "invalid ordinary take level")
+            params["level"] = selector
     else:
         gap = args.gap
         target = next((r["id"] for r in active if r["gap"] == gap), None)
@@ -710,6 +764,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         if action == "next":
             intake_mode = "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
+            if selector is not None:
+                db.execute("INSERT INTO request_ordinary_level VALUES (?,?)", (rid, selector))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -971,7 +1027,7 @@ def _schedule_plan(state, now):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
 
 
-def _schedule(work, clock, transport, sleep, *, with_hard):
+def _schedule(work, clock, transport, sleep, *, with_hard, level):
     authority(work)
     with (_desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"),
           ThreadPoolExecutor(max_workers=1) as fetcher):
@@ -1040,6 +1096,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard):
                     continue
                 if args.command == "next":
                     args.hard = hard_next and not args.ordinary_only
+                    args.level = level
                 try:
                     code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
@@ -1065,12 +1122,16 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     parser = argparse.ArgumentParser(description="Coordinator only. Schedule serializes intake, renewal and queued releases.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="read local lease and scheduler eligibility state, even in standby")
-    sub.add_parser("next", help="request at most one new grant").add_argument("--hard", action="store_true")
+    next_mode = sub.add_parser("next", help="request at most one new grant").add_mutually_exclusive_group()
+    next_mode.add_argument("--hard", action="store_true")
+    next_mode.add_argument("--level", choices=("solid", "warmup"), help="ordinary prove level (default: solid)")
     check_step = sub.add_parser("check-step", help="public preflight: exit 3 on terminal step, 120 on upstream STOP")
     check_step.add_argument("gap")
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
+    schedule.add_argument("--level", choices=("solid", "warmup"), default="solid",
+                          help="level for the ordinary take (default: solid)")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")
@@ -1127,7 +1188,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 return 3
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only)
+            _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only, level=args.level)
             return 0
         if args.command == "next":
             authority(work)
