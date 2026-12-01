@@ -225,6 +225,8 @@ A local socket rehearsal verified that a persistent profile change preserves an 
 
 ### GitHub Discussions
 
+Use [upstream GitHub Discussions](https://github.com/open-goat/pequalnp-proofs/discussions) as the main upstream coordination channel. Search for an existing thread before posting. Report public pins, relevant UTC times and redacted observations; never post lease receipts or IDs, credentials, private logs, or proof drafts. Ask publicly answerable questions rather than requesting a private support channel. Keep sensitive evidence and unresolved effects in the internal incident record, linked to the public thread.
+
 The optional startup `github` block names `supervisor` (persistent name), `owner`, `repo`, `actor` (expected GitHub login), and `key_file` (absolute protected bearer-token file). `writes` defaults to `false`; enable it only after separate authorization and with a credential scoped to the intended repository. The state journal pins the supervisor, repository, and actor. Use a separate `notification_key_file` with GitHub Notifications permission if account activity watches are needed. Credentials are not agent inputs. Production uses `https://api.github.com`; the alternate `api` origin is limited to loopback HTTPS for fixtures.
 
 | Supervisor action | Fields |
