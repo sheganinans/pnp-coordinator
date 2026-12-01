@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from threading import Barrier, Event
@@ -27,6 +28,12 @@ BASE = "a" * 40
 GAP = "L-meta-42"
 NOW = 1_700_000_000.0
 SOURCE = "-- fixture π\r\ntheorem fixture : True := trivial\n".encode()
+
+
+def alert_lines(text):
+    pattern = Path(__file__).with_name("ops") / "ops-journal-alerts.ere"
+    return subprocess.run(["grep", "-E", "-f", pattern], input=text, text=True, check=True,
+                          capture_output=True).stdout.splitlines()
 
 
 class Lifecycle(unittest.TestCase):
@@ -113,6 +120,35 @@ class Lifecycle(unittest.TestCase):
     def query(self, statement, *args):
         with desk._journal(self.work / "desk") as db:
             return db.execute(statement, args).fetchall()
+
+    def test_broad_alert_matcher_retains_events_without_taking_narrow_desk_io(self):
+        accepted = [
+            "host dispatch fault could not reconcile local ledger",
+            "host lifecycle blocked L-meta-42",
+            "host lifecycle runtime fault",
+            "host lifecycle check-timeout L-meta-42 revision 1; release queued",
+            "host lifecycle reconcile L-meta-42 push_pending: no ref",
+            "host lifecycle repair L-meta-42",
+            "host lifecycle stopped: verifier rotating",
+            "host frontier alert: changed input",
+            "host lifecycle final_beat_failed L-meta-42",
+            "host provider error",
+            "host upstream STOP",
+            "host renewal at risk L-meta-42",
+            "host lease expired L-meta-42",
+            'host github feedback pending {"count":1}',
+            'host repair pending {"pr":1}',
+            "host request 1f00 uncertain; reconcile first",
+        ]
+        ignored = [
+            "host lifecycle ready",
+            'host lifecycle candidate-ready L-meta-42 {"run":"prepared","revision":1}',
+            'host lifecycle converting L-meta-42 {"run":"prepared","revision":1}',
+            "host lifecycle repair L-meta",
+            "host invalid private file or state I/O failure; inspect status before acting",
+            "host generic unrelated failure",
+        ]
+        self.assertEqual(alert_lines("\n".join(accepted + ignored) + "\n"), accepted)
 
     def test_freeze_using_explicit_prove_receipt_preserves_original_mode(self):
         _, body, run, cap = self.issue(kind='prove')
@@ -293,11 +329,22 @@ class Lifecycle(unittest.TestCase):
     def test_runner_restarts_after_uncertain_pr_without_reposting(self):
         runner, calls, _, cap = self.ready_runner()
         calls.create_pr.side_effect = OSError("reply lost")
-        runner.advance(self.job())
+        job = self.job()
+        alerts = StringIO()
+        with redirect_stdout(alerts):
+            runner.advance(job)
+        notice, = alert_lines(alerts.getvalue())
+        domain, topic, gap, payload = notice.split(" ", 3)
+        self.assertEqual((domain, topic, gap), ("lifecycle", "reconcile", GAP))
+        self.assertEqual(json.loads(payload), {"run": Path(job["run"]).name, "revision": 1, "phase": "pr_pending"})
         self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
         self.publication_fence(GAP)
         restarted = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
         restarted.advance(self.job())
+        repeated = StringIO()
+        with redirect_stdout(repeated):
+            restarted.advance(self.job())
+        self.assertEqual(repeated.getvalue(), "")
         self.assertIsNone(self.inspect(cap)["release"])
         calls.find_pr.return_value = 12345
         restarted.advance(self.job())
@@ -345,7 +392,13 @@ class Lifecycle(unittest.TestCase):
 
         calls.verify.side_effect = expire
         runner = Runner(self.work, clock=lambda: self.now, publish=calls)
-        runner.verify(self.job())
+        alerts = StringIO()
+        with redirect_stdout(alerts):
+            runner.verify(self.job())
+        notice, = alert_lines(alerts.getvalue())
+        domain, topic, gap, payload = notice.split(" ", 3)
+        self.assertEqual((domain, topic, gap), ("lifecycle", "check-timeout", GAP))
+        self.assertEqual(json.loads(payload), {"run": run.name, "revision": 1})
         status = self.inspect(cap)
         self.assertEqual((status["phase"], status["reason"], status["release"], status["pr"]),
                          ("release", "out_of_time", "queued", None))
@@ -384,7 +437,13 @@ class Lifecycle(unittest.TestCase):
         calls = Mock(spec=publisher)
         calls.verify.side_effect = publisher.PublishError("verifier is incompatible")
         runner = Runner(self.work, clock=lambda: self.now, publish=calls)
-        runner.verify(self.job())
+        alerts = StringIO()
+        with redirect_stdout(alerts):
+            runner.verify(self.job())
+        notice, = alert_lines(alerts.getvalue())
+        domain, topic, gap, payload = notice.split(" ", 3)
+        self.assertEqual((domain, topic, gap), ("lifecycle", "blocked", GAP))
+        self.assertEqual(json.loads(payload), {"run": run.name, "revision": 1})
         self.assertEqual(self.inspect(cap)["phase"], "blocked")
         candidate.unlink()  # Recovery needs only the exact frozen snapshot, not scratch.
         with self.assertRaisesRegex(desk.DeskError, "exact blocked revision"):

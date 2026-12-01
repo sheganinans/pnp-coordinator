@@ -1,0 +1,16 @@
+dispatch fault
+lifecycle blocked
+lifecycle .*fault
+lifecycle check-timeout
+lifecycle reconcile
+lifecycle repair L-[a-z0-9]+(-[a-z0-9]+)+
+lifecycle stopped:
+alert
+failed
+error
+upstream STOP
+renewal at risk
+lease expired
+feedback pending
+repair pending
+request [0-9a-f]+ uncertain

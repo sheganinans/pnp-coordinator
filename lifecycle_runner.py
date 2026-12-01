@@ -33,17 +33,20 @@ class Runner:
     def stage(self, job):
         return self.work / 'verify' / 'lifecycle' / Path(job['run']).name / str(job['revision'])
 
+    @staticmethod
+    def _notice(job, topic, **fields):
+        identity = {'run': Path(job['run']).name, 'revision': job['revision'], **fields}
+        try:
+            print(f'lifecycle {topic} {job["gap"]} ' + json.dumps(identity, separators=(',', ':')), flush=True)
+        except OSError:
+            pass  # The committed phase, not delivery of a notice, owns the work.
+
     def change(self, job, phase, **fields):
         changed = lifecycle.transition(self.work, job, phase, now=self.clock(), **fields)
-        if changed and phase == 'blocked':
-            print(f'lifecycle blocked {job["gap"]}', flush=True)
-        if changed and phase != job['phase'] and phase in ('repair', 'ready', 'push_pending'):
-            signal = {'repair': 'repair', 'ready': 'candidate-ready', 'push_pending': 'converting'}[phase]
-            identity = {'run': Path(job['run']).name, 'revision': job['revision']}
-            try:
-                print(f'lifecycle {signal} {job["gap"]} ' + json.dumps(identity, separators=(',', ':')), flush=True)
-            except OSError:
-                pass  # The committed phase, not delivery of a notice, owns the work.
+        if changed and phase != job['phase'] and phase in ('blocked', 'repair', 'ready', 'push_pending'):
+            signal = {'blocked': 'blocked', 'repair': 'repair', 'ready': 'candidate-ready',
+                      'push_pending': 'converting'}[phase]
+            self._notice(job, signal)
         return changed
 
     def settle(self, job, evidence):
@@ -76,7 +79,7 @@ class Runner:
             self.change(job, 'repair', message=str(exc)[-2000:])
         except publisher.CheckTimedOut as exc:
             if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
-                print(f'lifecycle check-timeout {job["gap"]} revision {job["revision"]}; release queued', flush=True)
+                self._notice(job, 'check-timeout')
         except publisher.PublishError as exc:
             self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE:
@@ -129,7 +132,7 @@ class Runner:
 
     def _mark_pending(self, job, message):
         if message != job['message'] and self.change(job, job['phase'], message=message):
-            print(f'lifecycle reconcile {job["gap"]} {job["phase"]}: {message}', flush=True)
+            self._notice(job, 'reconcile', phase=job['phase'])
 
     def _confirm(self, job, number, *, checked=False):
         if not checked:
