@@ -11,6 +11,7 @@ import proof_runtime/journal
 import proof_runtime/model
 import proof_runtime/os
 import proof_runtime/proof_memory
+import proof_runtime/sandbox
 import sqlight
 
 pub type Db =
@@ -107,6 +108,17 @@ CREATE INDEX IF NOT EXISTS attempt_events ON events(attempt,kind) WHERE attempt>
 CREATE TABLE IF NOT EXISTS model_metrics(
   attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
   cached_input_tokens INTEGER, cache_write_tokens INTEGER, first_token_ms INTEGER);
+CREATE TABLE IF NOT EXISTS verify_metrics(
+  attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
+  terminal_phase TEXT NOT NULL, build_ran INTEGER NOT NULL, replay_ran INTEGER NOT NULL,
+  build_wall_ms INTEGER, replay_wall_ms INTEGER);
+CREATE VIEW IF NOT EXISTS verify_phase_details AS
+  SELECT attempt,json_object(
+    'terminal_phase',terminal_phase,
+    'build_ran',json(CASE build_ran WHEN 1 THEN 'true' ELSE 'false' END),
+    'replay_ran',json(CASE replay_ran WHEN 1 THEN 'true' ELSE 'false' END),
+    'build_wall_ms',build_wall_ms,'replay_wall_ms',replay_wall_ms
+  ) AS phases FROM verify_metrics;
 CREATE TABLE IF NOT EXISTS candidates(
   scope TEXT NOT NULL REFERENCES scopes(id), digest TEXT NOT NULL, filename TEXT NOT NULL,
   attempt INTEGER NOT NULL REFERENCES attempts(id), state TEXT NOT NULL,
@@ -1320,6 +1332,29 @@ pub fn complete(
   })
 }
 
+/// The host calls this inside the same policy savepoint as the finished event.
+/// Never create an observation for a stale, cancelled, or different attempt.
+@internal
+pub fn record_verify_phases(db: Db, claim: Claim, phases: sandbox.VerifyPhases) -> Nil {
+  execute(
+    db,
+    "INSERT INTO verify_metrics(attempt,terminal_phase,build_ran,replay_ran,build_wall_ms,replay_wall_ms)
+     SELECT t.id,?,?,?,?,? FROM attempts AS t JOIN events AS e ON e.attempt=t.id
+     WHERE t.id=? AND t.agent=? AND t.lane='verify' AND t.phase='finished'
+       AND e.scope=? AND e.agent=t.agent AND e.kind='finished'",
+    [
+      sqlight.text(phases.terminal_phase),
+      sqlight.int(case phases.build_ran { True -> 1 False -> 0 }),
+      sqlight.int(case phases.replay_ran { True -> 1 False -> 0 }),
+      option.map(phases.build_wall_ms, sqlight.int) |> option.unwrap(sqlight.null()),
+      option.map(phases.replay_wall_ms, sqlight.int) |> option.unwrap(sqlight.null()),
+      sqlight.int(claim.id),
+      sqlight.int(claim.agent.id),
+      sqlight.text(claim.agent.scope),
+    ],
+  )
+}
+
 fn set_agent(db, a: Agent, phase, lane, action) {
   execute(db, "UPDATE agents SET phase=?,lane=?,action=?,since=? WHERE id=?", [
     sqlight.text(phase),
@@ -1912,10 +1947,12 @@ pub fn trace(db: Db, scope: String, after: Int) -> String {
         'seq',seq,'agent',agent,'at',at,'kind',kind,'detail',detail,'attempt',attempt,
         'queue_ms',queue_ms,'run_ms',run_ms,'peak_kib',peak_kib,
         'input_tokens',input_tokens,'output_tokens',output_tokens,
-        'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'first_token_ms',first_token_ms
+        'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'first_token_ms',first_token_ms,
+        'verify_phases',json(phases)
       )) FROM (
-        SELECT e.*,m.cached_input_tokens,m.cache_write_tokens,m.first_token_ms
+        SELECT e.*,m.cached_input_tokens,m.cache_write_tokens,m.first_token_ms,v.phases
         FROM events AS e LEFT JOIN model_metrics AS m ON e.kind='finished' AND m.attempt=e.attempt
+        LEFT JOIN verify_phase_details AS v ON e.kind='finished' AND v.attempt=e.attempt
         WHERE e.scope=? AND e.seq>? ORDER BY e.seq LIMIT 100
       )",
       [sqlight.text(scope), sqlight.int(after)],

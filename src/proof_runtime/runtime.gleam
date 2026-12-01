@@ -42,7 +42,12 @@ pub type Config {
 }
 
 type Job {
-  Job(claim: store.Claim, pid: process.Pid, cancelled_at: Option(Int))
+  Job(
+    claim: store.Claim,
+    pid: process.Pid,
+    cancelled_at: Option(Int),
+    verify_phases: Option(sandbox.VerifyPhases),
+  )
 }
 
 type Background {
@@ -51,7 +56,7 @@ type Background {
 
 type Message {
   Request(protocol.Request, process.Subject(String))
-  Completion(Int, EffectResult, store.Metrics)
+  Completion(Int, EffectResult, store.Metrics, Option(sandbox.VerifyPhases))
   Down(process.Down)
   Tick
   Alarm(String, Int)
@@ -560,15 +565,20 @@ fn handle_running(host: Host, policy: Dynamic, message: Message, reload_scope: O
     ReloadFromAgent(claim, digest) ->
       #(activate_claim(host, reload_scope, claim, digest), policy)
     Request(request, reply) -> handle_operator(host, policy, request, reply)
-    Completion(id, observed, metrics) ->
+    Completion(id, observed, metrics, phases) ->
       case dict.get(host.active, id) {
-        Ok(Job(claim:, cancelled_at: None, ..)) -> {
+        Ok(Job(claim:, cancelled_at: None, ..) as job) -> {
           // Settle the external receipt once, before handing the resulting
           // fact to policy. A policy retry never repeats this operation.
           let result = case observed, claim.agent.lane {
             DiscussionResult(outcome), "discussion" ->
               DiscussionResult(github_ops.settle(host.db, outcome))
             other, _ -> other
+          }
+          let host = case phases {
+            None -> host
+            Some(_) -> Host(..host, active: dict.insert(host.active, id,
+              Job(..job, verify_phases: phases)))
           }
           run_policy(host, policy, EffectFinished(claim, result, metrics))
         }
@@ -880,6 +890,17 @@ fn attempt_policy(
     use #(effects, policy, response) <- result.try(outcome)
     // SQL from the guarded policy has stopped; record success in that same
     // savepoint before exposing either the reply or any deferred effects.
+    // Host-owned observations do not change the replaceable loop ABI. Write
+    // only alongside a committed completion, including on policy rollback/retry.
+    case event {
+      EffectFinished(claim, VerifyResult(Ok(_)), _) ->
+        case dict.get(host.active, claim.id) {
+          Ok(Job(cancelled_at: None, verify_phases: Some(phases), ..)) ->
+            store.record_verify_phases(host.db, claim, phases)
+          _ -> Nil
+        }
+      _ -> Nil
+    }
     use _ <- result.try(case admission {
       Some(admission) -> {
         use _ <- result.try(record_admission(host.db, admission, response))
@@ -1210,7 +1231,7 @@ fn work(state: Host, attempt: Int, bound: BoundEffect) -> Work {
   let inbox = state.inbox
   fn() {
     let started = os.monotonic_ms()
-    let outcome = execute(config, scratch_root, attempt, bound)
+    let #(outcome, phases) = execute(config, scratch_root, attempt, bound)
     let elapsed = os.monotonic_ms() - started
     let metrics = case outcome {
       ModelResult(_, Ok(turn)) ->
@@ -1227,7 +1248,7 @@ fn work(state: Host, attempt: Int, bound: BoundEffect) -> Work {
         store.Metrics(elapsed, result.peak_kib, -1, -1, -1, -1, -1)
       _ -> store.Metrics(elapsed, -1, -1, -1, -1, -1, -1)
     }
-    process.send(inbox, Completion(attempt, outcome, metrics))
+    process.send(inbox, Completion(attempt, outcome, metrics, phases))
   }
 }
 
@@ -1393,34 +1414,40 @@ fn args_fit(argv: List(String), remaining: Int, bytes: Int) -> Bool {
   }
 }
 
-fn execute(config: Config, scratch_root: Option(String), attempt: Int, effect: BoundEffect) -> EffectResult {
+fn execute(
+  config: Config,
+  scratch_root: Option(String),
+  attempt: Int,
+  effect: BoundEffect,
+) -> #(EffectResult, Option(sandbox.VerifyPhases)) {
   case effect {
     RunModel(account, prompt) ->
-      ModelResult(account, case config.provider {
+      #(ModelResult(account, case config.provider {
         Some(client) -> provider.complete(client, account, prompt)
         None -> Error(provider.Unknown("model provider is not configured"))
-      })
+      }), None)
     RunReadOnly(environment, argv) ->
-      ToolResult(Ok(sandbox.run(environment, "", sandbox.ReadOnly, argv)))
+      #(ToolResult(Ok(sandbox.run(environment, "", sandbox.ReadOnly, argv))), None)
     RunCommand(environment, agent, class, argv) ->
-      ToolResult({
+      #(ToolResult({
         use dir <- result.try(scratch(config, scratch_root, agent))
         Ok(sandbox.run(environment, dir, class, argv))
-      })
+      }), None)
     RunBuild(environment, agent, file) ->
-      ToolResult({
+      #(ToolResult({
         use dir <- result.try(scratch(config, scratch_root, agent))
         use output <- result.try(
           build_scratch.prepare(option.unwrap(scratch_root, config.state), agent)
           |> result.map_error(fn(reason) { "cannot prepare build output: " <> reason }),
         )
         Ok(sandbox.build(environment, dir, output, file))
-      })
-    RunFreeze(agent, file) -> FreezeResult(freeze(config, scratch_root, agent, attempt, file))
+      }), None)
+    RunFreeze(agent, file) ->
+      #(FreezeResult(freeze(config, scratch_root, agent, attempt, file)), None)
     RunVerify(environment, grant, directory, digest) ->
-      VerifyResult(Ok(verify(config.state, environment, grant, directory, digest)))
-    RunDiscussion(work) -> DiscussionResult(github_ops.run(work))
-    Refused(effect) -> effect
+      verify(config.state, environment, grant, directory, digest)
+    RunDiscussion(work) -> #(DiscussionResult(github_ops.run(work)), None)
+    Refused(effect) -> #(effect, None)
   }
 }
 
@@ -1477,12 +1504,11 @@ fn verify(
   grant: store.Grant,
   directory: String,
   digest: String,
-) -> #(String, String, sandbox.Outcome) {
-  let outcome =
-    sandbox.run(
+) -> #(EffectResult, Option(sandbox.VerifyPhases)) {
+  let #(outcome, phases) =
+    sandbox.run_verify(
       environment,
       state <> "/candidates/" <> directory,
-      sandbox.Verify,
       [grant.file, grant.module_name, grant.statement],
     )
   let verdict = case outcome.status {
@@ -1490,7 +1516,7 @@ fn verify(
     1 | 2 -> "rejected"
     _ -> "infrastructure_fault"
   }
-  #(digest, verdict, outcome)
+  #(VerifyResult(Ok(#(digest, verdict, outcome))), phases)
 }
 
 fn attempt_directory(directory: String) -> Bool {
@@ -1677,7 +1703,7 @@ fn start_job(host: Host, claim: store.Claim, effect: Effect) -> Host {
     Ok(started) -> {
       let _ = process.monitor(started.pid)
       process.send(started.data, Nil)
-      Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None)))
+      Host(..host, active: dict.insert(host.active, claim.id, Job(claim, started.pid, None, None)))
     }
     Error(_) -> {
       let _ = store.complete(

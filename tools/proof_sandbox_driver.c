@@ -68,6 +68,11 @@ static int set_limit(int resource, rlim_t ceiling) {
 enum { COMMAND, SETUP, DEADLINE, OUTPUT_LIMIT, CANCELLED };
 struct result { unsigned reason, code; };
 
+struct verify_metrics {
+    uint64_t build_ms, replay_ms;
+    unsigned build_ran, replay_ran;
+};
+
 static void track_peak(const struct rusage *usage) {
     if ((uint64_t)usage->ru_maxrss > peak) peak = (uint64_t)usage->ru_maxrss;
 }
@@ -81,7 +86,7 @@ static struct result liveness(void) {
     return (struct result){COMMAND, 0};
 }
 
-static struct result supervise(char *const argv[]) {
+static struct result supervise(char *const argv[], unsigned *ran) {
     struct result result = liveness();
     if (result.reason != COMMAND) return result;
     int pipe_fds[2];
@@ -115,6 +120,7 @@ static struct result supervise(char *const argv[]) {
         dprintf(STDERR_FILENO, "sandbox: could not exec Bubblewrap: %s\n", strerror(errno));
         _exit(126);
     }
+    if (ran) *ran = 1;
     close(pipe_fds[1]);
     int source = pipe_fds[0], status = 0;
     int reaped = 0;
@@ -177,6 +183,14 @@ static struct result supervise(char *const argv[]) {
 fault:
     note("sandbox: could not start Bubblewrap supervisor\n");
     return (struct result){SETUP, 126};
+}
+
+static struct result supervise_verify(char *const argv[], uint64_t *wall_ms, unsigned *ran) {
+    if (!wall_ms) return supervise(argv, NULL);
+    int64_t started = now_ms();
+    struct result result = supervise(argv, ran);
+    *wall_ms = (uint64_t)(now_ms() - started);
+    return result;
 }
 
 /* Freeze a regular file beneath the caller's directory without following even
@@ -251,7 +265,8 @@ static void substitute(char *argv[], char *source, char *statement,
 }
 
 static struct result verify(const char *scratch, const char *file, const char *statement,
-                            char *build[], char *checker[], unsigned *phase, size_t *split) {
+                            char *build[], char *checker[], unsigned *phase, size_t *split,
+                            struct verify_metrics *metrics) {
     struct result result = {SETUP, 126};
     int dir = open(scratch, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     char stage[PATH_MAX], source[PATH_MAX], stmt[PATH_MAX];
@@ -269,7 +284,8 @@ static struct result verify(const char *scratch, const char *file, const char *s
     substitute(build, source, stmt, olean, server, priv);
     substitute(checker, source, stmt, olean, server, priv);
     *phase = 1;
-    result = supervise(build);
+    result = supervise_verify(build, metrics ? &metrics->build_ms : NULL,
+                              metrics ? &metrics->build_ran : NULL);
     if (result.reason != COMMAND || result.code) goto cleanup;
     if (!regular_output(olean, 1) ||
         !regular_output(server, 0) || !regular_output(priv, 0)) {
@@ -279,7 +295,8 @@ static struct result verify(const char *scratch, const char *file, const char *s
     }
     *phase = 2;
     *split = used;
-    result = supervise(checker);
+    result = supervise_verify(checker, metrics ? &metrics->replay_ms : NULL,
+                              metrics ? &metrics->replay_ran : NULL);
 cleanup:
     fd = open(stage, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
@@ -316,10 +333,12 @@ int main(int argc, char *argv[]) {
     (void)signal(SIGPIPE, SIG_IGN);
     unsigned phase = 0;
     size_t split = 0;
+    struct verify_metrics metrics = {0};
+    int timed = 0;
     struct result result;
     if (!strcmp(argv[5], "run")) {
         argv[5] = argv[1];
-        result = supervise(argv + 5);
+        result = supervise(argv + 5, NULL);
     } else if (!strcmp(argv[5], "verify") && argc >= 13) {
         unsigned long length = number(argv[9], 1, (unsigned long)argc - 12);
         /* A separator slot is needed for each child's argv[0] even though
@@ -330,15 +349,29 @@ int main(int argc, char *argv[]) {
         if (!build_argv) return 126;
         build_argv[0] = checker[0] = argv[1];
         memcpy(build_argv + 1, build + 1, length * sizeof(*build_argv));
-        result = verify(argv[6], argv[7], argv[8], build_argv, checker, &phase, &split);
+        /* The Port opts in; an older Port or offline receipt tool gets the
+         * original frame. This environment variable is never passed to bwrap. */
+        const char *protocol = getenv("PNP_VERIFY_PHASE_FRAME");
+        timed = protocol && !strcmp(protocol, "1");
+        result = verify(argv[6], argv[7], argv[8], build_argv, checker, &phase, &split,
+                        timed ? &metrics : NULL);
         free(build_argv);
     } else return 126;
 
     /* Separate driver metadata from untrusted command output. */
-    unsigned char header[15] = {(unsigned char)result.reason, (unsigned char)result.code, (unsigned char)phase};
+    unsigned char header[32] = {(unsigned char)result.reason, (unsigned char)result.code, (unsigned char)phase};
     for (unsigned i = 0; i < 8; i++) header[3 + i] = (unsigned char)(peak >> (56 - i * 8));
     for (unsigned i = 0; i < 4; i++) header[11 + i] = (unsigned char)(split >> (24 - i * 8));
-    if (write_all(STDOUT_FILENO, header, sizeof(header)) == 0) (void)write_all(STDOUT_FILENO, output, used);
+    if (timed) {
+        header[0] |= 0x80;
+        header[15] = (unsigned char)(metrics.build_ran | (metrics.replay_ran << 1));
+        for (unsigned i = 0; i < 8; i++) {
+            header[16 + i] = (unsigned char)(metrics.build_ms >> (56 - i * 8));
+            header[24 + i] = (unsigned char)(metrics.replay_ms >> (56 - i * 8));
+        }
+    }
+    if (write_all(STDOUT_FILENO, header, timed ? sizeof(header) : 15) == 0)
+        (void)write_all(STDOUT_FILENO, output, used);
     free(output);
     return 0;
 }

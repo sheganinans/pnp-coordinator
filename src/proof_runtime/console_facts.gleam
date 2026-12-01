@@ -2,6 +2,8 @@
 
 import gleam/dynamic/decode
 import gleam/int
+import gleam/json
+import gleam/option.{None, Some}
 import gleam/string
 import proof_runtime/journal
 import proof_runtime/store
@@ -71,6 +73,42 @@ pub fn events(db: store.Db, after: Int, limit: Int) -> List(Event) {
   )
 }
 
+@internal
+pub fn events_with_verify_phases(db: store.Db, after: Int, limit: Int) -> List(#(Event, json.Json)) {
+  let decoder = {
+    use event <- decode.then(event_decoder())
+    use terminal <- decode.field(7, decode.optional(decode.string))
+    case terminal {
+      None -> decode.success(#(event, json.null()))
+      Some(terminal) -> {
+        use build_ran <- decode.field(8, decode.int)
+        use replay_ran <- decode.field(9, decode.int)
+        use build_wall_ms <- decode.field(10, decode.optional(decode.int))
+        use replay_wall_ms <- decode.field(11, decode.optional(decode.int))
+        decode.success(#(event, json.object([
+          #("terminal_phase", json.string(terminal)),
+          #("build_ran", json.bool(build_ran == 1)),
+          #("replay_ran", json.bool(replay_ran == 1)),
+          #("build_wall_ms", json.nullable(build_wall_ms, json.int)),
+          #("replay_wall_ms", json.nullable(replay_wall_ms, json.int)),
+        ])))
+      }
+    }
+  }
+  query(
+    db,
+    "SELECT e.seq,e.at,e.scope,e.agent,e.kind,e.detail,e.attempt,
+       v.terminal_phase,v.build_ran,v.replay_ran,v.build_wall_ms,v.replay_wall_ms
+     FROM events AS e LEFT JOIN verify_metrics AS v ON e.kind='finished' AND v.attempt=e.attempt
+     WHERE e.seq>? ORDER BY e.seq LIMIT ?",
+    [
+      sqlight.int(int.clamp(after, min: min_rowid, max: max_rowid)),
+      sqlight.int(int.clamp(limit, min: 0, max: 100)),
+    ],
+    decoder,
+  )
+}
+
 /// Only the dispatcher appends runtime audits, just as for other journal events.
 pub fn audit(db: store.Db, kind: String, detail: String) -> Nil {
   store.note(db, "@runtime", 0, kind, detail)
@@ -88,7 +126,8 @@ const attempt_sql = "
       'peak_kib',finished.peak_kib,'input_tokens',finished.input_tokens,
       'output_tokens',finished.output_tokens,
       'cached_input_tokens',m.cached_input_tokens,
-      'cache_write_tokens',m.cache_write_tokens,'first_token_ms',m.first_token_ms),
+      'cache_write_tokens',m.cache_write_tokens,'first_token_ms',m.first_token_ms,
+      'verify_phases',json(v.phases)),
     'candidate',json(CASE WHEN c.digest IS NOT NULL THEN json_object(
       'scope',c.scope,'digest',c.digest,'freeze_attempt',c.attempt) END)
   ) FROM attempts AS t JOIN agents AS a ON a.id=t.agent
@@ -97,6 +136,7 @@ const attempt_sql = "
   LEFT JOIN events AS finished
     ON finished.attempt=t.id AND finished.attempt>0 AND finished.kind='finished'
   LEFT JOIN model_metrics AS m ON m.attempt=t.id
+  LEFT JOIN verify_phase_details AS v ON v.attempt=finished.attempt
   LEFT JOIN events AS delivery
     ON t.lane='verify' AND delivery.seq=finished.seq-1
     AND delivery.scope=a.scope AND delivery.agent=a.id AND delivery.kind='message'

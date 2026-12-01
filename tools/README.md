@@ -40,6 +40,19 @@ Compiler errors, kernel rejections, and infrastructure faults have distinct
 Verify statuses (2, 1, and 3 respectively). A build with warnings can succeed;
 only a successful kernel verdict is accepted.
 
+After `./proof-runtime build`, run `python3 tools/rehearse-verifier-phases.py`
+on a host with the supported Bubblewrap namespaces to exercise the real
+driver, Port, freeze and journal with tiny fixture programs instead of Lean.
+It uses a fresh private local state root, no provider or desk, and does not
+perform a kernel proof. The default native frame still has a 15-byte header
+for direct callers and old Ports. The worker's Verify Port opts in with
+`PNP_VERIFY_PHASE_FRAME=1`; the native response then sets the high bit of the
+reason and adds one launcher-flags byte plus two big-endian 64-bit millisecond
+values ahead of the unchanged payload. Old drivers ignore the opt-in; their
+legacy results still classify normally and have no phase observations.
+Ship the driver, host, and loop together for telemetry; this is not a
+policy-only hot reload into an older host.
+
 The source tree, toolchain, olean roots in Lean search order, checker, and
 optional tool directories must be trusted pins and free of credentials or
 host sockets. `/proof` and tool mounts are read-only; tool directories appear

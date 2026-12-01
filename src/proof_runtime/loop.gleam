@@ -2287,12 +2287,13 @@ fn event_page(db: store.Db, payload: Dynamic) -> String {
       case after > latest {
         True -> protocol.error("event cursor is ahead of this journal; request a new status snapshot")
         False -> {
-          let batch = facts.events(db, after, limit)
+          let batch = facts.events_with_verify_phases(db, after, limit)
           let cursor = case list.last(batch) {
-            Ok(last) -> last.seq
+            Ok(#(last, _)) -> last.seq
             Error(_) -> after
           }
-          let selected = list.filter(batch, fn(event) {
+          let selected = list.filter(batch, fn(row) {
+            let #(event, _) = row
             matches_filter(scope, event.scope) && matches_filter(agent, event.agent)
             && matches_filter(kind, event.kind) && matches_filter(severity, severity_of(event.kind))
           })
@@ -2323,7 +2324,8 @@ fn severity_of(kind: String) -> String {
   }
 }
 
-fn event_json(event: facts.Event) -> json.Json {
+fn event_json(row: #(facts.Event, json.Json)) -> json.Json {
+  let #(event, phases) = row
   let detail = case event.kind {
     "runtime_started" | "loop_loaded" | "loop_policy_failed" | "loop_rolled_back"
     | "loop_policy_paused" | "timer_fired" | "operator_control"
@@ -2337,5 +2339,6 @@ fn event_json(event: facts.Event) -> json.Json {
     #("scope", json.string(event.scope)), #("agent", json.int(event.agent)),
     #("kind", json.string(event.kind)), #("detail", json.string(detail)),
     #("attempt", json.int(event.attempt)), #("severity", json.string(severity_of(event.kind))),
+    #("verify_phases", phases),
   ])
 }

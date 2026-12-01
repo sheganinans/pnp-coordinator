@@ -27,6 +27,19 @@ pub type Outcome {
   Outcome(status: Int, output: String, duration_ms: Int, peak_kib: Int)
 }
 
+pub type VerifyPhases {
+  VerifyPhases(
+    terminal_phase: String,
+    build_ran: Bool,
+    replay_ran: Bool,
+    build_wall_ms: Option(Int),
+    replay_wall_ms: Option(Int),
+  )
+}
+
+type NativeTimings =
+  Option(#(Bool, Bool, Int, Int))
+
 @external(erlang, "proof_sandbox_ffi", "execute")
 fn execute(
   wall_ms: Int,
@@ -34,7 +47,8 @@ fn execute(
   address_mib: Int,
   args: List(String),
   fault: Int,
-) -> #(Int, Int, Int, Int, String, String)
+  timed: Bool,
+) -> #(Int, Int, Int, Int, String, String, NativeTimings)
 
 @external(erlang, "proof_sandbox_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int
@@ -71,7 +85,33 @@ pub fn run(
   class: Class,
   args: List(String),
 ) -> Outcome {
-  run_with_output(config, scratch, class, args, None)
+  run_with_output(config, scratch, class, args, None, False, only_outcome)
+}
+
+/// Run the same trusted Verify, with observations from the native driver when
+/// available. A wall time includes supervisor startup and cleanup; `*_ran`
+/// means the launcher was forked, not that Lean or checklemma issued a verdict.
+@internal
+pub fn run_verify(
+  config: Config,
+  scratch: String,
+  args: List(String),
+) -> #(Outcome, Option(VerifyPhases)) {
+  run_with_output(config, scratch, Verify, args, None, True, fn(outcome, phase, timings) {
+    #(outcome, option.map(timings, fn(timing) {
+      let #(build_ran, replay_ran, build_ms, replay_ms) = timing
+      let #(terminal_phase, build_wall_ms, replay_wall_ms) = case phase {
+        1 -> #("build", Some(build_ms), None)
+        2 -> #("replay", Some(build_ms), Some(replay_ms))
+        _ -> #("setup", None, None)
+      }
+      VerifyPhases(terminal_phase, build_ran, replay_ran, build_wall_ms, replay_wall_ms)
+    }))
+  })
+}
+
+fn only_outcome(outcome: Outcome, _: Int, _: NativeTimings) -> Outcome {
+  outcome
 }
 
 /// Run only the pinned Lean compile, with private scratch read-only and exactly
@@ -82,7 +122,7 @@ pub fn build(
   output: String,
   file: String,
 ) -> Outcome {
-  run_with_output(config, scratch, Build, [file], Some(output))
+  run_with_output(config, scratch, Build, [file], Some(output), False, only_outcome)
 }
 
 fn run_with_output(
@@ -91,20 +131,22 @@ fn run_with_output(
   class: Class,
   args: List(String),
   output: Option(String),
-) -> Outcome {
+  timed: Bool,
+  report: fn(Outcome, Int, NativeTimings) -> a,
+) -> a {
   let started = monotonic_ms()
   let fault = case class {
     Verify -> 3
     _ -> 126
   }
   let reply = case plan(config, scratch, class, args, output) {
-    Error(message) -> #(1, fault, 0, 0, "sandbox: " <> message <> "\n", "")
+    Error(message) -> #(1, fault, 0, 0, "sandbox: " <> message <> "\n", "", None)
     Ok(argv) -> {
       let #(wall_ms, output_bytes, address_mib) = limits(class)
-      execute(wall_ms, output_bytes, address_mib, argv, fault)
+      execute(wall_ms, output_bytes, address_mib, argv, fault, timed)
     }
   }
-  let #(reason, status, phase, peak, build_output, checker_output) = reply
+  let #(reason, status, phase, peak, build_output, checker_output, timings) = reply
   let verdict = case class, reason, phase, status, args {
     _, 2, _, _, _ -> 124
     _, 3, _, _, _ -> 125
@@ -138,7 +180,7 @@ fn run_with_output(
     "", 4 -> "sandbox: cancelled\n"
     text, _ -> text
   }
-  Outcome(verdict, output, monotonic_ms() - started, peak)
+  report(Outcome(verdict, output, monotonic_ms() - started, peak), phase, timings)
 }
 
 fn limits(class: Class) -> #(Int, Int, Int) {
