@@ -6,10 +6,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+from itertools import islice
 import math
 import os
 from pathlib import Path
 import re
+from select import PIPE_BUF
 import shlex
 import sqlite3
 import subprocess
@@ -231,48 +233,60 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
                 mode, kind, oid = meta.split()
                 if kind == b"blob" and mode == b"100644":
                     note_blobs[os.fsdecode(filename)] = oid.decode("ascii")
+
+    def requests():
+        nonlocal already_present, index
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            meta, filename = entry.split(b"\t", 1)
+            path = os.fsdecode(filename)
+            mode, kind, oid = meta.split()
+            if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
+                note_blobs[path] = oid.decode("ascii")
+            if path == gap["file"]:
+                already_present = True
+                continue
+            if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
+                continue
+            stored = None
+            if index is not None:
+                try:
+                    stored = index.execute("SELECT line,signature FROM declaration_v1 WHERE path=? AND blob=?",
+                                           (path, oid)).fetchone()
+                except sqlite3.Error:
+                    index = None  # Recompute from accepted Git if the non-authoritative cache is unavailable.
+            yield path, oid, stored
+
     new_rows = []
     with (_declaration_index(declaration_cache) as index,
           subprocess.Popen(git + ["cat-file", "--batch-command"], env=env, stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc):
         assert proc.stdin is not None and proc.stdout is not None
+        pending = requests()
+        # Each group fits in an empty stdin pipe (up to 74 bytes per SHA-256
+        # request), even when a cold blob fills stdout before Git reads more.
+        group_size = min(32, PIPE_BUF // 74)
         try:
-            for entry in tree.split(b"\0"):
-                if not entry:
-                    continue
-                meta, filename = entry.split(b"\t", 1)
-                path = os.fsdecode(filename)
-                mode, kind, oid = meta.split()
-                if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
-                    note_blobs[path] = oid.decode("ascii")
-                if path == gap["file"]:
-                    already_present = True
-                    continue
-                if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
-                    continue
-                stored = None
-                if index is not None:
-                    try:
-                        stored = index.execute("SELECT line,signature FROM declaration_v1 WHERE path=? AND blob=?",
-                                               (path, oid)).fetchone()
-                    except sqlite3.Error:
-                        index = None  # Recompute from accepted Git if the non-authoritative cache is unavailable.
+            while batch := list(islice(pending, group_size)):
                 # Keep local availability checks on hits without inflating proof bodies.
-                proc.stdin.write((b"contents " if stored is None else b"info ") + oid + b"\n")
+                proc.stdin.write(b"".join((b"contents " if stored is None else b"info ") + oid + b"\n"
+                                          for _, oid, stored in batch))
                 proc.stdin.flush()
-                header = proc.stdout.readline().split()
-                if len(header) != 3 or header[:2] != [oid, b"blob"]:
-                    raise BriefError("pinned proof blob unavailable locally; no network fallback")
-                if stored is None:
-                    data = proc.stdout.read(int(header[2]))
-                    if proc.stdout.read(1) != b"\n":
-                        raise BriefError("incomplete pinned proof blob")
-                    stored = _declaration(path, data) or (None, None)
-                    if index is not None:
-                        new_rows.append((path, oid, *stored))
-                line, signature = stored
-                if line is not None:
-                    examples.append(_example(path, line, signature, posted))
+                for path, oid, stored in batch:
+                    header = proc.stdout.readline().split()
+                    if len(header) != 3 or header[:2] != [oid, b"blob"]:
+                        raise BriefError("pinned proof blob unavailable locally; no network fallback")
+                    if stored is None:
+                        data = proc.stdout.read(int(header[2]))
+                        if proc.stdout.read(1) != b"\n":
+                            raise BriefError("incomplete pinned proof blob")
+                        stored = _declaration(path, data) or (None, None)
+                        if index is not None:
+                            new_rows.append((path, oid, *stored))
+                    line, signature = stored
+                    if line is not None:
+                        examples.append(_example(path, line, signature, posted))
         finally:
             proc.stdin.close()
         if proc.wait() != 0:

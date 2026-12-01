@@ -647,6 +647,14 @@ class PreparedWorkspace(unittest.TestCase):
                          [self.candidate])
 
     def test_declaration_cache_respects_exact_blob_changes_and_missing_sources(self):
+        # Span multiple request groups, with a cold response larger than a pipe.
+        parent = (self.base / self.example).parent
+        parent.mkdir(parents=True)
+        for i in range(40):
+            name = f'L_fixture_{i:02}'
+            proof = '--' + 'x' * 1_000_000 + '\n' if i == 0 else ''
+            (parent / f'{name}.lean').write_text(
+                f'theorem PEqualNP.Outside.{name} : {i} = {i} := by\n{proof}  rfl\n')
         old = self.commit_example('2 = 2')
         new = self.commit_example('3 = 3')
         cache = self.root / 'declarations.sqlite3'
@@ -654,8 +662,10 @@ class PreparedWorkspace(unittest.TestCase):
         brief.snapshot(self.base, old, grant, declaration_cache=cache)
         expected = brief.snapshot(self.base, new, grant, (self.example,))
         self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
-        self.assertTrue(expected[2][0].same_text)
-        self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
+        self.assertEqual(len(expected[2]), 41)
+        self.assertTrue(expected[2][-1].same_text)
+        with patch.object(brief, '_declaration', side_effect=AssertionError('warm cache reread a proof body')):
+            self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
         oid = expected[3][self.example]
         (self.base / '.git/objects' / oid[:2] / oid[2:]).unlink()
         with self.assertRaisesRegex(brief.BriefError, 'blob unavailable locally'):
