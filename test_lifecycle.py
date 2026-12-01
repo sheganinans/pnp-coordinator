@@ -3,6 +3,7 @@ from argparse import Namespace
 from base64 import urlsafe_b64decode
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import fcntl
 from hashlib import sha256
 from io import StringIO
 import json
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Barrier, Event
 import unittest
 from unittest.mock import Mock, patch
@@ -430,6 +432,114 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual((job["revision"], job["phase"], job["source"]), (2, "queued", replacement))
         self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
 
+    def test_cancel_active_check_reaps_only_owned_group_before_operator_repair(self):
+        lease, _, run, cap = self.issue()
+        other_gap = "L-meta-43"
+        other_lease, _ = self.grant(2, gap=other_gap)
+        other_run = self.run_dir("other")
+        other_cap = lifecycle.issue(self.work, other_gap, other_lease, other_run, BASE, now=self.now)
+        self.ack(other_run, other_gap)
+        for folder, token in ((run, cap), (other_run, other_cap)):
+            self.write_candidate(folder)
+            self.submit(token)
+        (self.work / "proofs/.git").mkdir(parents=True)
+        child = """
+import fcntl, time, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+with (root / 'child.lock').open('ab') as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    print('checker child started', file=sys.stderr, flush=True)
+    (root / 'started').touch()
+    deadline = time.monotonic() + 10
+    while not (root / 'exit').exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    raise SystemExit(17)
+"""
+        launcher = "import subprocess, sys; raise SystemExit(subprocess.call(sys.argv[1:]))"
+
+        def sandbox(_work, _bwrap, _runtime, gap, *_):
+            scope = run if gap == GAP else other_run
+            return [sys.executable, "-B", "-c", launcher, sys.executable, "-B", "-c", child, str(scope)]
+
+        def locked(scope):
+            with (scope / "child.lock").open("ab") as fd:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+
+        requested = False
+        digest = sha256(SOURCE).hexdigest()
+        deadline = time.monotonic() + 7
+        runner = Runner(self.work, clock=lambda: self.now)
+
+        def tick(_interval):
+            nonlocal requested
+            if not requested and all((scope / "started").exists() for scope in (run, other_run)):
+                before = next(job for job in self.jobs() if job["lease"] == lease)
+                self.assertEqual(before["phase"], "checking")
+                with self.assertRaisesRegex(desk.DeskError, "exact live active check"):
+                    lifecycle.request_check_cancel(self.work, run, 1, "0" * 64, "failed sample", now=self.now)
+                argv = ["lifecycle_runner.py", "cancel-check", str(run), "--revision", "1", "--sha256", digest,
+                        "--evidence", "original lead found wrong sample"]
+                out = StringIO()
+                with (patch.object(desk, "WORK", self.work), patch.object(lifecycle.time, "time", return_value=self.now),
+                      patch.object(sys, "argv", argv), redirect_stdout(out)):
+                    lifecycle_runner.main()
+                self.assertEqual(json.loads(out.getvalue())["phase"], lifecycle.CHECK_CANCELLING)
+                self.assertTrue(locked(run))
+                self.assertFalse(self.transition(before, "ready", ready={}))
+                self.assertFalse(lifecycle.check_timed_out(self.work, before, "late", now=self.now))
+                requested = True
+            if self.inspect(cap)["phase"] == "repair":
+                self.assertFalse(locked(run))
+                self.assertTrue(locked(other_run))
+                self.assertEqual(self.inspect(other_cap)["phase"], "checking")
+                self.assertIn("no checker verdict", self.inspect(cap)["message"])
+                log = self.work / "verify" / "lifecycle" / run.name / "1" / "check.log"
+                self.assertIn("checker child started", log.read_text())
+                self.assertIn("stopped by operator", log.read_text())
+                updated = SOURCE + b"\n-- corrected\n"
+                self.write_candidate(run, updated)
+                self.assertEqual(self.submit(cap, data=updated)["revision"], 2)
+                archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
+                self.assertEqual(tuple(archived), (lease, 1, SOURCE, digest))
+                self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+                (other_run / "exit").touch()
+                raise InterruptedError
+            if time.monotonic() >= deadline:
+                for scope in (run, other_run):
+                    (scope / "exit").touch()
+                raise TimeoutError("owned check cancellation did not complete")
+            time.sleep(.02)
+
+        with (patch.object(publisher, "_sandbox_runtime", return_value=(None, None)),
+              patch.object(publisher, "_prepare", side_effect=lambda _w, _a, job, _g, _r: (BASE, job["gap"], None, None)),
+              patch.object(publisher, "_sandbox", side_effect=sandbox),
+              patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
+              self.assertRaises(InterruptedError)):
+            runner.run(2)
+
+    def test_restart_without_owned_attempt_leaves_cancel_pending_without_replay(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertTrue(self.transition(self.job(), "checking"))
+        digest = sha256(SOURCE).hexdigest()
+        lifecycle.request_check_cancel(self.work, run, 1, digest, "original lead found invalid bytes", now=self.now)
+        calls = Mock(spec=publisher)
+        with (patch.object(lifecycle_runner, "time", Mock(sleep=Mock(side_effect=InterruptedError))),
+              self.assertRaises(InterruptedError)):
+            Runner(self.work, clock=lambda: self.now, publish=calls).run(2)
+        self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
+        self.assertEqual(self.job()["source"], SOURCE)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        calls.verify.assert_not_called()
+        calls.make_commit.assert_not_called()
+        calls.push.assert_not_called()
+
     def test_checker_retry_replays_frozen_bytes_and_measures_new_attempt(self):
         _, _, run, cap = self.issue()
         candidate = self.write_candidate(run)
@@ -461,7 +571,7 @@ class Lifecycle(unittest.TestCase):
 
         self.assertEqual(timings(), {"queue": 4, "checker": None, "pass_to_pr": None})
 
-        def verify(work, job, stage):
+        def verify(work, job, stage, _control):
             self.assertEqual((job["source"], job["base"], stage.name), (SOURCE, BASE, "2"))
             self.now += 7
             self.assertEqual(timings(), {"queue": 4, "checker": 7, "pass_to_pr": None})

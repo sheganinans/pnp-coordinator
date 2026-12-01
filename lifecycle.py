@@ -19,7 +19,8 @@ MAX_EVIDENCE = 2048
 MAX_MESSAGE = 4096
 UNRESOLVED = frozenset(desk.REASONS) - {"submitted", "reduced", "exhausted"}
 PUBLICATION_PHASES = ("ready", "push_pending", "pushed", "pr_wait", "pr_pending")
-OPERATIONAL = ("queued", "checking", *PUBLICATION_PHASES)
+CHECK_CANCELLING = "check_cancelling"
+OPERATIONAL = ("queued", "checking", CHECK_CANCELLING, *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
 WORKER_FIELDS = frozenset({"ready", "commit_sha", "pr", "message"})
 BASE_SHA = re.compile(r"[a-f0-9]{40}")
@@ -42,6 +43,13 @@ CREATE TABLE IF NOT EXISTS lead_superseded_candidate (
     lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
     source BLOB NOT NULL, source_sha TEXT NOT NULL, replacement_sha TEXT NOT NULL,
     superseded_at REAL NOT NULL, PRIMARY KEY(lease,revision)) WITHOUT ROWID
+"""
+
+CANCELLED_CHECK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_cancelled_check (
+    lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
+    source BLOB NOT NULL, source_sha TEXT NOT NULL, stopped_at REAL NOT NULL,
+    PRIMARY KEY(lease,revision)) WITHOUT ROWID
 """
 
 TIMING_SCHEMA = """
@@ -69,7 +77,8 @@ def _timings(row, now, active, tracked):
                                      row["pr_confirmed_at"]) if tracked else (None, None, None)
     return {
         "queue": _elapsed(row["submitted_at"], now if started is None and active and phase == "queued" else started),
-        "checker": _elapsed(started, now if finished is None and active and phase == "checking" else finished),
+        "checker": _elapsed(started, now if finished is None and active and phase in ("checking", CHECK_CANCELLING)
+                            else finished),
         "pass_to_pr": _elapsed(finished, now if confirmed is None and active and phase in PUBLICATION_PHASES else confirmed)
         if row["ready"] is not None else None,
     }
@@ -535,9 +544,59 @@ def _current_job(db, work, job, now):
     return row if row is not None and _live_worker(row, now, _authorization(work)) else None
 
 
+def _check_cancellable(db, work, row, now):
+    return (row is not None and _live_worker(row, now, _authorization(work))
+            and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
+            and not desk._latched_stop(db)
+            and not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
+                               (row["lease"],)).fetchone())
+
+
+def request_check_cancel(work, run, revision, sha256, evidence, now=None):
+    """Fence one checked-in-progress revision without claiming the child has stopped."""
+    desk.require(type(revision) is int and revision > 0, "expected a positive checking revision")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
+    desk.require(isinstance(evidence, str) and evidence.strip() and len(evidence.encode()) <= MAX_EVIDENCE,
+                 "provide the original lead's short known-invalid evidence")
+    _, run = _run_paths(work, run)
+    desk._guard_stop(work)
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute(SELECT_JOB + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.phase IN (?,?)",
+                          (str(run), revision, sha256.lower(), "checking", CHECK_CANCELLING)).fetchone()
+               if _has_table(db) else None)
+        desk.require(_check_cancellable(db, work, row, now), "only the exact live active check without effects can be cancelled")
+        if row["phase"] == "checking":
+            message = _diagnostic(row, f"Operator requested cancellation of known-invalid bytes: {evidence.strip()}")
+            db.execute("UPDATE lead_job SET phase=?,message=? WHERE lease=?",
+                       (CHECK_CANCELLING, message, row["lease"]))
+            row = db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone()
+        return _status(row, now)
+
+
+def finish_check_cancel(work, job, now=None):
+    """Record operator repair only after the verifier owner confirms no child remains."""
+    if job["phase"] != CHECK_CANCELLING or desk._observe_stop(work):
+        return False
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = _current_job(db, work, job, now)
+        if not _check_cancellable(db, work, row, now) or row["source_sha"] != job["source_sha"]:
+            return False
+        message = _diagnostic(row, f"Operator stopped this check; no checker verdict. {row['message']}")
+        db.execute(CANCELLED_CHECK_SCHEMA)
+        db.execute("""INSERT INTO lead_cancelled_check
+            SELECT lease,revision,source,source_sha,? FROM lead_job WHERE lease=?""", (now, row["lease"]))
+        db.execute("UPDATE lead_job SET phase='repair',message=? WHERE lease=?", (message, row["lease"]))
+        _mark_timing(db, row, "check_finished_at", now)
+        return True
+
+
 def transition(work, job, next_phase, *, now=None, **fields):
     """Compare-and-swap a live worker phase/revision; terminal release has its own API."""
-    desk.require(next_phase in OPERATIONAL + ("repair", "blocked"), "invalid publication phase transition")
+    desk.require(job["phase"] != CHECK_CANCELLING and next_phase != CHECK_CANCELLING
+                 and next_phase in OPERATIONAL + ("repair", "blocked"),
+                 "invalid publication phase transition")
     desk.require(fields.keys() <= WORKER_FIELDS, "invalid publication job field")
     if "ready" in fields and fields["ready"] is not None:
         desk.require(isinstance(fields["ready"], dict), "expected an object readiness record")

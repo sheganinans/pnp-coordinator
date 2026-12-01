@@ -58,7 +58,7 @@ class Runner:
         return (job['phase'] == 'pr_wait' and isinstance(job['message'], str)
                 and job['message'].startswith(PARKED_PUBLICATION))
 
-    def verify(self, job):
+    def verify(self, job, check_control=None):
         try:
             desk._guard_stop(self.work)
             if job['phase'] == 'queued':
@@ -69,9 +69,9 @@ class Runner:
                 self.settle(job, STEP_TERMINAL)
                 return
             desk._guard_stop(self.work)
-            ready = self.publish.verify(self.work, job, self.stage(job))
+            ready = self.publish.verify(self.work, job, self.stage(job), check_control)
             self.change(job, 'ready', ready=ready, message=None)
-        except desk._UpstreamStopped:
+        except (desk._UpstreamStopped, publisher.CheckCancelled):
             return
         except publisher.Settled as exc:
             self.settle(job, str(exc))
@@ -271,19 +271,43 @@ class Runner:
             desk.require(self.change(job, 'blocked', message=disposition + evidence),
                          'exact run changed during reconciliation')
 
+    @staticmethod
+    def _check_identity(job):
+        return job['run'], job['revision'], job['source_sha']
+
+    def _cancel_requested_checks(self, jobs, checking, reaped):
+        pending = {}
+        for job in jobs:
+            if job['phase'] != lifecycle.CHECK_CANCELLING:
+                continue
+            lease = job['lease']
+            identity = self._check_identity(job)
+            owned = checking.get(lease)
+            if owned is not None and owned[0] == identity:
+                owned[1].requested.set()
+            elif reaped.get(lease) == identity:
+                if lifecycle.finish_check_cancel(self.work, job, now=self.clock()):
+                    self._notice(job, 'repair')
+                else:
+                    pending[lease] = identity
+        return pending
+
     def run(self, check_slots=CHECK_SLOTS):
         with desk._desk_lock(self.work, 'lifecycle.lock', 'another lifecycle runner is active'):
             with ThreadPoolExecutor(check_slots + 1) as pool:
                 checking = {}
+                reaped = {}
                 publication = None
                 recovery = {}
                 previous_stop = None
                 decoder = ('queued', 'checking')
                 print(f'lifecycle ready ({check_slots} check slots)', flush=True)
                 while True:
-                    for lease, future in tuple(checking.items()):
+                    for lease, (identity, control, future) in tuple(checking.items()):
                         if future.done():
                             future.result()
+                            if not control.child_running:
+                                reaped[lease] = identity
                             del checking[lease]
                     if publication is not None and publication.done():
                         publication.result()
@@ -292,6 +316,7 @@ class Runner:
                     # from a snapshot taken before its final journal transition.
                     now = self.clock()
                     jobs = lifecycle.jobs(self.work, now=now)
+                    reaped = self._cancel_requested_checks(jobs, checking, reaped)
                     active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
                     recovery = {key: until for key, until in recovery.items() if key in active}
                     state = desk.status(self.work, now) if jobs else {}
@@ -305,11 +330,14 @@ class Runner:
                             if len(checking) == check_slots:
                                 break
                             if job['phase'] in decoder and job['lease'] not in checking:
-                                checking[job['lease']] = pool.submit(self.verify, job)
+                                control = publisher.CheckControl()
+                                checking[job['lease']] = (self._check_identity(job), control,
+                                                          pool.submit(self.verify, job, control))
                     if publication is None:
                         job = None
                         if not stopped:
-                            job = next((job for job in jobs if job['phase'] not in (*decoder, *UNCERTAIN)
+                            job = next((job for job in jobs
+                                        if job['phase'] not in (*decoder, lifecycle.CHECK_CANCELLING, *UNCERTAIN)
                                         and job['gap'] not in pending
                                         and job['lease'] not in checking and not self._parked(job)), None)
                         if job is None:
@@ -341,6 +369,11 @@ def main():
     replace.add_argument('--sha256', required=True, help='SHA-256 of the exact queued bytes')
     replace.add_argument('--filename', required=True, help='corrected candidate basename in assigned scratch')
     replace.add_argument('--replacement-sha256', required=True, help='SHA-256 of the corrected bytes')
+    cancel = sub.add_parser('cancel-check', help='stop the original lead’s exact known-invalid check (Main only)')
+    cancel.add_argument('run', type=Path)
+    cancel.add_argument('--revision', required=True, type=int)
+    cancel.add_argument('--sha256', required=True, help='SHA-256 of the exact active frozen bytes')
+    cancel.add_argument('--evidence', required=True, help='short original lead evidence that the bytes are invalid')
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -369,6 +402,10 @@ def main():
         if args.command == 'replace-queued':
             print(json.dumps(lifecycle.replace_queued(desk.WORK, args.run, args.revision, args.sha256,
                                                      args.filename, args.replacement_sha256)))
+            return
+        if args.command == 'cancel-check':
+            print(json.dumps(lifecycle.request_check_cancel(desk.WORK, args.run, args.revision, args.sha256,
+                                                            args.evidence)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

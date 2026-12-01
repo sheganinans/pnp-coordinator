@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Event
 import unicodedata
 
 import desk
@@ -41,6 +42,7 @@ CHECK_TIMEOUT = BUILD_TIMEOUT_CAP
 LOG_LIMIT = 128 * 1024
 SOURCE_LIMIT = 512 * 1024
 READY_FIELDS = {'ready_at', 'base', 'gap', 'mode', 'verifier', 'path', 'git_blob', 'statement_sha256'}
+CHECK_CANCELLED = object()
 SSH_OPTIONS = ('-F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes '
                '-o HostKeyAlias=github.com -o ConnectTimeout=8 '
                '-o ServerAliveInterval=10 -o ServerAliveCountMax=3')
@@ -58,6 +60,16 @@ class Rejected(PublishError):
 
 class CheckTimedOut(PublishError):
     """The isolated verifier exhausted its wall-clock budget without a verdict."""
+
+
+class CheckCancelled(PublishError):
+    """The isolated check ended at the operator's request, without a verdict."""
+
+
+class CheckControl:
+    def __init__(self):
+        self.requested = Event()
+        self.child_running = False
 
 
 class Settled(PublishError):
@@ -177,7 +189,22 @@ def _network_env(*, github=False, ssh=False):
     return env
 
 
-def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124):
+def _wait_check(proc, deadline, control):
+    end = time.monotonic() + deadline
+    while not control.requested.is_set():
+        remaining = max(0, end - time.monotonic())
+        try:
+            proc.wait(timeout=min(1, remaining))
+        except subprocess.TimeoutExpired:
+            if remaining <= 1:
+                raise
+        else:
+            return False
+    return True
+
+
+def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124,
+          check_control=None):
     # Neither arbitrary compiler output nor remote messages belong in exceptions or the journal.
     # File-backed capture bounds RAM and keeps tool arguments/parent environment out of errors.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -187,21 +214,34 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
                                     stdout=out, stderr=err)
         except OSError:
             raise PublishError(f'{label}: could not start command') from None
+        stop_reason = None
+        cancelled = False
+        if check_control is not None:
+            check_control.child_running = True
         try:
-            proc.communicate(data, timeout=deadline)
+            if check_control is None:
+                proc.communicate(data, timeout=deadline)
+            else:
+                cancelled = _wait_check(proc, deadline, check_control)
+                if cancelled:
+                    stop_reason = f'{label}: stopped by operator; no verdict'
         except subprocess.TimeoutExpired:
+            stop_reason = f'{label}: timed out after {deadline}s'
+        if stop_reason is None:
+            returncode = proc.returncode
+        else:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             proc.wait()
             err.seek(0, os.SEEK_END)
-            err.write(f'\n{label}: timed out after {deadline}s\n'.encode())
-            returncode = timeout_code
-        else:
-            returncode = proc.returncode
+            err.write(f'\n{stop_reason}\n'.encode())
+            returncode = CHECK_CANCELLED if cancelled else timeout_code
+        if check_control is not None:
+            check_control.child_running = False
         out.seek(0)
-        output = out.read(output_limit + 1) if returncode is not None else b''
+        output = out.read(output_limit + 1) if returncode not in (None, CHECK_CANCELLED) else b''
         _require(len(output) <= output_limit, f'{label}: oversized response')
         size = err.seek(0, os.SEEK_END)
         err.seek(max(0, size - LOG_LIMIT))
@@ -438,7 +478,7 @@ def _rejection(code, log):
     return None
 
 
-def verify(work, job, stage):
+def verify(work, job, stage, check_control=None):
     """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
     work = Path(work)
     stage = _stage(work, stage, create=True)
@@ -459,9 +499,12 @@ def verify(work, job, stage):
                 backing = Path(tmp)
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
+                if check_control is not None and check_control.requested.is_set():
+                    raise CheckCancelled('isolated checker cancelled before sandbox; no verdict')
                 try:
                     result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None)
+                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None,
+                                   check_control=check_control)
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
@@ -471,6 +514,8 @@ def verify(work, job, stage):
         log = _safe_log(stderr, work)
         _save(log_path, log.encode())
         _save(stage / 'check.log', log.encode())
+        if code is CHECK_CANCELLED:
+            raise CheckCancelled('isolated checker stopped by operator; no verdict, see check.log')
         if code is None:
             raise CheckTimedOut(f'isolated checker exceeded {CHECK_TIMEOUT}s; no verdict, see check.log')
         if code == 124 and output:
