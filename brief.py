@@ -54,6 +54,10 @@ class BriefError(ValueError):
     pass
 
 
+class UnsupportedCheckerMode(BriefError):
+    pass
+
+
 class _SelectFrontierNote(argparse.Action):
     def __call__(self, parser, namespace, value, option_string=None):
         selected = getattr(namespace, self.dest)
@@ -87,6 +91,11 @@ def receipt_fields(path):
     return _receipt_fields(json.loads(path.read_bytes()))
 
 
+def checker_mode(kind):
+    """Translate the explicit positive desk kind to the checker vocabulary."""
+    return "check" if kind == "prove" else kind
+
+
 def _receipt_fields(receipt):
     if not isinstance(receipt, dict) or not isinstance(receipt.get("lease"), dict):
         raise BriefError("expected a private {gap, lease} receipt")
@@ -103,9 +112,11 @@ def _receipt_fields(receipt):
         raise BriefError("posted module and canonical filename do not agree")
     if module.rsplit(".", 1)[1] != gap["id"].replace("-", "_") or not re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)+", gap["id"]):
         raise BriefError("gap ID does not match its theorem")
-    kind = gap.get("kind", "check")
+    kind = checker_mode(gap.get("kind", "check"))
     if kind not in ("check", "refute"):
-        raise BriefError("unrecognized checker mode")
+        raise UnsupportedCheckerMode("unrecognized checker mode")
+    if gap.get("kind") == "prove":
+        gap = {**gap, "kind": kind}
     shard, count = receipt.get("shard"), receipt.get("shards")
     if shard is not None or count is not None or gap.get("shard_spec"):
         if not (type(shard) is int and type(count) is int and count > 0 and gap.get("shard_spec")):

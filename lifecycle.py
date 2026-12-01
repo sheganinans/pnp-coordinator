@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import desk
+from brief import checker_mode
 
 
 MAX_SOURCE = 512 * 1024
@@ -369,7 +370,7 @@ def _candidate_row(work, db, cap_hash, digest, now):
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
     gap = receipt["gap"]
-    desk.require(gap.get("kind", "check") in ("check", "refute") and not gap.get("shard_spec")
+    desk.require(checker_mode(gap.get("kind", "check")) in ("check", "refute") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
                  "candidate submission is only for ordinary check/refute grants")
     accepted = row["source_sha"] == digest and row["phase"] != "release"

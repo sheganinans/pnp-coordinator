@@ -69,6 +69,16 @@ class PublicationBoundaries(unittest.TestCase):
         with self.assertRaises(publish.PublishError):
             publish._ready(candidate(), {**readiness(), 'unexpected': 'not part of the checker result'})
 
+    def test_prove_receipt_matches_check_readiness_but_not_refute(self):
+        job = candidate()
+        receipt = json.loads(job['receipt'])
+        receipt['gap']['kind'] = 'prove'
+        job['receipt'] = original = json.dumps(receipt).encode()
+        publish._ready(job, readiness())
+        self.assertEqual(job['receipt'], original)
+        with self.assertRaises(publish.PublishError):
+            publish._ready(job, readiness() | {'mode': 'refute'})
+
     def test_isolated_checker_rejects_verifier_as_candidate_tree(self):
         root = self.work()
         for name in ('check.py', 'brief.py', 'proof.sh'):

@@ -102,6 +102,8 @@ The recipe uses that checkout's `.workdir`, the dedicated `pnp-live` profile and
 
 Do not start the disarmed scheduler on stale predecessor state: disarm blocks new grants, not queued releases or renewals. Keep old journals and quarantines as evidence; the restored active state must have reconciled effect custody and the latest retry floor. Every new ordinary request sends both `kind=prove` and its exact `level`. The level is recorded with the send intent and checked against the captured prove grant before admission. This does not change reconciliation of older requests with no recorded level.
 
+Preparation projects the exact positive desk kind `prove` to checker mode `check`; the captured receipt stays unchanged. A scoped preparation fault retains `prepare-fault.json` with a redacted phase and cause. Retry only preparation of the same still-eligible lease; a failed run does not issue a completion binding or launch a lead.
+
 Render the authority candidate from the exact standalone native journal snapshot, archived four-field Omp authority, and original native owner config. The command prints private data; do not put it in a transcript:
 
 ```sh

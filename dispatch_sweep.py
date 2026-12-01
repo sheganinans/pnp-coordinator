@@ -180,7 +180,8 @@ class Sweep:
             except prepare_grant.Ineligible:
                 continue  # Re-evaluate the exact generation on the next snapshot.
             except prepare_grant.PreparationFault as exc:
-                self.outcomes[lease] = ('fault', _run_fields(self.work, exc.run))
+                self.outcomes[lease] = ('fault', {**_run_fields(self.work, exc.run),
+                                                  'phase': exc.phase, 'cause': exc.cause})
             except Exception:
                 self.outcomes[lease] = ('fault', {})
             else:

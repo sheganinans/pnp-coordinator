@@ -112,6 +112,13 @@ class Lifecycle(unittest.TestCase):
         with desk._journal(self.work / "desk") as db:
             return db.execute(statement, args).fetchall()
 
+    def test_freeze_using_explicit_prove_receipt_preserves_original_mode(self):
+        _, body, run, cap = self.issue(kind='prove')
+        self.write_candidate(run)
+        self.submit(cap)
+        job = self.job()
+        self.assertEqual((job['phase'], job['source'], job['receipt']), ('queued', SOURCE, body))
+
     def publication_fence(self, gap):
         self.auth["legacy_fences"] = {"another": False, "leases": [], "publication_gaps": [gap]}
         (self.work / "authority.json").write_text(json.dumps(self.auth))

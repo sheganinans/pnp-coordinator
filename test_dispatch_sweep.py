@@ -48,12 +48,15 @@ class DispatchSweep(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def grant(self, generation, gap=GAP, *, expiry=NOW + 300):
+    def grant(self, generation, gap=GAP, *, expiry=NOW + 300, kind=None):
         token = str(UUID(int=generation))
         stem = gap.replace('-', '_')
         receipt = {'gap': {'id': gap, 'module': f'PEqualNP.Outside.{stem}',
                            'file': f'lean/PEqualNP/Outside/{stem}.lean', 'statement': 'True', 'imports': []},
                    'lease': {'id': token, 'expires_at': datetime.fromtimestamp(expiry, timezone.utc).isoformat()}}
+        if kind is not None:
+            receipt['gap']['kind'] = kind
+            receipt['lease']['terms'] = {'kind': kind, 'level': 'solid'}
         with desk.writer(self.work) as db, db:
             self.assertEqual(desk.apply_reply(db, {'action': 'next'}, desk.Reply(200, None, json.dumps(receipt).encode()),
                                               NOW, self.auth, NOW), ('grant ' + gap, int(expiry <= NOW)))
@@ -211,6 +214,38 @@ class DispatchSweep(unittest.TestCase):
             desk._ack_dispatch(db, GAP, NOW, run=str(old))
         row, = self.status()['held']
         self.assertEqual((row['run'], row['state']), (str(new), 'ready'))
+
+    def test_explicit_prove_receipt_is_prepared_without_rewriting_journal(self):
+        lease = self.grant(1, kind='prove')
+        with desk.writer(self.work) as db:
+            before = db.execute('SELECT receipt FROM lease WHERE id=?', (lease,)).fetchone()[0]
+        self.arm()
+        with self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+        self.assertEqual(self.calls, [(GAP, lease)])
+        row, = self.status()['held']
+        self.assertEqual((row['state'], row['dispatched']), ('ready', False))
+        with desk.writer(self.work) as db:
+            self.assertEqual(db.execute('SELECT receipt FROM lease WHERE id=?', (lease,)).fetchone()[0], before)
+
+    def test_unsupported_receipt_mode_retains_redacted_fault_without_a_binding(self):
+        lease = self.grant(1, kind='private-fixture-kind')
+        self.arm()
+        with self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+        self.assertEqual(self.calls, [])
+        line, = self.messages
+        self.assertTrue(line.startswith(f'dispatch fault {GAP} '))
+        details = json.loads(line.split(' ', 3)[3])
+        expected = {'phase': 'receipt', 'cause': 'unsupported_checker_mode'}
+        self.assertEqual(details | {'run': None}, expected | {'run': None})
+        self.assertEqual(json.loads((Path(details['run']) / 'prepare-fault.json').read_text()), expected)
+        self.assertNotIn(lease, line)
+        self.assertNotIn('private-fixture-kind', line)
+        with self.assertRaisesRegex(desk.DeskError, 'no operator completion binding'):
+            lifecycle.mount_token(self.work, Path(details['run']))
 
     def test_prepares_without_notice_and_reannounces_existing_binding_on_restart(self):
         lease = self.grant(1)

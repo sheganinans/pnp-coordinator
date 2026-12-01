@@ -17,7 +17,7 @@ import time
 import unicodedata
 
 import desk
-from brief import only_core_imports, receipt_fields
+from brief import checker_mode, only_core_imports, receipt_fields
 from desk import uuid_ok
 from verdict import REPO
 
@@ -110,7 +110,7 @@ def _gap(job):
     try:
         original = json.loads(job['receipt'])['gap']
         data = {key: original[key] for key in ('id', 'file', 'module', 'statement', 'imports')}
-        data['kind'] = original.get('kind', 'check')
+        data['kind'] = checker_mode(original.get('kind', 'check'))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PublishError('invalid frozen publication receipt') from None
     _require(data['id'] == gap and data['file'] == path and data['kind'] in ('check', 'refute')

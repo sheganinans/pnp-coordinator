@@ -11,12 +11,13 @@ import time
 
 import desk
 import lifecycle
-from brief import add_frontier_note_argument, only_core_imports, receipt_fields
+from brief import UnsupportedCheckerMode, add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / '.workdir'
 PREPARE_TIMEOUT = 120
+PREPARATION_ERRORS = (OSError, ValueError, desk.DeskError, sqlite3.Error, subprocess.SubprocessError, KeyError)
 
 
 class Ineligible(ValueError):
@@ -24,9 +25,31 @@ class Ineligible(ValueError):
 
 
 class PreparationFault(Exception):
-    def __init__(self, run):
-        self.run = run
-        super().__init__('preparation failed; incomplete run retained')
+    def __init__(self, run, phase, cause):
+        self.run, self.phase, self.cause = run, phase, cause
+        super().__init__(f'preparation failed ({phase}: {cause}); incomplete run retained')
+
+
+def _fault(run, phase, error):
+    if isinstance(error, UnsupportedCheckerMode):
+        cause = 'unsupported_checker_mode'
+    elif isinstance(error, subprocess.TimeoutExpired):
+        cause = 'timeout'
+    elif isinstance(error, subprocess.CalledProcessError):
+        cause = 'child_exit'
+    elif isinstance(error, sqlite3.Error):
+        cause = 'journal_error'
+    elif isinstance(error, OSError):
+        cause = 'local_io'
+    elif isinstance(error, desk.DeskError):
+        cause = 'lease_guard'
+    else:
+        cause = 'invalid_input'
+    try:
+        (run / 'prepare-fault.json').write_text(json.dumps({'phase': phase, 'cause': cause}) + '\n')
+    except OSError:
+        pass  # The same redacted diagnosis still reaches the watcher/CLI.
+    return PreparationFault(run, phase, cause)
 
 
 def ownership(work):
@@ -111,6 +134,10 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_p
         start = time.monotonic()
         try:
             return fn(*args, **kwargs)
+        except Ineligible:
+            raise
+        except PREPARATION_ERRORS as exc:
+            raise _fault(run, name, exc) from exc
         finally:
             phases[name] = round(time.monotonic() - start, 3)
 
@@ -152,6 +179,7 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
     runs = work / 'runs'
     runs.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(clock())}-', dir=runs))
+    phase = 'receipt'
     try:
         # An anonymous receipt pins these exact bytes across subprocesses,
         # including a same-gap reoffer; it is never retained in a run.
@@ -164,9 +192,11 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             level = posted.get('level')
             if level not in ('warmup', 'solid', 'hard', 'open'):
                 level = 'not posted'
+            phase = 'workspace'
             note = run / 'work.md'
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
             ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
+        phase = 'bind'
         current_token, _ = _current_receipt(work, gap, expected_lease, clock)
         if current_token != token:
             raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
@@ -186,8 +216,8 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                 pass  # Optional; neither lease nor readiness state.
     except Ineligible:
         raise
-    except (OSError, ValueError, desk.DeskError, sqlite3.Error, subprocess.SubprocessError, KeyError) as exc:
-        raise PreparationFault(run) from exc
+    except PREPARATION_ERRORS as exc:
+        raise _fault(run, phase, exc) from exc
     return result
 
 
@@ -205,7 +235,7 @@ def main():
     except Ineligible as exc:
         parser.exit(1, f'prepare: {exc}\n')
     except PreparationFault as exc:
-        parser.exit(1, f'prepare: incomplete run retained at {exc.run}\n')
+        parser.exit(1, f'prepare: {exc} at {exc.run}\n')
     except desk.DeskError as exc:
         parser.exit(1, f'prepare: {exc}\n')
     except (OSError, ValueError, sqlite3.Error):
