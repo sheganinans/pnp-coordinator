@@ -96,7 +96,10 @@ function slotLabel(slot: SlotView, now: number): string {
       ? 'WAITING PUBLICATION (CHECKED)'
       : phase && ['waiting', 'ready', 'failed', 'cancelled', 'done'].includes(phase) ? `LEAD ${phase.toUpperCase()}` : 'NO EXECUTION CONFIRMED';
   }
-  return `${displayText(slot.gap)} | ${state} | original generation ${text(slot.generation)}`;
+  const end = slot.scopePhase === 'open' ? now : slot.workerResolvedAt;
+  const runtime = slot.workerStartedAt === null || end === null ? '?'
+    : slot.workerStartedAt > end ? 'clock ahead' : elapsed(end - slot.workerStartedAt);
+  return `${displayText(slot.gap)} | runtime ${runtime} | ${state} | original generation ${text(slot.generation)}`;
 }
 
 function leadSummary(slot: SlotView, now: number): string {

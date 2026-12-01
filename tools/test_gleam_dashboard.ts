@@ -8,7 +8,7 @@ const NOW = 1_796_134_000_000;
 function slot(index: number, working: boolean | null = true): SlotView {
   return {
     gap: `L-meta-${100 + index}`, generation: `original-${index}`, scopePhase: 'open', available: true,
-    working, lastActivityAt: NOW - 3_000,
+    working, workerStartedAt: NOW - 190_000, workerResolvedAt: null, lastActivityAt: NOW - 3_000,
     lease: { issuedAt: NOW - 200_000, expiresAt: NOW + 600_000, lastAcknowledgedBeatAt: NOW - 60_000,
       admitted: true, terminal: false, halted: false, closed: false },
     release: { state: 'none', replyStatus: null, at: null },
@@ -101,6 +101,25 @@ describe('read-only dashboard state',()=>{
     expect(renderDashboardWidget(view(s,'unavailable'),160,NOW+16_000).join('\n')).toContain('UNAVAILABLE');
     const absent=renderDashboardWidget(view(null,'unavailable'),100,NOW).join('\n');
     expect(absent).not.toMatch(/held 0|Executing 0|healthy/);
+  });
+  test('each slot header shows total tree lifetime, not lease age or the latest attempt',()=>{
+    const s=snapshot(); const row=s.slots[0];
+    row.workerStartedAt=NOW-3_723_000;
+    for(const page of [0,1]){
+      const lines=renderDashboard(view(s),180,page,NOW);
+      expect(lines.find(line=>line.includes(`${row.gap} |`))).toContain('runtime 1h2m');
+      expect(renderDashboard(view(s),180,page,NOW+60_000).join('\n')).toContain('runtime 1h3m');
+    }
+    row.scopePhase='resolved';row.workerResolvedAt=NOW-3_600_000;
+    expect(renderDashboard(view(s),180,0,NOW+60_000).join('\n')).toContain(`${row.gap} | runtime 2m3s`);
+    row.workerResolvedAt=null;
+    expect(renderDashboard(view(s),180,0,NOW).join('\n')).toContain(`${row.gap} | runtime ?`);
+    row.scopePhase='open';row.workerStartedAt=NOW+1_000;
+    expect(renderDashboard(view(s),180,0,NOW).join('\n')).toContain(`${row.gap} | runtime clock ahead`);
+    row.workerStartedAt=null;
+    expect(renderDashboard(view(s),80,0,NOW).join('\n')).toContain(`${row.gap} | runtime ?`);
+    row.workerStartedAt=Number.POSITIVE_INFINITY;
+    expect(isDashboardSnapshot(s)).toBe(false);
   });
   test('the default view explains waiting and executing without inventing worker failures',()=>{
     const s=snapshot();

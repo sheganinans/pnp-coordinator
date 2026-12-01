@@ -48,6 +48,9 @@ export interface SlotView {
   available: boolean;
   // One slot is one admitted grant tree, not one child or active lane.
   working: boolean | null;
+  // Wall-clock tree lifetime, from the admitted lead's creation to grant resolution.
+  workerStartedAt: number | null;
+  workerResolvedAt: number | null;
   lastActivityAt: number | null;
   lease: {
     issuedAt: number | null;

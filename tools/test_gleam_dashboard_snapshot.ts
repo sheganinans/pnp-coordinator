@@ -104,6 +104,23 @@ describe('bound original-generation observer',()=>{
       expect(JSON.stringify(s)).not.toMatch(/private-lease-|sk-fixture|lease-[a-f0-9]{64}|intake-owner\.json/);
     }finally{f.close();}
   });
+  test('worker lifetime uses the receipt-bound lead creation and stops at grant resolution',async()=>{
+    const f=fixture();try{
+      const db=f.original,scope=f.scopes[4],started=NOW-3_723_000;
+      db.query("INSERT INTO events(at,scope,agent,kind,detail) VALUES(?,?,5,'agent_created','lead')").run(started,scope);
+      db.query("INSERT INTO events(at,scope,agent,kind,detail) VALUES(?,?,99,'agent_created','specialist')").run(NOW-20_000,scope);
+      let s=await collect(f.options);
+      expect(s.slots[4]).toMatchObject({workerStartedAt:started,workerResolvedAt:null});
+      expect(s.slots[3].workerStartedAt).toBeNull();
+      db.exec("UPDATE agents SET since=1796133999999 WHERE id=5;UPDATE scopes SET phase='resolved'");
+      db.query("INSERT INTO events(at,scope,agent,kind,detail) VALUES(?,?,0,'grant_resolved','released')").run(NOW-3_600_000,scope);
+      s=await collect({...f.options,now:NOW+60_000});
+      expect(s.slots[4]).toMatchObject({workerStartedAt:started,workerResolvedAt:NOW-3_600_000});
+      db.query("UPDATE admission_receipts SET response=? WHERE grant_id=?").run('{"ok":true,"data":99}',scope);
+      s=await collect(f.options);
+      expect(s.slots[4].workerStartedAt).toBeNull();
+    }finally{f.close();}
+  });
   test('STOP latch remains distinct after trusted absent marker freshness recovers',async()=>{
     const f=fixture();try{
       f.owner.exec('UPDATE intake_control SET armed=0,stopped=1; UPDATE intake_leases SET halted=1');

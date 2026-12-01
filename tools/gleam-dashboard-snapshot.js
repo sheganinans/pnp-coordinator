@@ -369,7 +369,8 @@ function readRuntime(endpoint, grants, issues) {
     const result = new Map();
     for (const grant of grants) {
       const scope = grant.scope;
-      const item = { phase: null, agents: [], candidates: [], outcomes: [], checked: null, activity: null, complete: true,
+      const item = { phase: null, workerStartedAt: null, workerResolvedAt: null,
+        agents: [], candidates: [], outcomes: [], checked: null, activity: null, complete: true,
         fenced: grant.endpoint.admission_sha256?.startsWith('fenced:') === true, issues: [] };
       let receiptLead = null;
       if (journal.has('admission_receipts', ['grant_id', 'fingerprint', 'response'])) {
@@ -425,8 +426,18 @@ function readRuntime(endpoint, grants, issues) {
       const roots = item.agents.filter(agent => agent.parent === null && agent.role === 'lead');
       if (roots.length !== 1 || roots[0].id !== receiptLead) {
         item.complete = false; item.issues.push('grant lead does not match its immutable admission receipt');
+      } else if (journal.has('events', ['scope', 'agent', 'kind', 'at'])) {
+        const created = journal.all("SELECT at FROM events WHERE scope=? AND agent=? AND kind='agent_created' LIMIT 2", [scope, receiptLead]);
+        if (created.length === 1) item.workerStartedAt = integer(created[0].at);
+        if (item.phase === 'resolved' || item.phase === 'closed') {
+          const resolved = journal.all("SELECT at FROM events WHERE scope=? AND agent=0 AND kind='grant_resolved' LIMIT 2", [scope]);
+          if (resolved.length === 1) item.workerResolvedAt = integer(resolved[0].at);
+        }
       }
       if (eventsKnown) item.activity = integer(journal.all('SELECT max(at) AS at FROM events WHERE scope=?', [scope])[0]?.at);
+      if (item.workerStartedAt === null) item.issues.push('worker creation timestamp unavailable/ambiguous; total runtime unknown');
+      if (['resolved', 'closed'].includes(item.phase) && item.workerResolvedAt === null)
+        item.issues.push('grant resolution timestamp unavailable/ambiguous; total runtime unknown');
       item.activity = maximum([item.activity, ...item.agents.map(agent => agent.lastActivityAt)]);
       if (journal.has('candidates', ['scope', 'state'])) {
         item.checked = integer(journal.all("SELECT count(*) AS n FROM candidates WHERE scope=? AND state='kernel_checked'", [scope])[0]?.n);
@@ -488,6 +499,7 @@ function slotView(row) {
   }
   return {
     gap: safeGap(row.gap), generation: null, scopePhase: null, available: false, working: null, lastActivityAt: null,
+    workerStartedAt: null, workerResolvedAt: null,
     lease: { issuedAt: integer(row.issued_at), expiresAt: integer(row.expires_at), lastAcknowledgedBeatAt: row.acknowledgedBeat,
       admitted: bit(row.admitted), terminal: bit(row.terminal), halted: bit(row.halted), closed: bit(row.closed) },
     release: { state: releaseState, replyStatus: integer(release?.reply_status), at: integer(release?.received) ?? integer(release?.sent) },
@@ -600,6 +612,7 @@ export async function collect({ ownerState, ownerPid = null, now = Date.now(), s
       slot.available = runtime.complete;
       slot.scopePhase = runtime.phase; slot.agents = runtime.agents; slot.candidates = runtime.candidates; slot.outcomes = runtime.outcomes;
       slot.lastActivityAt = runtime.activity; slot.publication.checkedCandidates = runtime.checked;
+      slot.workerStartedAt = runtime.workerStartedAt; slot.workerResolvedAt = runtime.workerResolvedAt;
       slot.issues.push(...runtime.issues);
     }
     const acceptedRuntime = admissionDigest(endpoint?.admission_sha256) ? runtime : null;

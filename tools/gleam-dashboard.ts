@@ -51,6 +51,7 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
   return slots.every(slot => {
     if (!object(slot) || !label(slot.gap) || !nullableLabel(slot.generation) || !nullableLabel(slot.scopePhase)
       || typeof slot.available !== 'boolean' || !nullableBoolean(slot.working) || !time(slot.lastActivityAt)
+      || !time(slot.workerStartedAt) || !time(slot.workerResolvedAt)
       || !messages(slot.issues)) return false;
     const { lease, release, publication, agents, candidates, outcomes } = slot;
     if (!object(lease) || !['issuedAt', 'expiresAt', 'lastAcknowledgedBeatAt'].every(key => time(lease[key]))
