@@ -579,20 +579,38 @@ fn next_claim(state: State, lane: String, eligible: List(Int)) {
   }
 }
 
+fn model_turn_available(db: store.Db, a: store.Agent) -> Bool {
+  // Keep the ordinary peer and manual-grant envelope. A lease-shaped name
+  // alone does not authorize the larger budget.
+  a.turns < 50 || {
+    a.turns < 3_000 && store.ordinary_scope(a.scope)
+    && { a.role == "lead" && a.parent == 0 || a.role == "specialist" && a.parent > 0 }
+    && journal.query(
+      "SELECT 1 FROM ordinary_proof_memory m
+       JOIN admission_receipts r ON r.grant_id=m.scope WHERE m.scope=?",
+      db,
+      [sqlight.text(a.scope)],
+      decode.field(0, decode.int, decode.success),
+    ) == Ok([1])
+  }
+}
+
 fn plan(state: State, claim: store.Claim) -> Plan {
   let a = claim.agent
   case a.lane {
-    "model" if a.turns < 50 -> {
-      let selection = case peer_owned(a) {
-        True -> store.model_profile(state.db, a.id)
-        False -> Ok(None)
-      }
-      case selection {
-        Error(reason) -> Local(store.Failed(reason))
-        Ok(profile) -> plan_model(state, claim, option.unwrap(profile, provider.profile(state.config.provider)))
+    "model" -> case model_turn_available(state.db, a) {
+      False -> Local(store.Failed("model turn budget exhausted"))
+      True -> {
+        let selection = case peer_owned(a) {
+          True -> store.model_profile(state.db, a.id)
+          False -> Ok(None)
+        }
+        case selection {
+          Error(reason) -> Local(store.Failed(reason))
+          Ok(profile) -> plan_model(state, claim, option.unwrap(profile, provider.profile(state.config.provider)))
+        }
       }
     }
-    "model" -> Local(store.Failed("model turn budget exhausted"))
     "verify" -> Run(Verify)
     _ ->
       case parse_tool(a, a.action) {

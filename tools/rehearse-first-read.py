@@ -43,6 +43,9 @@ def mock_bridge(capture):
     if first:
         action = {'action': 'checkpoint', 'route': 'Bounded fixture replay',
                   'observation': OBSERVATION, 'next_check': 'Test the changed premise exactly once.'}
+    elif (any('fixture-spawn-budget' in item for item in bodies)
+          and not any('Started specialist ' in item for item in bodies)):
+        action = {'action': 'spawn', 'arg': 'Synthetic threshold specialist.'}
     elif any('close fixture run' in item for item in bodies):
         action = {'action': 'finish', 'arg': 'missing_lemma'}
     else:
@@ -71,6 +74,61 @@ def captured(path):
 def agent_phase(state, agent):
     with sqlite3.connect((state / 'runtime.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
         return db.execute('SELECT phase FROM agents WHERE id=?', (agent,)).fetchone()[0]
+
+
+def turn_budget_fixture(top, base, start, intake, cli, document, registry):
+    call = runpy.run_path(str(Path(__file__).with_name('maintainer-chat.py')))['request']
+    state, capture = top / 'budget', top / 'budget-capture'
+    profile = document('budget.json', base | {'provider': {
+        'kind': 'codex', 'executable': str(Path(sys.executable).resolve()),
+        'args': [str(Path(__file__).resolve()), '--bridge', str(capture)], 'accounts': [1]}})
+    start(state, 'budget', profile)
+    assert cli('status', state)['loop']['abi'] == 13
+    cli('handoff', registry, 'cutover', 'budget')
+    scope, request = intake(30)
+    lead = cli('handoff', registry, 'admit', request)
+    wait_for(lambda: agent_phase(state, lead) == 'waiting')
+    call(state / 'operator.sock', 'send', target=lead, text='fixture-spawn-budget')
+    database = state / 'runtime.sqlite3'
+
+    def child():
+        with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+            row = db.execute(
+                "SELECT id FROM agents WHERE scope=? AND parent=? AND role='specialist'", (scope, lead),
+            ).fetchone()
+            return row[0] if row else None
+
+    specialist = wait_for(child)
+    _, request = intake(31, module='PEqualNP.FixtureManual')
+    manual = cli('handoff', registry, 'admit', request)  # Lease-shaped, not native proof memory.
+    peer = cli('persistent', state, 'budget-peer', 'Synthetic threshold peer.')
+    wait_for(lambda: all(agent_phase(state, agent) == 'waiting'
+                         for agent in (lead, specialist, manual, peer)))
+
+    def check(agent, turns, allowed):
+        before = len(captured(capture))
+        # Seed only this disposable fixture's next scheduler input.
+        with sqlite3.connect(database) as db:
+            assert db.execute("UPDATE agents SET turns=?,phase='ready' WHERE id=? AND phase='waiting'",
+                              (turns, agent)).rowcount == 1
+        phase = 'waiting' if allowed else 'failed'
+        wait_for(lambda: agent_phase(state, agent) == phase)
+        assert len(captured(capture)) == before + int(allowed)
+        if not allowed:
+            with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+                assert db.execute(
+                    "SELECT detail FROM events WHERE agent=? AND kind='agent_failed' ORDER BY seq DESC LIMIT 1",
+                    (agent,),
+                ).fetchone() == ('model turn budget exhausted',)
+
+    for agent in (lead, specialist):
+        check(agent, 50, True)
+        check(agent, 2999, True)
+        check(agent, 3000, False)
+    for agent in (peer, manual):
+        check(agent, 49, True)
+        check(agent, 50, False)
+    print('PASS: ABI13 leased lead/specialist get 3000; persistent and lease-shaped manual work retain 50')
 
 
 def memory_fixture(top, base, start, intake, cli, document, registry):
@@ -135,7 +193,7 @@ def memory_fixture(top, base, start, intake, cli, document, registry):
 
 
 
-def fixture(top):
+def fixture(top, turn_budget=False):
     env = {'PATH': os.environ['PATH'], 'HOME': str(top), 'ERL_FLAGS': '+S 2:2 +SDio 1 +SDcpu 1'}
     registry = top / 'r'
     old, new = top / 'o', top / 'n'
@@ -190,6 +248,9 @@ def fixture(top):
 
     try:
         cli('handoff', registry, 'init')
+        if turn_budget:
+            turn_budget_fixture(top, base, start, intake, cli, document, registry)
+            return
         start(old, 'old', old_boot)
         cli('handoff', registry, 'cutover', 'old')
         old_scope, old_request = intake(1)
@@ -230,7 +291,9 @@ def fixture(top):
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--bridge':
         mock_bridge(Path(sys.argv[2]))
-    else:
+    elif sys.argv[1:] in ([], ['--turn-budget']):
         os.umask(0o077)
         with tempfile.TemporaryDirectory(prefix='gleam-first-read-') as tmp:
-            fixture(Path(tmp))
+            fixture(Path(tmp), turn_budget=sys.argv[1:] == ['--turn-budget'])
+    else:
+        raise SystemExit('expected --turn-budget or no arguments')
