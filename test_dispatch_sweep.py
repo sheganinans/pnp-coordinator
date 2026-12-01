@@ -410,6 +410,63 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(self.calls, [(GAP, new)])
         self.assertEqual(self.status()['held'][0]['state'], 'ready')
 
+    def test_accepted_preflight_cannot_queue_release_for_a_reoffer(self):
+        old = self.grant(1)
+        self.arm()
+        started, resume = Event(), Event()
+
+        def accepted(gap, run):
+            started.set()
+            if not resume.wait(5):
+                raise TimeoutError('fixture waited for reoffer')
+            return BASE, True
+
+        self.do_prepare = accepted
+        with self.sweep(workers=1) as sweep:
+            try:
+                sweep.step()
+                self.assertTrue(started.wait(5))
+                attempt = sweep.in_flight[old]
+                with desk._local_writer(self.work) as db:
+                    desk.close_lease(db, {'gap': GAP, 'lease': old}, 'gone')
+                new = self.grant(2)
+                self.do_prepare = self.ready_files
+            finally:
+                resume.set()
+            self.assertIsInstance(attempt.exception(timeout=5), prepare_grant.Ineligible)
+            sweep.step()
+            self.drain(sweep)
+        self.assertEqual(self.calls, [(GAP, old), (GAP, new)])
+        self.assertEqual(self.status()['held'][0]['state'], 'ready')
+        with desk._local_writer(self.work) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM release_queue').fetchone())
+
+    def test_pending_action_after_accepted_preflight_still_fences_closeout(self):
+        lease = self.grant(1)
+        self.arm()
+
+        def accepted(gap, run):
+            with desk._local_writer(self.work) as db:
+                self.pending(db, gap, lease)
+            return BASE, True
+
+        self.do_prepare = accepted
+        with self.sweep() as sweep:
+            sweep.step()
+            self.assertIsInstance(sweep.in_flight[lease].exception(timeout=5), prepare_grant.Ineligible)
+            sweep.step()
+        held = self.status()['held'][0]
+        self.assertEqual((held['state'], held['pending_action'], held['release']), ('fenced', True, None))
+
+    def test_manual_accepted_preparation_only_reports_evidence(self):
+        self.grant(1)
+        self.do_prepare = lambda gap, run: (BASE, True)
+        with prepare_grant.ownership(self.work):
+            result = prepare_grant.prepare(GAP, None, None, work=self.work, clock=lambda: NOW)
+        self.assertEqual(result['state'], 'settled')
+        held = self.status()['held'][0]
+        self.assertEqual((held['state'], held['release']), ('unprepared', None))
+
     def test_independent_in_flight_and_release_during_preparation(self):
         first = self.grant(1)
         second_gap = 'L-meta-43'
@@ -582,12 +639,19 @@ class DispatchSweep(unittest.TestCase):
             self.drain(sweep)
             sweep.step()
         self.assertCountEqual(self.calls, [(GAP, lease), (bad, other)])
-        self.assertEqual(len(self.messages), 2)
-        self.assertTrue(self.messages[0].startswith(f'dispatch settled {GAP} '))
-        self.assertTrue(self.messages[1].startswith(f'dispatch fault {bad} '))
+        self.assertCountEqual(
+            [line.split(' ', 3)[:3] for line in self.messages],
+            [['dispatch', 'settled', GAP], ['dispatch', 'queued-release', GAP], ['dispatch', 'fault', bad]],
+        )
         self.assertNotIn(secret, '\n'.join(self.messages))
         self.assertNotIn(other, '\n'.join(self.messages))
-        self.assertEqual({row['state'] for row in self.status()['held']}, {'unprepared'})
+        self.assertEqual({row['gap']: row['state'] for row in self.status()['held']},
+                         {GAP: 'fenced', bad: 'unprepared'})
+        with desk._local_writer(self.work) as db:
+            queue = db.execute('SELECT lease,reason,program FROM release_queue').fetchall()
+            self.assertEqual([tuple(row) for row in queue], [(lease, 'other', None)])
+            self.assertIsNone(db.execute('SELECT 1 FROM dispatched').fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM request').fetchone())
 
     def test_status_never_owns_prep_and_second_watcher_is_refused(self):
         self.assertEqual(self.status(), {'authority': 'authorized', 'intake_armed': False,

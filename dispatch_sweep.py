@@ -1,4 +1,4 @@
-"""Reconcile the local dispatch ledger; never launch, acknowledge or contact the desk."""
+"""Prepare or queue a local accepted-path release; never launch, acknowledge or contact the desk."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing

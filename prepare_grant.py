@@ -12,6 +12,7 @@ import time
 
 import desk
 import lifecycle
+import native_dispatch
 from brief import UnsupportedCheckerMode, add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
@@ -70,28 +71,44 @@ def _current_receipt(work, gap, expected_lease, clock):
     # Consult the short local journal, not the writer lock held across desk IO.
     with desk._journal(desk._desk_directory(work)) as db:
         db.execute('BEGIN')
-        try:
-            authority = desk.authority(work)
-        except desk.DeskError:
-            raise Ineligible('preparation is in standby') from None
-        if desk._latched_stop(db):
-            raise Ineligible(desk._STOPPED)
-        if expected_lease is not None and not db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone():
-            raise Ineligible('intake is disarmed')
-        row = db.execute("""
-            SELECT l.id,l.receipt FROM lease l
-             WHERE l.gap=? AND l.closed IS NULL AND l.expiry>?
-               AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
-               AND NOT EXISTS(SELECT 1 FROM dispatched d WHERE d.lease=l.id)
-               AND NOT EXISTS(SELECT 1 FROM release_queue q WHERE q.lease=l.id)
-               AND NOT EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
-        """, (gap, clock())).fetchone()
-        if (row is None or row['id'] in authority['retired']
-                or (expected_lease is not None and row['id'] != expected_lease)):
-            raise Ineligible('expected the same live, undispatched lease with no queued or pending action')
-        if desk._has_lead_jobs(db) and db.execute('SELECT 1 FROM lead_job WHERE lease=?', (row['id'],)).fetchone():
-            raise Ineligible('this lease already has a prepared binding; reconcile and reuse it')
-        return row['id'], row['receipt']
+        return _eligible_receipt(work, db, gap, expected_lease, clock())
+
+
+def _eligible_receipt(work, db, gap, expected_lease, now):
+    try:
+        authority = desk.authority(work)
+    except desk.DeskError:
+        raise Ineligible('preparation is in standby') from None
+    if desk._latched_stop(db):
+        raise Ineligible(desk._STOPPED)
+    if expected_lease is not None and not db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone():
+        raise Ineligible('intake is disarmed')
+    row = db.execute("""
+        SELECT l.id,l.receipt FROM lease l
+         WHERE l.gap=? AND l.closed IS NULL AND l.expiry>?
+           AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
+           AND NOT EXISTS(SELECT 1 FROM dispatched d WHERE d.lease=l.id)
+           AND NOT EXISTS(SELECT 1 FROM release_queue q WHERE q.lease=l.id)
+           AND NOT EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
+    """, (gap, now)).fetchone()
+    if (row is None or row['id'] in authority['retired']
+            or (expected_lease is not None and row['id'] != expected_lease)):
+        raise Ineligible('expected the same live, undispatched lease with no queued or pending action')
+    if desk._has_lead_jobs(db) and db.execute('SELECT 1 FROM lead_job WHERE lease=?', (row['id'],)).fetchone():
+        raise Ineligible('this lease already has a prepared binding; reconcile and reuse it')
+    return row['id'], row['receipt']
+
+
+def _queue_accepted_release(work, gap, token, clock):
+    _guard_stop(work)
+    with desk._local_writer(work) as db:
+        now = clock()
+        _eligible_receipt(work, db, gap, token, now)
+        if native_dispatch._has_table(db) and db.execute(
+                'SELECT 1 FROM native_dispatch WHERE lease=?', (token,)).fetchone():
+            raise Ineligible('this lease has a native dispatch claim; reconcile before release')
+        # The held gap is unique and was resolved to the exact token in this write transaction.
+        desk._queue_release(db, gap, 'other', None, now)
 
 
 def _checkout(base, tree, ref, gap, remaining):
@@ -213,13 +230,17 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
             note.write_text(f'# {gap}\n\nPosted level: {level}. Preparation started; no lead dispatched.\n')
             ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
         phase = 'bind'
-        current_token, _ = _current_receipt(work, gap, expected_lease, clock)
-        if current_token != token:
-            raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
+        if not present or expected_lease is None:
+            current_token, _ = _current_receipt(work, gap, expected_lease, clock)
+            if current_token != token:
+                raise Ineligible('lease identity changed during preparation; reconcile before dispatch')
         note.write_text(f'# {gap}\n\nPosted level: {level}. Accepted pin: `{ref}`. '
                         '[Race preflight](race-dispatch.json).\n\n' + (
                             'Exact assigned path is already present; reconcile, do not dispatch.\n' if present else
                             '[Exact brief](brief.md), `tree/`, `scratch/`. Prepared; lead not yet dispatched.\n'))
+        if present and expected_lease is not None:
+            phase = 'settle'
+            _queue_accepted_release(work, gap, token, clock)
         result = {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'settled' if present else 'ready'}
         if not present:
             _guard_stop(work)
