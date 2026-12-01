@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private alerts for proof-method or workflow disclosures in upstream Discussions."""
+"""Private alerts for public proof methods, workflows, and measured performance."""
 
 import argparse
 from contextlib import closing
@@ -17,9 +17,14 @@ HANDLES = {h.casefold(): h for h in (
     'grayboywilliams', 'odinfree', 'koolkao', 'foudress', 'NlkIas9', 'jdilley', 'Zigler', 'willakone',
 )}
 URL = re.compile(r'https://github\.com/open-goat/pequalnp-proofs/discussions/[1-9][0-9]*(?:#discussioncomment-[1-9][0-9]*)?')
+LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?')
 WORKFLOW = re.compile(r'\b(?:Claude(?: Code)?|Copilot|Codex|Gemini|Colab|Grok Build|model routing|agent fleet|proof pipeline|throughput|worker per family|orchestrat\w*)\b', re.I)
 PROOF = re.compile(r'\b(?:Lean|kernel|certificate|witness|refutation|exhaustive search|lower bound|upper bound|counterexample|proof method|checker)\b', re.I)
 EVIDENCE = re.compile(r'\b(?:checked|proof|proved|benchmark|measured|replay|reproduce|generator|generate|algorithm|technique|method|template|script|split|witness|refutation|estimate|workflow|setup|works?)\b', re.I)
+PERF_SUBJECT = re.compile(r'\b(?:Lean|kernel|checker|build|elaborat\w*|verif\w*|replay|model|inference|provider|proof|search|fleet)\b', re.I)
+PERF_CONTEXT = re.compile(r'\b(?:benchmarks?|timings?|measured|wall(?: clock| time)?|latency|speedup|throughput|runtime|CPU|memory|peak|tokens per second|time limit|check time)\b', re.I)
+PERF_UNITS = re.compile(r'\b\d+(?:\.\d+)?\s*(?:ms|secs?|seconds?|mins?|minutes?|hours?|s|GB|GiB|MB|MiB|tokens/s|proofs/hour|x|×)(?=\W|$)', re.I)
+PERF_LOOKBACK = 1800
 POLL = 120
 OVERLAP = 180
 FIELDS = 'url createdAt lastEditedAt author { login } bodyText'
@@ -52,13 +57,16 @@ def graph():
 
 
 def classify(row):
-    handle = HANDLES.get(((row.get('author') or {}).get('login') or '').casefold())
+    login = (row.get('author') or {}).get('login') or ''
     url = row.get('url', '')
-    if not handle or not URL.fullmatch(url):
+    if not LOGIN.fullmatch(login) or not URL.fullmatch(url):
         return None
     title = row.get('title') or ''
     text = title + '\n' + (row.get('bodyText') or '')
-    if not EVIDENCE.search(text):
+    if PERF_SUBJECT.search(text) and PERF_CONTEXT.search(text) and PERF_UNITS.search(text):
+        return stamp(row.get('lastEditedAt') or row['createdAt']), login, 'performance', url
+    handle = HANDLES.get(login.casefold())
+    if not handle or not EVIDENCE.search(text):
         return None
     # A proof post can end with model attribution; that is not a workflow disclosure.
     if WORKFLOW.search(title):
@@ -77,28 +85,32 @@ def record(db, threads, now, initial_lookback):
         db.execute('INSERT OR IGNORE INTO checkpoint VALUES(1,?,0)', (now-initial_lookback,))
         floor, scanned = db.execute('SELECT floor,scanned FROM checkpoint WHERE id=1').fetchone()
         cutoff = min(now, max(floor, scanned-OVERLAP))
+        performance_since = now-PERF_LOOKBACK
+        scan_since = min(cutoff, performance_since)
         items = []
         for thread in threads:
-            if stamp(thread['updatedAt']) < cutoff:
+            if stamp(thread['updatedAt']) < scan_since:
                 continue
             items.append(thread)
             for comment in thread['comments']['nodes']:
                 items.append(comment)
                 items.extend(comment['replies']['nodes'])
-        matches = sorted(match for row in items if (match := classify(row)) and cutoff <= match[0] <= now)
+        matches = sorted(match for row in items if (match := classify(row))
+                         and (performance_since if match[2] == 'performance' else cutoff) <= match[0] <= now)
         out = []
         for row in matches:
             recorded = db.execute('INSERT OR IGNORE INTO event(at,author,topic,url) VALUES(?,?,?,?) RETURNING id', row).fetchone()
             if recorded:
                 out.append((recorded[0], *row))
         db.execute('UPDATE checkpoint SET scanned=max(scanned,?) WHERE id=1', (now,))
-    return out, len(threads) == 20 and stamp(threads[-1]['updatedAt']) >= cutoff
+    return out, len(threads) == 20 and stamp(threads[-1]['updatedAt']) >= scan_since
 
 
 def emit(row):
     seq, at, author, topic, url = row
     utc = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    print(f'leader alert #{seq} {utc} {author} {topic}: {url}', flush=True)
+    stream = 'performance' if topic == 'performance' else 'leader'
+    print(f'{stream} alert #{seq} {utc} {author} {topic}: {url}', flush=True)
 
 
 def main():
