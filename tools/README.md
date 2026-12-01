@@ -58,3 +58,20 @@ For an aggregate RAM, process, or filesystem quota across invocations, run
 under a delegated cgroup/service limit and a dedicated scratch filesystem.
 The Port liveness pipe plus the Bubblewrap PID namespace tear down even
 processes that detached from the original command's session.
+
+## Advisory side-six witness
+
+On an exact leased positive, side-six `Monotone2`/`ReadsBack 12` statement, save
+only the posted Lean term as `statement.lean`. Where the reviewed helper is
+mounted as a tool, generate an **unchecked** candidate with:
+
+```sh
+side-six-witness.py PEqualNP.Outside.L_meta_N statement.lean > side-six-draft.lean
+```
+
+Replace `N` with the assigned module number. The helper accepts only the
+supported row-major `Nat.testBit` form. It shares OR gates across rows, checks
+the posted size cap and replays all 36 points. A refusal is not evidence against
+the theorem. Review a successful draft separately before saving it under the
+assigned basename and submitting through the normal scoped checker. The helper
+cannot request a lease, check, publish, or close work.
