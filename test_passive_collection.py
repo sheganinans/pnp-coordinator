@@ -123,25 +123,29 @@ class PassiveCollection(unittest.TestCase):
             {'at': 'bad'},
         ] + [message(at(-i)) for i in range(5, 51)]
 
-        def body(produced, rows):
+        def body(produced, rows, metadata_bytes=384 * 1024):
             return json.dumps({'at': produced, 'messages': rows, 'not_shown_last_hour': 7,
-                               'dropped_last_hour': 2, 'checker_runs': [{'accepted': True}]}).encode()
+                               'dropped_last_hour': 2, 'checker_runs': [{'accepted': True}],
+                               'extra_public_metadata': 'x' * metadata_bytes}).encode()
 
-        frames = iter(('first', 'duplicate', 'next', 'regressed', 'unavailable'))
+        frames = iter(('first', 'duplicate', 'next', 'regressed', 'oversized'))
 
         def fetch(ref, cap, _deadline):
             self.assertEqual(ref, 'live.json')
-            self.assertGreater(cap, 10_000)
             kind = next(frames)
             if kind == 'first':
-                return body(first_at, first)
-            if kind == 'duplicate':
-                return body(at(), [dict(first[0], text='reworded L-meta-999'), *first[1:]])
-            if kind == 'next':
-                return body(at(), [message(at(-1), text='new L-meta-456'), *first])
-            if kind == 'regressed':
-                return body(first_at, [message(first_at, text='never archive L-meta-990')])
-            raise frontier_hub._Invalid()
+                frame = body(first_at, first)
+            elif kind == 'duplicate':
+                frame = body(at(), [dict(first[0], text='reworded L-meta-999'), *first[1:]])
+            elif kind == 'next':
+                frame = body(at(), [message(at(-1), text='new L-meta-456'), *first])
+            elif kind == 'regressed':
+                frame = body(first_at, [message(first_at, text='never archive L-meta-990')])
+            else:
+                frame = body(at(), [message(at(), text='oversized L-meta-901')], 1024 * 1024)
+            if len(frame) > cap:
+                raise frontier_hub._Invalid()
+            return frame
 
         tip = 'a' * 40
         with journal(self.archive, write=True) as db:
