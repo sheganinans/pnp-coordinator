@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -10,6 +11,8 @@ import stat
 import subprocess
 import time
 from contextlib import closing
+
+import slow_proof_alerts
 
 OWNER = 'pnp-gleam-desk-owner.service'
 WORKERS = 'pnp-gleam-managed-candidate.service'
@@ -139,10 +142,11 @@ def native_snapshot(path, now_ms):
     return counts, issues, confirmed, ended
 
 
-def watch_native(state, stop_dir, once):
+def watch_native(state, stop_dir, once, registry=None, alert_state=None):
     old_counts, old_issues, old_confirmed, healthy = None, set(), None, True
     publication_since = {}
     old_ended = None
+    slow_health = None
     while True:
         now = time.time()
         stop_fault = stop_health(stop_dir, now)
@@ -172,8 +176,22 @@ def watch_native(state, stop_dir, once):
             if healthy:
                 emit('native', 'journal unavailable or incompatible; check the bound owner and state path')
             healthy = False
+        if registry is not None and healthy and not stop_fault:
+            try:
+                alerts, incomplete = slow_proof_alerts.scan(
+                    state / 'intake.sqlite3', registry, alert_state, int(now * 1000),
+                    lambda: stop_health(stop_dir, time.time()) is None,
+                )
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                alerts, incomplete = [], True
+            if slow_health != incomplete:
+                emit('slow-proof', 'evidence unavailable for at least one scope' if incomplete else
+                     'attached to the read-only slow-phase evidence')
+                slow_health = incomplete
+            for message in alerts:
+                emit('slow-proof', message)
         if once:
-            return 0 if healthy and not stop_fault else 1
+            return 0 if healthy and not stop_fault and slow_health is not True else 1
         time.sleep(2)
 
 
@@ -186,13 +204,19 @@ def main():
     native = commands.add_parser('native')
     native.add_argument('state', type=Path, help='bound desk-owner STATE, not a managed registry')
     native.add_argument('stop_dir', type=Path, help='trusted directory containing checked-at and optional STOP')
+    native.add_argument('--registry', type=Path, help='bound managed handoff.sqlite3 for slow-phase evidence')
+    native.add_argument('--alert-state', type=Path, help='private local slow-phase cursor database')
     native.add_argument('--once', action='store_true')
     args = parser.parse_args()
+    if args.source == 'native' and bool(args.registry) != bool(args.alert_state):
+        native.error('--registry and --alert-state must be provided together')
     try:
         if args.source == 'journal':
             watch_journal(args.since, args.once)
         else:
-            return watch_native(args.state, args.stop_dir, args.once)
+            os.umask(0o077)
+            return watch_native(args.state.resolve(), args.stop_dir, args.once,
+                                args.registry.resolve() if args.registry else None, args.alert_state)
     except BrokenPipeError:
         return 1
     except (OSError, ValueError, RuntimeError):
