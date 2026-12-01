@@ -316,6 +316,7 @@ def main():
     run.add_argument('--check-slots', type=int, choices=range(1, desk.CAPACITY + 1), default=CHECK_SLOTS,
                      help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
     sub.add_parser('status', help='inspect recent redacted runs and phase timings')
+    sub.add_parser('check-runtime', help='check destination Bubblewrap and pinned Lean layout without opening the desk')
     retry = sub.add_parser('retry-check', help='requeue a frozen candidate blocked before publication (Main only)')
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
@@ -325,6 +326,10 @@ def main():
     resolve.add_argument('--evidence', required=True)
     args = p.parse_args()
     try:
+        if args.command == 'check-runtime':
+            publisher._sandbox_runtime(desk.WORK)
+            print('lifecycle runtime available')
+            return
         if args.command == 'status':
             print(json.dumps(lifecycle.inventory(desk.WORK)))
             return

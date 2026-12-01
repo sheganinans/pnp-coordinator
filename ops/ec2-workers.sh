@@ -51,11 +51,16 @@ case ${1:-status} in
         worker_path=$(IFS=:; printf '%s' "${paths[*]}")
         worker_env=(OMP_PROFILE=pnp-live "PATH=$worker_path")
         if [[ -n $restore_level ]]; then
+            # The preflight and systemd service must check the same executable,
+            # regardless of the shell or user manager that receives the recipe.
+            worker_env+=("PNP_BWRAP=${PNP_BWRAP-$root/.workdir/lifecycle-bwrap/bin/bwrap}")
             for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR; do
                 [[ ! -v $name ]] || worker_env+=("$name=${!name}")
             done
             printf '(\nset -e\n'
             printf 'cd -- %q\n' "$root"
+            printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u lifecycle_runner.py check-runtime
+            printf '\n'
             printf '%q ' env "${worker_env[@]}" "$runtime/python/bin/python3" -u desk.py disarm
             printf '\n'
         fi

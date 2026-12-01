@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -16,7 +17,8 @@ class OmpRestorePlanTests(unittest.TestCase):
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(Path(__file__).resolve().parent / 'ops/ec2-workers.sh', self.script)
         home = Path(stage.name) / 'home'
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith('XDG_')}
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith('XDG_') and key != 'PNP_BWRAP'}
         self.env.update(HOME=str(home), XDG_STATE_HOME=str(home / 'live state'),
                         XDG_RUNTIME_DIR=str(home / 'live runtime'))
 
@@ -31,11 +33,13 @@ class OmpRestorePlanTests(unittest.TestCase):
             with self.subTest(args=args):
                 plan = self.plan('plan-restore', *args)
                 self.assertEqual(plan.returncode, 0, plan.stderr)
-                start, guard, cd, disarm, *units, end = map(shlex.split, plan.stdout.splitlines())
+                start, guard, cd, preflight, disarm, *units, end = map(shlex.split, plan.stdout.splitlines())
                 self.assertEqual((start, guard, cd, end),
                                  (['('], ['set', '-e'], ['cd', '--', str(self.root)], [')']))
                 self.assertEqual(disarm[0], 'env')
                 self.assertEqual(disarm[-4:], [python, '-u', 'desk.py', 'disarm'])
+                self.assertEqual(preflight, disarm[:-2] + ['lifecycle_runner.py', 'check-runtime'])
+                self.assertIn(f'PNP_BWRAP={self.root}/.workdir/lifecycle-bwrap/bin/bwrap', preflight)
                 self.assertIn('OMP_PROFILE=pnp-live', disarm)
                 self.assertIn(f'XDG_STATE_HOME={self.env["XDG_STATE_HOME"]}', disarm)
                 self.assertIn(f'XDG_RUNTIME_DIR={self.env["XDG_RUNTIME_DIR"]}', disarm)
@@ -53,6 +57,41 @@ class OmpRestorePlanTests(unittest.TestCase):
                     self.assertEqual(unit[unit.index(python):], [python, '-u', *argv])
         self.assertFalse((self.root / '.workdir').exists())
         self.assertFalse(runtime.exists())
+
+    def test_runtime_preflight_rejects_missing_or_old_checkout_runtime(self):
+        work = self.root / '.workdir'
+        work.mkdir()
+        store = self.root.parent / 'store'
+        store.mkdir()
+        self.env['PNP_BWRAP'] = str(store / 'bwrap')
+
+        def check():
+            return subprocess.run([sys.executable, '-B', '-c',
+                                   'import sys; from pathlib import Path; import lifecycle_runner as runner;'
+                                   'runner.desk.WORK = Path(sys.argv[1]); runner.publisher.STORE = Path(sys.argv[2]);'
+                                   'sys.argv[1:] = ["check-runtime"]; runner.main()',
+                                   str(work), str(store)],
+                                  cwd=Path(__file__).resolve().parent, env=self.env,
+                                  capture_output=True, text=True)
+
+        preflight = check()
+        self.assertEqual(preflight.returncode, 1)
+        self.assertIn('trusted Bubblewrap is not installed', preflight.stderr)
+        Path(self.env['PNP_BWRAP']).symlink_to(shutil.which('true'))
+        old = self.root.parent / 'runtime-install.old'
+        for path in ('elan/bin/lake', 'packages/mathlib/.lake/build/lib/lean/Mathlib.olean'):
+            file = old / path
+            file.parent.mkdir(parents=True)
+            file.touch()
+        (work / 'runtime').symlink_to(old, target_is_directory=True)
+        preflight = check()
+        self.assertEqual(preflight.returncode, 1)
+        self.assertIn('private pinned Lean runtime or Nix store is missing', preflight.stderr)
+        (work / 'runtime').unlink()
+        old.rename(work / 'runtime-install.new')
+        (work / 'runtime').symlink_to('runtime-install.new', target_is_directory=True)
+        preflight = check()
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
 
     def test_restore_rejects_invalid_selection_without_printing_commands(self):
         for args in (('',), ('hard',), ('warmup', 'desk')):
