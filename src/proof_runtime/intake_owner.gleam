@@ -1,4 +1,5 @@
 //// One owner commands the desk. Managed generation nodes only run proof scopes.
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/io
@@ -9,6 +10,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
+import proof_runtime/generation
 import proof_runtime/handoff
 import proof_runtime/intake_journal as journal
 import proof_runtime/intake_publish as publisher
@@ -20,6 +22,7 @@ import proof_runtime/ordinary_desk as desk
 import proof_runtime/os
 import proof_runtime/proof_inputs
 import proof_runtime/protocol
+import proof_runtime/store
 import sqlight
 
 const owner_file = "/intake-owner.json"
@@ -48,6 +51,14 @@ type Config {
 
 type Fences {
   Fences(another: Bool, leases: Set(String), publication_gaps: Set(String))
+}
+
+type StoppedHandback {
+  StoppedHandback(
+    version: String, owner: String, lease: String, gap: String,
+    generation_name: String, generation_identity: String, pin: String,
+    take_attempt: Int, take_digest: String, reason: String, no_viable_draft: Bool,
+  )
 }
 
 type Wake {
@@ -79,7 +90,7 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
     ["init", file] -> initialize(root, file)
     _ -> {
       use _ <- result.try(case args {
-        ["settle-ended-take", _, _] -> require_owner(root)
+        ["settle-ended-take", _, _] | ["queue-stopped-handback", _, _] -> require_owner(root)
         _ -> Ok(Nil)
       })
       use raw <- result.try(read_private(root <> owner_file, 65_536))
@@ -140,6 +151,8 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
             ))
             journal.status(db) |> result.map(protocol.ok)
           }
+          ["queue-stopped-handback", file, digest] ->
+            queue_stopped_handback(db, config, os.sha256(raw), file, digest)
           ["clear-stop"] -> {
             use _ <- result.try(require_owner(root))
             use observed <- result.try(observe_stop(config))
@@ -171,7 +184,7 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
             let now = os.monotonic_ms()
             serve(root, db, config, repairs, Wake(now, 0, now, 0, 0, None, None))
           }
-          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | settle-ended-take EVIDENCE SHA256 | serve | clear-stop | repair-status PR | queue-repair PR RUN HEAD BLOB DIR SHA256")
+          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | settle-ended-take EVIDENCE SHA256 | queue-stopped-handback EVIDENCE SHA256 | serve | clear-stop | repair-status PR | queue-repair PR RUN HEAD BLOB DIR SHA256")
         }
       })
     }
@@ -595,6 +608,106 @@ fn is_live(origin) {
     desk.Loopback(_) -> False
   }
 }
+
+
+fn stopped_handback_evidence() -> decode.Decoder(StoppedHandback) {
+  use version <- decode.field("version", decode.string)
+  use owner <- decode.field("owner_config_sha256", decode.string)
+  use lease <- decode.field("lease", decode.string)
+  use gap <- decode.field("gap", decode.string)
+  use name <- decode.field("generation", decode.string)
+  use identity <- decode.field("generation_identity", decode.string)
+  use pin <- decode.field("proof_pin", decode.string)
+  use attempt <- decode.field("take_attempt", decode.int)
+  use receipt <- decode.field("take_sha256", decode.string)
+  use reason <- decode.field("reason", decode.string)
+  use no_viable_draft <- decode.field("no_viable_draft", decode.bool)
+  decode.success(StoppedHandback(version, owner, lease, gap, name, identity, pin,
+    attempt, receipt, reason, no_viable_draft))
+}
+
+fn queue_stopped_handback(db, config: Config, owner, file, digest) {
+  use evidence <- result.try(read_private(file, 4096))
+  use _ <- result.try(require(os.sha256(evidence) == digest,
+    "stopped handback evidence differs from its trusted digest"))
+  use doc <- result.try(strict_json(evidence) |> result.replace_error("invalid stopped handback JSON"))
+  use row <- result.try(decode.run(doc, stopped_handback_evidence())
+    |> result.replace_error("invalid stopped handback evidence"))
+  use _ <- result.try(require(
+    row.version == "native_stopped_handback_v1" && row.owner == owner && row.pin == config.pin
+    && row.no_viable_draft && generation.identifier(row.generation_name)
+    && wire.valid_lease(row.lease) && wire.valid_gap(row.gap)
+    && row.take_attempt > 0 && generation.valid_fingerprint(row.take_digest)
+    && store.valid_ordinary_finish(row.reason),
+    "stopped handback requires the exact owner, pin, generation, take and no-viable-draft decision",
+  ))
+  use lease <- result.try(exact_lease(db, row.lease))
+  use captured <- result.try(journal.stopped_take(db, row.lease, row.take_attempt))
+  use _ <- result.try(require(row.gap == lease.gap && os.sha256(captured) == row.take_digest,
+    "stopped handback does not match the applied take receipt"))
+  use #(scope, request) <- result.try(admission(config, lease))
+  let fingerprint = os.sha256(request)
+  let operation = handoff.stop_disposition_operation(config.identity, row.generation_name,
+    row.generation_identity, scope, fingerprint, row.pin, owner, row.take_attempt,
+    row.take_digest, row.lease, row.gap, row.reason)
+  use saved <- result.try(journal.stopped_handback(db, lease.id))
+  use _ <- result.try(case saved {
+    Some(previous) -> require(previous == operation, "stopped handback already has a different exact disposition")
+    None -> prepare_stopped_handback(db, config, lease, row, scope, fingerprint, operation)
+  })
+  Ok(protocol.ok(json.object([
+    #("state", json.string("release-queued")),
+    #("operation_sha256", json.string(operation)),
+    #("terminal", json.bool(lease.terminal)),
+  ])))
+}
+
+fn prepare_stopped_handback(db, config, lease: journal.Lease, row: StoppedHandback,
+  scope, fingerprint, operation) {
+  use _ <- result.try(require_clear_stop(db, config))
+  use queued <- result.try(journal.release_queued(db, lease.id))
+  use attempts <- result.try(journal.pending(db))
+  use publication <- result.try(publisher.has_publication(db, lease.id))
+  use pending_repair <- result.try(repair.pending(db))
+  use _ <- result.try(require(
+    !lease.terminal && lease.admitted && lease.expires_at > os.millis() && !queued
+    && !publication && !set.contains(config.fences.leases, lease.id)
+    && !set.contains(config.fences.publication_gaps, lease.gap)
+    && !list.any(attempts, fn(attempt: journal.Attempt) {
+      case attempt.action {
+        journal.Take(_) -> False
+        journal.Beat(id) | journal.Release(id, _) -> id == lease.id
+      }
+    }) && case pending_repair {
+      Some(item) -> item.intent.gap != lease.gap
+      None -> True
+    },
+    "stopped handback requires a still-live admitted lease without desk or publication debt",
+  ))
+  use reply <- result.try(handoff.intake_stop_disposition(config.router, config.identity,
+    row.generation_name, row.generation_identity, scope, fingerprint, [
+      #("proof_pin", json.string(row.pin)), #("owner_config_sha256", json.string(row.owner)),
+      #("take_attempt", json.int(row.take_attempt)), #("take_sha256", json.string(row.take_digest)),
+      #("lease", json.string(row.lease)), #("gap", json.string(row.gap)), #("reason", json.string(row.reason)),
+    ]))
+  let receipt = {
+    use ok <- decode.field("ok", decode.bool)
+    use state <- decode.subfield(["data", "state"], decode.string)
+    use bound <- decode.subfield(["data", "scope"], decode.string)
+    use digest <- decode.subfield(["data", "operation_sha256"], decode.string)
+    decode.success(ok && state == "stopped" && bound == scope && digest == operation)
+  }
+  use _ <- result.try(require(json.parse(reply, receipt) == Ok(True),
+    "original Worker did not confirm the exact stopped disposition"))
+  use _ <- result.try(require_clear_stop(db, config))
+  // The Worker has already fenced the scope; this retains the original
+  // registry reservation and obtains ordinary halt readback before queuing.
+  use _ <- result.try(close_scope(db, config, lease))
+  use _ <- result.try(require_clear_stop(db, config))
+  journal.queue_stopped_handback(db, lease.id, operation, row.reason)
+}
+@external(erlang, "proof_provider_ffi", "strict_json")
+fn strict_json(body: String) -> Result(Dynamic, Nil)
 
 
 fn close_scope(db, config: Config, lease: journal.Lease) {

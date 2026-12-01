@@ -9,6 +9,7 @@ shipment, and a synthetic terminal handoff, not evidence from a real desk.
 The current owner admits the retained scopes locally with intake disarmed.
 """
 
+from contextlib import closing
 import datetime as dt
 import fcntl
 import hashlib
@@ -74,7 +75,7 @@ def write_private(file, content):
 
 
 def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=False,
-        combined_owner=False):
+        combined_owner=False, stopped_disposition=False, worker_runtime=RUNTIME):
     ca, ca_key = root / "ca.pem", root / "ca.key"
     cert, key, request = root / "tls.pem", root / "tls.key", root / "tls.csr"
     extensions = root / "tls.extensions"
@@ -146,7 +147,10 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
             if legacy and n == 1:
                 self.reply(200, grant(80, take_level(n)))
             elif relative <= 5:
-                self.reply(200, grant(relative, take_level(n)))
+                payload = grant(relative, take_level(n))
+                if stopped_disposition:
+                    payload["lease"]["expires_at"] = stamp(600)
+                self.reply(200, payload)
             elif legacy:
                 self.reply(200, grant(99, take_level(n)))
             else:
@@ -166,6 +170,14 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
                 with lock:
                     calls.append((method, self.path, time.monotonic()))
                 self.reply(400 if method == "unexpected-post" else 200, body)
+                return
+            if stopped_disposition:
+                expected = f"/desk/release?lease={lease_id(1)}&reason=out_of_time"
+                with lock:
+                    calls.append(("release" if self.path == expected else "unexpected-post",
+                                  self.path, time.monotonic()))
+                self.reply(200 if self.path == expected else 400,
+                           {"released": "L-meta-1", "reason": "out_of_time"})
                 return
             if self.path.startswith("/desk/release?"):
                 with lock:
@@ -216,8 +228,9 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
         return reply.stderr
 
     def daemon(name, *args):
+        launcher = worker_runtime if args[0] == "serve-managed" else RUNTIME
         with (root / f"{name}.log").open("ab") as log:
-            proc = subprocess.Popen([RUNTIME, *args], env=env, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen([launcher, *args], env=env, stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, start_new_session=True)
         processes.append(proc)
         return proc
@@ -430,9 +443,11 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
 
     try:
         cli("handoff", router, "init")
-        daemon("node", "serve-managed", node, "fixture", router, managed)
+        worker = daemon("node", "serve-managed", node, "fixture", router, managed)
         wait_for((node / "operator.sock").exists)
         cli("handoff", router, "enroll", "fixture", node)
+        if worker_runtime != RUNTIME:
+            assert cli("status", node)["loop"]["abi"] == 13
         cli("handoff", router, "cutover", "fixture")
         unrelated = write_private(root / "unrelated.json", json.dumps({
             "command": "start", "grant": "unrelated", "module": "PEqualNP.Outside.Unrelated",
@@ -521,21 +536,205 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
         time.sleep(1.2)
         assert not calls
         assert cli("desk-owner", owner, "arm")["armed"]
+        if stopped_disposition:
+            wait_for(lambda: all(phases().get(scope(n)) == "open" for n in (1, 2)), 30)
+            cli("desk-owner", owner, "pause")
+            stop(desk)  # Exercise the Worker disposition without authorizing a desk release.
+            address = cli("handoff", router, "status")["generations"][0]
+
+            def request(n):
+                with closing(sqlite3.connect(f"file:{node / 'runtime.sqlite3'}?mode=ro", uri=True)) as db:
+                    lead, = db.execute(
+                        "SELECT id FROM agents WHERE scope=? AND role='lead' AND parent=0", (scope(n),)
+                    ).fetchone()
+                with closing(sqlite3.connect(f"file:{router / 'handoff.sqlite3'}?mode=ro", uri=True)) as db:
+                    generation, admission = db.execute(
+                        "SELECT generation,admission_sha256 FROM handoff_grants WHERE grant=?", (scope(n),)
+                    ).fetchone()
+                with closing(sqlite3.connect(f"file:{owner / 'intake.sqlite3'}?mode=ro", uri=True)) as db:
+                    attempt, raw = db.execute(
+                        "SELECT take_attempt,reply_body FROM intake_leases JOIN intake_attempts "
+                        "ON id=take_attempt WHERE intake_leases.lease=?", (lease_id(n),)
+                    ).fetchone()
+                return lead, {
+                    "command": "intake_stop_disposition", "scope": scope(n),
+                    "generation": generation, "identity": address["identity"],
+                    "admission_sha256": admission, "proof_pin": PIN,
+                    "owner_config_sha256": hashlib.sha256(Path(intake).read_bytes()).hexdigest(),
+                    "take_attempt": attempt, "take_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                    "lease": lease_id(n), "gap": f"L-meta-{n}", "reason": "out_of_time",
+                }
+
+            def invoke(label, body, succeeds=True):
+                path = write_private(root / f"{label}.json", json.dumps(body))
+                return cli("rpc", node, path, succeeds=succeeds)
+
+            lead, exact = request(1)
+            refusal = invoke("active", exact, succeeds=False)
+            assert "terminal work" in refusal or "live worker jobs" in refusal
+            assert phases()[scope(1)] == "open"
+            invoke("finish", {"command": "act", "target": lead,
+                              "step": {"action": "finish", "arg": "missing_lemma"}})
+            progress = {key: exact[key] for key in ("scope", "generation", "identity", "admission_sha256")}
+            progress["command"] = "intake_progress"
+            progress_file = write_private(root / "stopped-progress.json", json.dumps(progress))
+            wait_for(lambda: cli("rpc", node, progress_file)["state"] == "finished")
+            assert "exact pin" in invoke("wrong-pin", {**exact, "proof_pin": "b" * 40}, succeeds=False)
+            assert "desk owner binding" in invoke(
+                "wrong-owner", {**exact, "owner_config_sha256": "0" * 64}, succeeds=False,
+            )
+            assert "native intake reservation" in invoke(
+                "wrong-admission", {**exact, "admission_sha256": "0" * 64}, succeeds=False,
+            )
+            assert "does not name this managed generation" in invoke(
+                "wrong-generation", {**exact, "generation": "unrelated"}, succeeds=False,
+            )
+            assert phases()[scope(1)] == "open"
+            operation = [
+                "intake_stop_disposition_v1", json.loads(active.read_bytes())["registry"],
+                exact["generation"], exact["identity"], exact["scope"], exact["admission_sha256"],
+                exact["proof_pin"], exact["owner_config_sha256"], exact["take_attempt"],
+                exact["take_sha256"], exact["lease"], exact["gap"], exact["reason"],
+            ]
+            digest = hashlib.sha256(json.dumps(operation, separators=(",", ":")).encode()).hexdigest()
+            disposition = {"state": "stopped", "scope": scope(1), "operation_sha256": digest}
+            assert invoke("exact", exact) == disposition
+            assert invoke("same-operation", exact) == disposition
+            assert "another stopped disposition" in invoke(
+                "different-reason", {**exact, "reason": "other"}, succeeds=False,
+            )
+            assert phases()[scope(1)] == "resolved"
+
+            candidate_lead, generic = request(2)
+            scratch = node / "scratch"
+            scratch.mkdir(mode=0o700, exist_ok=True)
+            directory = scratch / str(candidate_lead)
+            directory.mkdir(mode=0o700, exist_ok=True)
+            candidate = "L_meta_2.lean"
+            write_private(directory / candidate, "theorem fixture : True := True.intro\n")
+            invoke("freeze", {"command": "act", "target": candidate_lead,
+                              "step": {"action": "submit", "arg": candidate}})
+
+            def frozen_digest():
+                with closing(sqlite3.connect(f"file:{node / 'runtime.sqlite3'}?mode=ro", uri=True)) as db:
+                    return db.execute("SELECT digest FROM candidates WHERE scope=?", (scope(2),)).fetchone()
+
+            recorded = wait_for(frozen_digest)
+            invoke("candidate", generic, succeeds=False)
+            assert frozen_digest() == recorded and phases()[scope(2)] == "open"
+            generic_resolve = write_private(root / "generic-resolve.json", json.dumps({
+                "command": "resolve", "grant": scope(2), "reason": generic["reason"],
+            }))
+            cli("handoff", router, "route", scope(2), generic_resolve)
+            assert phases()[scope(2)] == "resolved"
+            assert "already resolved" in invoke("generic-bypass", generic, succeeds=False)
+
+            def socket_ready():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    try:
+                        connection.connect(str(node / "operator.sock"))
+                        return True
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        return False
+
+            stop(worker)
+            daemon("node-restart", "serve-managed", node, "fixture", router, managed)
+            wait_for(socket_ready)
+            assert invoke("restart-same-operation", exact) == disposition
+            assert "already resolved" in invoke("restart-generic-bypass", generic, succeeds=False)
+            with closing(sqlite3.connect(f"file:{node / 'runtime.sqlite3'}?mode=ro", uri=True)) as db:
+                assert db.execute("SELECT scope,operation_sha256 FROM intake_stop_dispositions").fetchall() == [
+                    (scope(1), digest),
+                ]
+            assert phases()["unrelated"] == "open"
+            assert [method for method, _, _ in calls] == ["take", "take"]
+
+            def owner_request(label, values, succeeds=True):
+                blob = json.dumps(values, separators=(",", ":"))
+                file = write_private(root / f"{label}.json", blob)
+                return cli("desk-owner", owner, "queue-stopped-handback", file,
+                           hashlib.sha256(blob.encode()).hexdigest(), succeeds=succeeds)
+
+            evidence = {key: exact[key] for key in ("owner_config_sha256", "lease", "gap", "generation",
+                        "proof_pin", "take_attempt", "take_sha256", "reason")}
+            evidence.update(version="native_stopped_handback_v1", generation_identity=exact["identity"],
+                            no_viable_draft=True)
+            wrong_capture = {**evidence, "take_sha256": "0" * 64}
+            refusal = owner_request("wrong-capture", wrong_capture, succeeds=False)
+            assert "applied take receipt" in refusal, refusal
+            assert "no-viable-draft" in owner_request(
+                "draft-unknown", {**evidence, "no_viable_draft": False}, succeeds=False,
+            )
+            with closing(sqlite3.connect(owner / "intake.sqlite3")) as db, db:
+                db.execute("INSERT INTO intake_publication VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'push', NULL)",
+                           (exact["lease"], exact["gap"], PIN, "/fixture", "c" * 64,
+                            "d" * 64, "e" * 40, "f" * 40))
+            assert "publication debt" in owner_request("publication-present", evidence, succeeds=False)
+            with closing(sqlite3.connect(owner / "intake.sqlite3")) as db, db:
+                db.execute("DELETE FROM intake_publication WHERE lease=?", (exact["lease"],))
+                pending, = db.execute("INSERT INTO intake_attempts(kind,lease,sent) VALUES ('beat',?,?) RETURNING id",
+                                      (exact["lease"], time.time_ns() // 1_000_000)).fetchone()
+            assert "desk or publication debt" in owner_request("desk-uncertain", evidence, succeeds=False)
+            with closing(sqlite3.connect(owner / "intake.sqlite3")) as db, db:
+                db.execute("DELETE FROM intake_attempts WHERE id=?", (pending,))
+
+            queued = {"state": "release-queued", "operation_sha256": digest, "terminal": False}
+            assert owner_request("queue-exact", evidence) == queued
+            assert owner_request("queue-repeat", evidence) == queued
+            assert "different exact disposition" in owner_request(
+                "queue-changed", {**evidence, "reason": "other"}, succeeds=False,
+            )
+            assert [method for method, _, _ in calls] == ["take", "take"]
+            assert invoke("fenced-receipt", exact) == disposition
+            released = daemon("desk-restart", "desk-owner", owner, "serve")
+
+            def closed():
+                with closing(sqlite3.connect(f"file:{owner / 'intake.sqlite3'}?mode=ro", uri=True)) as db:
+                    return db.execute("SELECT terminal,halted,closed FROM intake_leases WHERE lease=?",
+                                      (exact["lease"],)).fetchone() == (1, 1, 1)
+
+            wait_for(closed)
+            stop(released)
+            assert owner_request("after-release", evidence) == {**queued, "terminal": True}
+            replayed = daemon("desk-second-restart", "desk-owner", owner, "serve")
+            wait_for(lambda: "owner ready" in (root / "desk-second-restart.log").read_text())
+            assert [method for method, _, _ in calls] == ["take", "take", "release"]
+            stop(replayed)
+            second = {key: generic[key] for key in ("lease", "gap", "take_attempt", "take_sha256")}
+            write_private(trusted / "STOP", "fixture STOP\n")
+            assert "STOP is latched" in owner_request("stopped-owner", evidence | second, succeeds=False)
+            assert status()["stopped"]
+            assert [method for method, _, _ in calls] == ["take", "take", "release"]
+            print("PASS: exact Worker and owner handback, candidate/STOP/debt refusal, one release across restart")
+            return
         if closeout:
             wait_for(lambda: phases().get(scope(1)) == "open")
             cli("desk-owner", owner, "pause")
             stop(desk)  # Read the exact worker disposition before it can be released.
             address = cli("handoff", router, "status")["generations"][0]
-            with sqlite3.connect(node / "runtime.sqlite3") as db:
+            with closing(sqlite3.connect(f"file:{node / 'runtime.sqlite3'}?mode=ro", uri=True)) as db:
                 lead, = db.execute("SELECT id FROM agents WHERE scope=? AND role='lead'", (scope(1),)).fetchone()
                 unrelated_lead, = db.execute("SELECT id FROM agents WHERE scope='unrelated' AND role='lead'").fetchone()
-            with sqlite3.connect(router / "handoff.sqlite3") as db:
-                fingerprint, = db.execute(
-                    "SELECT admission_sha256 FROM handoff_grants WHERE grant=?", (scope(1),)).fetchone()
-            progress = write_private(root / "progress.json", json.dumps({
+
+            def reservation():
+                with closing(sqlite3.connect(f"file:{router / 'handoff.sqlite3'}?mode=ro", uri=True)) as db:
+                    return db.execute(
+                        "SELECT generation,admission_sha256 FROM handoff_grants WHERE grant=?",
+                        (scope(1),),
+                    ).fetchone()
+
+            generation, fingerprint = reservation()
+            assert generation == address["generation"]
+            binding = {
                 "command": "intake_progress", "scope": scope(1), "admission_sha256": fingerprint,
                 "generation": address["generation"], "identity": address["identity"],
+            }
+            progress = write_private(root / "progress.json", json.dumps(binding))
+            wrong_digest = ("0" if fingerprint[0] != "0" else "1") + fingerprint[1:]
+            wrong = write_private(root / "wrong-progress.json", json.dumps({
+                **binding, "admission_sha256": wrong_digest,
             }))
+            assert "native intake reservation" in cli("rpc", node, wrong, succeeds=False)
 
             def act(label, agent, step, succeeds=True):
                 path = write_private(root / f"{label}.json",
@@ -557,8 +756,35 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
             act("manual-closure", unrelated_lead, {"action": "finish", "arg": "manual free-text closeout"})
             wait_for(lambda: any(row["body"] == "Resolution requested: manual free-text closeout"
                                  for row in cli("inbox", node, str(unrelated_lead))))
+
+            # Even a committed lead finish is hidden by managed closure. A
+            # STOP closure projects ordinary "resolved", not a release receipt.
+            write_private(trusted / "STOP", "fixture accepted STOP\n")
+            desk = daemon("desk-stop", "desk-owner", owner, "serve")
+            wait_for(lambda: status()["stopped"] and phases().get(scope(1)) == "resolved")
+            assert cli("rpc", node, progress) == {"state": "resolved"}
+            assert "native intake reservation" in cli("rpc", node, wrong, succeeds=False)
+
+            def held_without_release():
+                with closing(sqlite3.connect(f"file:{owner / 'intake.sqlite3'}?mode=ro", uri=True)) as db:
+                    leases = db.execute(
+                        "SELECT terminal,halted,closed,release_reason FROM intake_leases WHERE lease=?",
+                        (lease_id(1),),
+                    ).fetchall()
+                    releases = db.execute("SELECT id FROM intake_attempts WHERE kind='release'").fetchall()
+                assert releases == []
+                return leases == [(0, 1, 0, None)]
+
+            wait_for(held_without_release)
+            stop(desk)
+            daemon("desk-stop-restart", "desk-owner", owner, "serve")
+            wait_for(lambda: "owner ready" in (root / "desk-stop-restart.log").read_text())
+            assert status()["stopped"] and held_without_release()
+            assert reservation() == (generation, "fenced:" + fingerprint)
+            assert phases()["unrelated"] == "open"
+            assert cli("rpc", node, progress) == {"state": "resolved"}
             assert [method for method, _, _ in calls] == ["take"]
-            print("PASS: separately retained evidence, malformed ordinary finish refused, exact finished/reason, manual closeout unchanged; no release or provider")
+            print("PASS: exact finish and wrong-binding refusal; STOP closure is resolved, not a release, across restart")
             return
         if explicit_failure:
             wait_for(lambda: status()["pending_takes"] == 1 and
@@ -645,8 +871,14 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
 
 
 if __name__ == "__main__":
+    args = sys.argv[1:]
+    disposition = args[:1] == ["--stopped-disposition"]
+    worker = Path(args[1]).resolve(strict=True) if disposition and len(args) == 2 else RUNTIME
+    if disposition and (len(args) > 2 or not worker.is_file()):
+        raise SystemExit("usage: --stopped-disposition [BUILT_ABI13_FIXTURE_LAUNCHER]")
     with tempfile.TemporaryDirectory(prefix="gleam-intake-") as tmp:
-        run(Path(tmp), legacy=sys.argv[1:] == ["--legacy-fences"],
-            cadence=sys.argv[1:] == ["--poll-cadence"], closeout=sys.argv[1:] == ["--closeout"],
-            explicit_failure=sys.argv[1:] == ["--explicit-failure"],
-            combined_owner=sys.argv[1:] == ["--combined-owner"])
+        run(Path(tmp), legacy=args == ["--legacy-fences"],
+            cadence=args == ["--poll-cadence"], closeout=args == ["--closeout"],
+            explicit_failure=args == ["--explicit-failure"],
+            combined_owner=args == ["--combined-owner"],
+            stopped_disposition=disposition, worker_runtime=worker)

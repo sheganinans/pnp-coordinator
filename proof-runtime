@@ -92,7 +92,7 @@ fi
 unset PNP_NATIVE_INTAKE_OWNER
 if [[ $action == desk-owner ]]; then
   case ${1:-} in
-    init|serve|clear-stop|repace-empty|settle-ended-take)
+    init|serve|clear-stop|repace-empty|settle-ended-take|queue-stopped-handback)
       lock=$state/intake.lock
       [[ ! -L "$lock" ]] || { echo 'Native intake lock is not a real file.' >&2; exit 1; }
       exec 9<>"$lock"

@@ -938,6 +938,57 @@ pub fn queue_release(db: sqlight.Connection, lease: String, reason: String) -> R
   )
 }
 
+/// Verify the original applied native take, not merely a digest of a grant
+/// supplied by the operator. Do not reinterpret or settle an unknown effect.
+pub fn stopped_take(db: sqlight.Connection, lease: String, attempt: Int) -> Result(String, String) {
+  use rows <- result.try(query(
+    db,
+    "SELECT a.reply_body" <> lease_source <>
+      "WHERE l.lease=? AND a.id=? AND l.admitted=1
+       AND a.kind='take' AND a.reply_status=200 AND a.outcome IS NOT NULL",
+    [sqlight.text(lease), sqlight.int(attempt)],
+    decode.field(0, decode.string, decode.success),
+  ))
+  single(rows, "stopped handback requires the exact captured and applied take")
+}
+
+pub fn stopped_handback(db: sqlight.Connection, lease: String) -> Result(Option(String), String) {
+  use _ <- result.try(journal.exec(
+    "CREATE TABLE IF NOT EXISTS intake_stopped_handbacks (
+       lease TEXT PRIMARY KEY REFERENCES intake_leases(lease),
+       operation_sha256 TEXT NOT NULL
+     ) STRICT", db,
+  ) |> result.replace_error("cannot initialize stopped handback receipt table"))
+  use rows <- result.try(query(
+    db,
+    "SELECT operation_sha256 FROM intake_stopped_handbacks WHERE lease=?",
+    [sqlight.text(lease)],
+    decode.field(0, decode.string, decode.success),
+  ))
+  optional_row(rows)
+}
+
+pub fn queue_stopped_handback(
+  db: sqlight.Connection,
+  lease: String,
+  operation: String,
+  reason: String,
+) -> Result(Nil, String) {
+  journal.transaction(db, fn() {
+    use _ <- result.try(update(
+      db,
+      "INSERT INTO intake_stopped_handbacks(lease,operation_sha256)
+       SELECT l.lease,? FROM intake_leases AS l
+       WHERE l.lease=? AND l.closed=0 AND l.terminal=0 AND l.halted=1
+       AND l.admitted=1 AND l.release_reason IS NULL AND l.expires_at>? AND "
+       <> no_pending_lease_mutation <> " RETURNING 1",
+      [sqlight.text(operation), sqlight.text(lease), sqlight.int(os.millis())],
+      "stopped handback is no longer eligible for a fresh release",
+    ))
+    queue_release(db, lease, reason)
+  })
+}
+
 /// A classified handback fences local work independently of wire settlement.
 pub fn release_queued(db: sqlight.Connection, lease: String) -> Result(Bool, String) {
   use rows <- result.try(query(

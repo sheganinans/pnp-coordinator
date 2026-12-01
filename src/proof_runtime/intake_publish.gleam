@@ -187,6 +187,11 @@ pub fn pending(db: sqlight.Connection, lease: String) -> Result(Bool, String) {
   }
 }
 
+/// A stopped handback cannot replace either a confirmed or uncertain publication.
+pub fn has_publication(db: sqlight.Connection, lease: String) -> Result(Bool, String) {
+  load(db, lease) |> result.map(fn(row) { row != None })
+}
+
 pub fn outstanding(db: sqlight.Connection) -> Result(List(String), String) {
   journal.query(
     "SELECT lease FROM intake_publication WHERE phase != 'confirmed' ORDER BY lease",

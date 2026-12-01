@@ -11,6 +11,8 @@ import proof_runtime/ordinary_desk
 import proof_runtime/os
 import proof_runtime/protocol
 
+/// Existing worker projection, not a stopped-scope disposition. Working
+/// does not attest quiescence; Resolved does not attest what was cancelled.
 pub type Progress {
   Working
   Checked(digest: String, pin: String, path: String)

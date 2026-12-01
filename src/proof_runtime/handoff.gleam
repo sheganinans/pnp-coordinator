@@ -368,6 +368,78 @@ pub fn intake_progress(root: String, grant: String) -> Result(String, String) {
   }
 }
 
+/// Ask only the bound original Worker for a local stopped disposition. The
+/// owner may repeat the same operation after an ambiguous reply or a fence.
+/// This neither fences the registry nor authorizes any desk operation.
+@internal
+pub fn intake_stop_disposition(
+  root: String,
+  registry_identity: String,
+  generation_name: String,
+  generation_identity: String,
+  scope: String,
+  admission_fingerprint: String,
+  fields: List(#(String, json.Json)),
+) -> Result(String, String) {
+  use _ <- result.try(require_identifier(scope, "grant"))
+  use _ <- result.try(case generation.valid_fingerprint(admission_fingerprint) {
+    True -> Ok(Nil)
+    False -> Error("invalid stopped-disposition admission fingerprint")
+  })
+  use _ <- result.try(case list.length(fields) == 7 && list.all(fields, fn(field) {
+    case field.0 {
+      "proof_pin" | "owner_config_sha256" | "take_attempt" | "take_sha256"
+      | "lease" | "gap" | "reason" -> True
+      _ -> False
+    }
+  }) {
+    True -> Ok(Nil)
+    False -> Error("invalid stopped-disposition operation fields")
+  })
+  let fenced = "fenced:" <> admission_fingerprint
+  use endpoint <- result.try(with_registry(root, ReadOnly, fn(db, actual) {
+    case actual == registry_identity {
+      False -> Error("stopped disposition belongs to another routing registry")
+      True -> {
+        use route <- result.try(ownership(db, scope))
+        case route {
+          Some(#(endpoint, stored)) if endpoint.generation == generation_name
+            && endpoint.identity == generation_identity
+            && { stored == admission_fingerprint || stored == fenced } -> Ok(endpoint)
+          _ -> Error("stopped disposition does not match the original routed admission")
+        }
+      }
+    }
+  }))
+  send_intake(endpoint, scope, admission_fingerprint, "intake_stop_disposition", fields)
+}
+
+/// The exact v1 order is shared by the Worker and the owner verifying its
+/// receipt. Do not include transient registry fence state in the hash.
+@internal
+pub fn stop_disposition_operation(
+  router_identity: String,
+  generation_name: String,
+  generation_identity: String,
+  scope: String,
+  admission_fingerprint: String,
+  pin: String,
+  owner_digest: String,
+  take_attempt: Int,
+  take_digest: String,
+  lease: String,
+  gap: String,
+  reason: String,
+) -> String {
+  json.array([
+    json.string("intake_stop_disposition_v1"), json.string(router_identity),
+    json.string(generation_name), json.string(generation_identity), json.string(scope),
+    json.string(admission_fingerprint), json.string(pin), json.string(owner_digest),
+    json.int(take_attempt), json.string(take_digest), json.string(lease),
+    json.string(gap), json.string(reason),
+  ], fn(field) { field }) |> json.to_string |> os.sha256
+}
+
 fn send_intake(endpoint, grant, fingerprint, command, fields) {
   send_intake_control(
     endpoint,
