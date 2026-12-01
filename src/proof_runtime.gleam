@@ -104,27 +104,23 @@ fn provider_decoder() {
       decode.success(provider.Config(endpoint, model, key_file))
     }
     "codex" -> {
-      use executable <- decode.field("executable", decode.string)
-      use args <- decode.field("args", decode.list(decode.string))
+      use token <- decode.field("broker_token_file", decode.string)
+      use tier <- decode.optional_field("service_tier", "priority", decode.string)
       use accounts <- decode.field("accounts", decode.list(decode.int))
       use profile <- decode.then(model.defaulted_decoder())
       case
-        proof_inputs.valid_path(executable)
-        && list.length(args) <= 16
-        && list.all(args, fn(arg) {
-          valid_input(arg) && string.byte_size(arg) <= 4096
-        })
+        proof_inputs.valid_path(token)
+        && { tier == "priority" || tier == "ultrafast" && profile.id == "gpt-6.2-sol" }
         && !list.is_empty(accounts)
         && list.length(accounts) <= 12
         && list.length(accounts) == list.length(list.unique(accounts))
         && list.all(accounts, fn(id) { id > 0 && id <= 2_147_483_647 })
       {
-        True -> decode.success(provider.CodexBridge(executable, args, accounts, profile))
-        False ->
-          decode.failure(
-            provider.CodexBridge("", [], [], profile),
-            "absolute executable, bounded arguments, and unique credential IDs",
-          )
+        True -> decode.success(provider.Codex(token, tier, accounts, profile))
+        False -> decode.failure(
+          provider.Codex("", "", [], profile),
+          "absolute broker token path, supported service tier and unique credential IDs",
+        )
       }
     }
     _ -> decode.failure(provider.Config("", "", ""), "https or codex provider")
@@ -162,10 +158,6 @@ fn running_context(config: runtime.Config, identity: Option(generation.Identity)
 
 @external(erlang, "proof_sandbox_ffi", "exists")
 fn exists(path: String) -> Bool
-
-fn valid_input(text: String) -> Bool {
-  text != "" && !string.contains(text, "\n") && !string.contains(text, "\u{0}")
-}
 
 fn run(args: List(String)) -> Result(String, String) {
   case args {

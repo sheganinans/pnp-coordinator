@@ -3,6 +3,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
+import proof_runtime/console_facts
 import proof_runtime/store
 import sqlight
 
@@ -19,6 +20,21 @@ fn grant_journal() -> store.Db {
   let assert Ok(Nil) =
     store.initialize_proof_inputs(db, bootstrap_pin, bootstrap_descriptor)
   db
+}
+
+pub fn model_attempt_distinguishes_the_requested_tier_from_a_default_echo_test() {
+  let db = grant_journal()
+  let spec = store.Grant("PEqualNP.Test", "True", "Test.lean")
+  let assert Ok(_) = store.start(db, "tier", spec, "lead", bootstrap_pin)
+  let assert Ok(claim) = store.next(db, "model")
+  let metrics = store.Metrics(
+    ..no_metrics(),
+    service_tier: Some(store.ServiceTier("ultrafast", Some("default"))),
+  )
+  let assert Ok(Nil) = store.complete(db, claim, store.Park, metrics)
+  let assert Ok(attempt) = console_facts.attempt(db, claim.id)
+  let assert True = string.contains(attempt, "\"requested\":\"ultrafast\",\"readback\":\"default\"")
+  let assert True = string.contains(store.trace(db, "tier", 0), "\"requested_tier\":\"ultrafast\",\"tier_readback\":\"default\"")
 }
 
 pub fn grants_can_exceed_five_without_allowing_duplicate_generations_test() {
@@ -250,7 +266,7 @@ fn assert_message(db: store.Db, recipient: Int, sender: Int, text: String) {
 }
 
 fn no_metrics() -> store.Metrics {
-  store.Metrics(0, -1, -1, -1, -1, -1, -1)
+  store.Metrics(0, -1, -1, -1, -1, -1, -1, None)
 }
 
 fn contains(history: List(store.PromptItem), needle: String) -> Bool {

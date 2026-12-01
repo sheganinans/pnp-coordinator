@@ -1,5 +1,5 @@
 -module(proof_provider_ffi).
--export([post/3, decode_json/1, bridge/3, github_graphql/3,
+-export([post/3, decode_json/1, github_graphql/3,
          github_notifications/3, utc_second/1, desk_request/5,
          desk_lease_id/1, desk_expiry/1, desk_statement/1,
          desk_gap_id/1, desk_handle/1, desk_imports/1, desk_release_reason/1,
@@ -21,37 +21,6 @@
 -define(CONNECT_MS, 10000).
 -define(MAX_KEY_BYTES, 8192).
 -define(MAX_RESPONSE_BYTES, 2097152).
-
-%% One newline-delimited request to an operator-selected executable, no shell.
-%% The result is committed only after a single framed response and clean exit.
-bridge(Executable, Args, Request) when byte_size(Request) < 131072 ->
-    try
-        Port = open_port({spawn_executable, Executable},
-                         [{args, Args}, binary, use_stdio, exit_status,
-                          {line, ?MAX_RESPONSE_BYTES}]),
-        try
-            true = erlang:port_command(Port, [Request, $\n], [nosuspend]),
-            await_bridge(Port, erlang:monotonic_time(millisecond) + ?DEADLINE_MS, none)
-        after
-            catch port_close(Port)
-        end
-    catch
-        _:_ -> bridge_error()
-    end;
-bridge(_, _, _) -> bridge_error().
-
-await_bridge(Port, Deadline, Answer) ->
-    receive
-        {Port, {data, {eol, Body}}} when Answer =:= none ->
-            await_bridge(Port, Deadline, Body);
-        {Port, {data, _}} -> bridge_error();
-        {Port, {exit_status, 0}} when is_binary(Answer) -> {ok, Answer};
-        {Port, {exit_status, _}} -> bridge_error()
-    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
-        {error, <<"Codex bridge deadline expired">>}
-    end.
-
-bridge_error() -> {error, <<"Codex bridge did not return a confirmed result">>}.
 
 -spec post(binary(), binary(), iodata()) -> {ok, binary()} | {error, binary()}.
 post(Endpoint, KeyFile, Payload) ->

@@ -5,8 +5,8 @@
 -include_lib("kernel/include/file.hrl").
 
 -define(LOOP, 'proof_runtime@loop').
--define(LOOP_STEP, step_v12).
--define(LOOP_ABI, 12).
+-define(LOOP_STEP, step_v13).
+-define(LOOP_ABI, 13).
 -define(MAX_BEAM, (1024 * 1024)).
 -define(POLICY, {?MODULE, policy_artifacts}).
 -define(OWNER, {?MODULE, policy_owner}).
@@ -253,7 +253,7 @@ prepare(Path, Beam) ->
                         {ok, _} = Prepared -> Prepared;
                         {error, _} -> {error, <<"loop BEAM failed OTP validation (on_load is not allowed)">>}
                     end;
-                false -> {error, <<"loop BEAM does not export the required step_v12/3">>}
+                false -> {error, <<"loop BEAM does not export the required step_v13/3">>}
             end;
         _ -> {error, <<"expected BEAM code for proof_runtime/loop">>}
     end.

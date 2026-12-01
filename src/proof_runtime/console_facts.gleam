@@ -89,6 +89,8 @@ const attempt_sql = "
       'output_tokens',finished.output_tokens,
       'cached_input_tokens',m.cached_input_tokens,
       'cache_write_tokens',m.cache_write_tokens,'first_token_ms',m.first_token_ms),
+    'service_tier',json(CASE WHEN tier.requested IS NOT NULL THEN json_object(
+      'requested',tier.requested,'readback',tier.readback) END),
     'candidate',json(CASE WHEN c.digest IS NOT NULL THEN json_object(
       'scope',c.scope,'digest',c.digest,'freeze_attempt',c.attempt) END)
   ) FROM attempts AS t JOIN agents AS a ON a.id=t.agent
@@ -97,6 +99,7 @@ const attempt_sql = "
   LEFT JOIN events AS finished
     ON finished.attempt=t.id AND finished.attempt>0 AND finished.kind='finished'
   LEFT JOIN model_metrics AS m ON m.attempt=t.id
+  LEFT JOIN model_service_tiers AS tier ON tier.attempt=t.id
   LEFT JOIN events AS delivery
     ON t.lane='verify' AND delivery.seq=finished.seq-1
     AND delivery.scope=a.scope AND delivery.agent=a.id AND delivery.kind='message'

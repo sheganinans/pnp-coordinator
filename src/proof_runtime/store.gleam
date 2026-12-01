@@ -105,6 +105,9 @@ CREATE INDEX IF NOT EXISTS attempt_events ON events(attempt,kind) WHERE attempt>
 CREATE TABLE IF NOT EXISTS model_metrics(
   attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
   cached_input_tokens INTEGER, cache_write_tokens INTEGER, first_token_ms INTEGER);
+CREATE TABLE IF NOT EXISTS model_service_tiers(
+  attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
+  requested TEXT NOT NULL, readback TEXT);
 CREATE TABLE IF NOT EXISTS candidates(
   scope TEXT NOT NULL REFERENCES scopes(id), digest TEXT NOT NULL, filename TEXT NOT NULL,
   attempt INTEGER NOT NULL REFERENCES attempts(id), state TEXT NOT NULL,
@@ -965,6 +968,11 @@ pub type Transition {
   Verdict(digest: String, verdict: String, body: String)
 }
 
+/// A request and the server's raw terminal echo, not billing attribution.
+pub type ServiceTier {
+  ServiceTier(requested: String, readback: Option(String))
+}
+
 pub type Metrics {
   Metrics(
     run_ms: Int,
@@ -974,6 +982,7 @@ pub type Metrics {
     cached_input_tokens: Int,
     cache_write_tokens: Int,
     first_token_ms: Int,
+    service_tier: Option(ServiceTier),
   )
 }
 
@@ -1121,6 +1130,22 @@ pub fn complete(
           ],
         )
       False -> Nil
+    }
+    case metrics.service_tier {
+      Some(ServiceTier(requested, readback)) ->
+        execute(
+          db,
+          "INSERT INTO model_service_tiers(attempt,requested,readback) VALUES(?,?,?)",
+          [
+            sqlight.int(claim.id),
+            sqlight.text(requested),
+            case readback {
+              Some(value) -> sqlight.text(value)
+              None -> sqlight.null()
+            },
+          ],
+        )
+      None -> Nil
     }
     Ok(Nil)
   })
@@ -1637,10 +1662,13 @@ pub fn trace(db: Db, scope: String, after: Int) -> String {
         'seq',seq,'agent',agent,'at',at,'kind',kind,'detail',detail,'attempt',attempt,
         'queue_ms',queue_ms,'run_ms',run_ms,'peak_kib',peak_kib,
         'input_tokens',input_tokens,'output_tokens',output_tokens,
-        'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'first_token_ms',first_token_ms
+        'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'first_token_ms',first_token_ms,
+        'requested_tier',requested,'tier_readback',readback
       )) FROM (
-        SELECT e.*,m.cached_input_tokens,m.cache_write_tokens,m.first_token_ms
-        FROM events AS e LEFT JOIN model_metrics AS m ON e.kind='finished' AND m.attempt=e.attempt
+        SELECT e.*,m.cached_input_tokens,m.cache_write_tokens,m.first_token_ms,t.requested,t.readback
+        FROM events AS e
+        LEFT JOIN model_metrics AS m ON e.kind='finished' AND m.attempt=e.attempt
+        LEFT JOIN model_service_tiers AS t ON e.kind='finished' AND t.attempt=e.attempt
         WHERE e.scope=? AND e.seq>? ORDER BY e.seq LIMIT 100
       )",
       [sqlight.text(scope), sqlight.int(after)],

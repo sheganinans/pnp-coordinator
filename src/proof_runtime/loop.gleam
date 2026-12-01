@@ -1,4 +1,4 @@
-//// Replaceable coordinator and tool catalog. Only step_v12 crosses the live ABI.
+//// Replaceable coordinator and tool catalog. Only step_v13 crosses the live ABI.
 
 import gleam/dict
 import gleam/dynamic.{type Dynamic}
@@ -90,7 +90,7 @@ fn pack_usage(schema: String, usage: Usage) -> Dynamic
 
 fn initial_usage(db: store.Db, config: runtime.Config) -> Usage {
   let account = case config.provider, store.provider_route(db) {
-    Some(provider.CodexBridge(_, _, accounts, _)), Some(id) ->
+    Some(provider.Codex(_, _, accounts, _)), Some(id) ->
       case list.contains(accounts, id) {
         True -> Some(id)
         False -> None
@@ -220,7 +220,7 @@ fn control(state: State, command: Control) -> #(State, String) {
     PeerProfile(name, profile) -> {
       let reply = {
         use _ <- result.try(case profile, state.config.provider {
-          None, _ | Some(_), Some(provider.CodexBridge(..)) -> Ok(Nil)
+          None, _ | Some(_), Some(provider.Codex(..)) -> Ok(Nil)
           _, _ -> Error("peer profile overrides require the Codex provider")
         })
         use id <- result.try(named_peer_id(db, persistent_prefix <> name))
@@ -278,7 +278,7 @@ fn window_is_eligible(
 
 fn eligible_accounts(state: State) -> List(Int) {
   case state.config.provider {
-    Some(provider.CodexBridge(_, _, accounts, _)) ->
+    Some(provider.Codex(_, _, accounts, _)) ->
       list.filter(accounts, fn(id) { account_is_eligible(state, id) })
     _ -> []
   }
@@ -342,7 +342,7 @@ fn reset_json(row: provider.Usage) -> json.Json {
 fn select_provider(state: State, id: Int) -> #(State, String) {
   let usage = state.usage
   case state.config.provider, usage.account {
-    Some(provider.CodexBridge(_, _, accounts, _)), Some(current) ->
+    Some(provider.Codex(_, _, accounts, _)), Some(current) ->
       case
         list.contains(accounts, id)
         && account_is_eligible(state, current)
@@ -370,7 +370,7 @@ fn select_provider(state: State, id: Int) -> #(State, String) {
 
 fn refresh_usage(state: State) -> State {
   case state.config.provider, runtime.background_running(state.host, "usage") {
-    Some(provider.CodexBridge(..)), False -> {
+    Some(provider.Codex(..)), False -> {
       let #(host, started) = runtime.start_usage(runtime.cancel_alarm(state.host, "usage"))
       let state = State(..state, host: host)
       case started {
@@ -394,7 +394,7 @@ fn settle_usage(
   }
   let eligible = window_is_eligible(state.db, checked_at, windows, _)
   let account = case state.config.provider, usage.account, usage.requested {
-    Some(provider.CodexBridge(_, _, [first, ..], _)), None, None ->
+    Some(provider.Codex(_, _, [first, ..], _)), None, None ->
       case eligible(first) {
         True -> Some(first)
         False -> None
@@ -413,7 +413,7 @@ fn settle_usage(
   }
   let now = os.millis()
   let delay = case state.config.provider {
-    Some(provider.CodexBridge(_, _, accounts, _)) ->
+    Some(provider.Codex(_, _, accounts, _)) ->
       list.fold(accounts, usage_interval_ms, fn(delay, id) {
         let until = store.provider_hold(state.db, id) - now
         case until > 0 {
@@ -444,7 +444,7 @@ fn observe_limit(state: State, observed: EffectResult) -> State {
 }
 
 @internal
-pub fn step_v12(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
+pub fn step_v13(host: Turn, event: Event, memory: Dynamic) -> #(Turn, Dynamic) {
   let db = runtime.database(host)
   let config = runtime.config(host)
   let state = case stored_usage(memory, memory_schema), event {
@@ -576,7 +576,7 @@ fn launch(
 
 fn next_claim(state: State, lane: String, eligible: List(Int)) {
   case lane, state.config.provider {
-    "model", Some(provider.CodexBridge(..)) ->
+    "model", Some(provider.Codex(..)) ->
       case eligible {
         [] -> Error("no eligible model account")
         _ -> store.next_model(state.db, state.usage.account, eligible)
@@ -615,7 +615,7 @@ fn plan(state: State, claim: store.Claim) -> Plan {
 
 fn check_model_support(state: State, plan: Plan) -> Plan {
   case plan, state.config.provider {
-    _, Some(provider.CodexBridge(..)) -> plan
+    _, Some(provider.Codex(..)) -> plan
     Local(store.Delegate(_, Some(_))), _ | ResearchStart(_, Some(_)), _ ->
       Local(store.Reply("GPT profile overrides require the Codex provider"))
     _, _ -> plan
@@ -668,9 +668,15 @@ fn queue_manual(db: store.Db, agent: store.Agent, step: Dynamic) {
 @external(erlang, "json", "encode")
 fn encode_step(step: Dynamic) -> StringTree
 
+@external(erlang, "proof_provider_ffi", "strict_json")
+fn strict_action_json(body: String) -> Result(Dynamic, Nil)
+
 fn parse_tool(a: store.Agent, body: String) -> Result(Plan, String) {
   case string.byte_size(body) <= 65_536 {
-    True -> json.parse(body, tool(a)) |> tool_result
+    True ->
+      strict_action_json(body)
+      |> result.try(fn(step) { decode.run(step, tool(a)) |> result.replace_error(Nil) })
+      |> tool_result
     False -> Error("action exceeds 64 KiB")
   }
 }
@@ -1047,7 +1053,7 @@ fn finish_local(state: State, claim: store.Claim, reply: Result(String, String))
   complete_local(state, claim, store.Reply(body))
 }
 
-const local_metrics = store.Metrics(0, -1, -1, -1, -1, -1, -1)
+const local_metrics = store.Metrics(0, -1, -1, -1, -1, -1, -1, None)
 
 fn complete_local(state: State, claim: store.Claim, transition: store.Transition) {
   let _ = store.complete(state.db, claim, transition, local_metrics)
@@ -1291,7 +1297,7 @@ fn spawn_route_action() -> decode.Decoder(RouteAction) {
 
 fn valid_tasks(state: State, tasks: List(TimerTask)) -> Bool {
   let codex = case state.config.provider {
-    Some(provider.CodexBridge(..)) -> True
+    Some(provider.Codex(..)) -> True
     _ -> False
   }
   list.length(tasks) >= 1 && list.length(tasks) <= 8
@@ -2260,8 +2266,8 @@ fn snapshot(state: State) -> String {
 fn dispatch_reason(state: State) -> String {
   case state.config.provider, eligible_accounts(state), state.usage.checked_at {
     None, _, _ -> "manual_only"
-    Some(provider.CodexBridge(..)), [], None -> "waiting_for_confirmed_usage"
-    Some(provider.CodexBridge(..)), [], Some(_) -> "no_eligible_account"
+    Some(provider.Codex(..)), [], None -> "waiting_for_confirmed_usage"
+    Some(provider.Codex(..)), [], Some(_) -> "no_eligible_account"
     _, _, _ -> "enabled"
   }
 }
