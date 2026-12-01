@@ -20,6 +20,7 @@ import proof_runtime/github
 import proof_runtime/github_journal
 import proof_runtime/github_ops
 import proof_runtime/handoff
+import proof_runtime/intake_wire
 import proof_runtime/journal
 import proof_runtime/mail_journal
 import proof_runtime/os
@@ -425,6 +426,17 @@ fn handle_message(state: State, message: Message, reload_scope: Option(String)) 
         }
       }
     }
+    Request(request, reply) if request.command == "intake_stop_disposition" -> {
+      let outcome = {
+        use _ <- result.try(routed_request(host.generation, request))
+        stop_disposition(host, request.payload)
+      }
+      process.send(reply, case outcome {
+        Ok(receipt) -> protocol.ok(receipt)
+        Error(reason) -> protocol.error(reason)
+      })
+      state
+    }
     Request(request, reply) if request.command == "register_proof_inputs" -> {
       let outcome = register_proof_inputs(host.db, request.payload)
       process.send(reply, case outcome {
@@ -661,7 +673,7 @@ fn routed_request(
 ) -> Result(#(protocol.Request, Option(Admission)), String) {
   case request.command {
     "start" | "trace" | "resolve" | "checked_candidate" | "grant_status"
-    | "intake_progress" | "intake_halt" | "intake_ready" -> {
+    | "intake_progress" | "intake_halt" | "intake_ready" | "intake_stop_disposition" -> {
       use route <- result.try(
         decode.run(request.payload, route_decoder())
         |> result.replace_error("invalid generation routing fields"),
@@ -678,7 +690,8 @@ fn routed_request(
           case request.command, fingerprint, body {
             "start", Some(fingerprint), Some(body) ->
               routed_admission(expected, fingerprint, body)
-            "intake_progress", Some(_), None | "intake_halt", Some(_), None ->
+            "intake_progress", Some(_), None | "intake_halt", Some(_), None
+            | "intake_stop_disposition", Some(_), None ->
               Ok(#(request, None))
             "trace", None, None | "resolve", None, None
             | "checked_candidate", None, None | "grant_status", None, None
@@ -726,7 +739,11 @@ fn init_admission_receipts(db: store.Db) -> Result(Nil, String) {
        grant_id TEXT PRIMARY KEY NOT NULL REFERENCES scopes(id),
        fingerprint TEXT NOT NULL CHECK(length(fingerprint)=64),
        response TEXT NOT NULL CHECK(length(CAST(response AS BLOB)) BETWEEN 1 AND 256)
-     )",
+     );
+     CREATE TABLE IF NOT EXISTS intake_stop_dispositions(
+       scope TEXT PRIMARY KEY NOT NULL REFERENCES admission_receipts(grant_id),
+       operation_sha256 TEXT NOT NULL CHECK(length(operation_sha256)=64)
+     ) STRICT",
     db,
   )
   |> result.replace_error("cannot initialize managed admission receipts")
@@ -1001,6 +1018,128 @@ fn halt_intake(host: Host, payload: Dynamic) -> Result(Host, String) {
     }
     _, _, _ -> Error("halt requires the exact fenced managed admission")
   }
+}
+
+// Local worker fence only. A desk owner still has to prove the original
+// take, current STOP, and the absence of publication/desk debt under its lock.
+fn stop_disposition(host: Host, payload: Dynamic) -> Result(json.Json, String) {
+  use #(scope, phase, fenced, response) <- result.try(intake_binding(host, payload))
+  use identity <- result.try(case host.generation {
+    Some(identity) -> Ok(identity)
+    None -> Error("stopped disposition requires a managed generation")
+  })
+  use lead <- result.try(case response {
+    Some(raw) -> case json.parse(raw, success_id()) {
+      Ok(Some(lead)) if lead > 0 -> Ok(lead)
+      _ -> Error("stopped disposition requires the committed admission lead")
+    }
+    None -> Error("stopped disposition requires a committed admission")
+  })
+  let fields = {
+    use admission <- decode.field("admission_sha256", decode.string)
+    use pin <- decode.field("proof_pin", decode.string)
+    use owner <- decode.field("owner_config_sha256", decode.string)
+    use attempt <- decode.field("take_attempt", decode.int)
+    use receipt <- decode.field("take_sha256", decode.string)
+    use lease <- decode.field("lease", decode.string)
+    use gap <- decode.field("gap", decode.string)
+    use reason <- decode.field("reason", decode.string)
+    decode.success(#(admission, pin, owner, attempt, receipt, lease, gap, reason))
+  }
+  use #(admission, pin, owner, attempt, receipt, lease, gap, reason) <-
+    result.try(decode.run(payload, fields)
+      |> result.replace_error("expected exact native stopped-disposition evidence"))
+  use _ <- result.try(case proof_inputs.accepted_pin(pin)
+    && generation.valid_fingerprint(owner) && generation.valid_fingerprint(receipt)
+    && attempt > 0 && attempt <= 9_223_372_036_854_775_807
+    && intake_wire.valid_lease(lease) && scope == "lease-" <> os.sha256(lease)
+    && intake_wire.valid_gap(gap) && store.valid_ordinary_finish(reason) {
+    True -> Ok(Nil)
+    False -> Error("invalid native stopped-disposition binding or desk reason")
+  })
+  use _ <- result.try(require_stop_owner(identity, owner))
+  let operation = handoff.stop_disposition_operation(
+    identity.router_identity, identity.name, identity.identity, scope, admission,
+    pin, owner, attempt, receipt, lease, gap, reason,
+  )
+  use _ <- result.try(record_stop_disposition(host, scope, lead, phase, fenced, pin, operation))
+  Ok(intake_state("stopped", [
+    #("scope", json.string(scope)),
+    #("operation_sha256", json.string(operation)),
+  ]))
+}
+
+fn require_stop_owner(identity: generation.Identity, owner: String) {
+  let marker = {
+    use kind <- decode.field("kind", decode.string)
+    use registry <- decode.field("registry", decode.string)
+    use config <- decode.field("config_sha256", decode.string)
+    decode.success(#(kind, registry, config))
+  }
+  use raw <- result.try(read_stop_owner(identity.router <> "/.ordinary-slot-owner", 4096))
+  case json.parse(raw, marker) {
+    Ok(#("native-desk-owner-v1", registry, config))
+      if registry == identity.router_identity && config == owner -> Ok(Nil)
+    _ -> Error("stopped disposition requires the exact native desk owner binding")
+  }
+}
+
+@external(erlang, "proof_os_ffi", "read_private")
+fn read_stop_owner(path: String, limit: Int) -> Result(String, String)
+
+fn record_stop_disposition(host: Host, scope, lead, phase, fenced, pin, operation) {
+  let db = host.db
+  let key = sqlight.text(scope)
+  journal.transaction(db, fn() {
+    use saved <- result.try(journal.query(
+      "SELECT operation_sha256 FROM intake_stop_dispositions WHERE scope=?",
+      db, [key], decode.field(0, decode.string, decode.success),
+    ) |> result.replace_error("cannot read stopped disposition"))
+    case saved {
+      [same] if same == operation && phase == "resolved" -> Ok(Nil)
+      [] if phase == "open" && !fenced && host.paused == None -> {
+        let active = dict.fold(host.active, False, fn(active, _, job) {
+          active || job.claim.agent.scope == scope
+        })
+        case active {
+          True -> Error("stopped disposition requires no live worker jobs")
+          False -> {
+            // No cancellation on this path. The same durable transition
+            // excludes new work and proves that no candidate or ambiguity
+            // was erased to make the scope eligible.
+            use stopped <- result.try(journal.query(
+              "UPDATE scopes SET phase='resolved'
+               WHERE id=?1 AND kind='grant' AND phase='open'
+               AND EXISTS(SELECT 1 FROM scope_inputs AS binding
+                 JOIN proof_inputs USING(pin) WHERE binding.scope=?1 AND binding.pin=?2)
+               AND EXISTS(SELECT 1 FROM agents WHERE scope=?1 AND id=?3 AND role='lead' AND parent=0)
+               AND NOT EXISTS(SELECT 1 FROM agents WHERE scope=?1 AND phase NOT IN ('done','failed'))
+               AND NOT EXISTS(SELECT 1 FROM attempts JOIN agents ON agents.id=attempts.agent
+                 WHERE agents.scope=?1 AND (attempts.phase<>'finished' OR attempts.ended IS NULL))
+               AND NOT EXISTS(SELECT 1 FROM candidates WHERE scope=?1)
+               RETURNING 1",
+              db, [key, sqlight.text(pin), sqlight.int(lead)],
+              decode.field(0, decode.int, decode.success),
+            ) |> result.replace_error("cannot validate and fence stopped scope"))
+            case stopped {
+              [1] -> {
+                use inserted <- result.try(journal.query(
+                  "INSERT INTO intake_stop_dispositions(scope,operation_sha256) VALUES (?,?) RETURNING 1",
+                  db, [key, sqlight.text(operation)], decode.field(0, decode.int, decode.success),
+                ) |> result.replace_error("cannot commit stopped disposition"))
+                case inserted {
+                  [1] -> Ok(Nil)
+                  _ -> Error("cannot commit stopped disposition")
+                }
+              }
+              _ -> Error("stopped disposition requires the exact pin, terminal work, no candidate, and no uncertain attempt")
+            }
+          }
+        }
+      }
+      _ -> Error("scope is already resolved, fenced, paused, or bound to another stopped disposition")
+    }
+  })
 }
 
 fn intake_progress(host: Host, payload: Dynamic) -> Result(json.Json, String) {
