@@ -4,8 +4,8 @@ import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import proof_runtime/intake_journal.{
-  type Action, type Outcome, type Reply, Beat, Empty, Ended, Release, Renewed,
-  Take, Taken, Throttled, poll_ms,
+  type Action, type Attempt, type Outcome, type ProveLevel, type Reply, Beat,
+  Empty, Ended, Release, Renewed, Reply, Take, Taken, Throttled, level_name, poll_ms,
 }
 import proof_runtime/ordinary_desk.{
   type Grant, type Observation, type Origin, Loopback, Production,
@@ -37,6 +37,7 @@ fn request(
   action: String,
   first: String,
   second: String,
+  level: String,
 ) -> Result(#(Int, String, Option(Int)), String)
 
 @external(erlang, "proof_provider_ffi", "desk_json")
@@ -67,19 +68,20 @@ pub fn send(
   origin: Origin,
   handle: String,
   model: String,
-  action: Action,
+  attempt: Attempt,
 ) -> Result(#(Int, String, Option(Int)), String) {
   use _ <- result.try(require(valid_handle(handle)))
-  case action {
-    Take(False) -> take_exchange(origin, "take", handle, model)
-    Take(True) -> take_exchange(origin, "take-another", handle, model)
-    Beat(lease) -> exchange(origin, "beat", lease, "")
-    Release(lease, reason) -> exchange(origin, "release", lease, reason)
+  case attempt.action, attempt.level {
+    Take(False), Some(level) -> take_exchange(origin, "take", handle, model, level)
+    Take(True), Some(level) -> take_exchange(origin, "take-another", handle, model, level)
+    Beat(lease), None -> exchange(origin, "beat", lease, "", "")
+    Release(lease, reason), None -> exchange(origin, "release", lease, reason, "")
+    _, _ -> Error(unconfirmed)
   }
 }
 
-fn take_exchange(origin, action, handle, model) {
-  use #(status, body, header) <- result.try(exchange(origin, action, handle, model))
+fn take_exchange(origin, action, handle, model, level) {
+  use #(status, body, header) <- result.try(exchange(origin, action, handle, model, level_name(level)))
   Ok(#(status, body, take_retry_delay(handle, status, body, header)))
 }
 
@@ -126,30 +128,22 @@ fn ordinary_empty_hint(value) {
 
 pub fn observe(origin: Origin, handle: String, grant: Grant) -> Result(Observation, String) {
   use _ <- result.try(require(valid_handle(handle) && valid_gap(grant.id)))
-  use #(status, body, _) <- result.try(exchange(origin, "lease", grant.lease, ""))
+  use #(status, body, _) <- result.try(exchange(origin, "lease", grant.lease, "", ""))
   use _ <- result.try(require(status == 200))
   use observation <- result.try(ordinary_desk.decode_observation(body, grant.lease, grant.id, handle))
   use _ <- result.try(require(observation.terms == grant.terms))
   Ok(observation)
 }
 
-fn exchange(origin: Origin, action: String, first: String, second: String) {
+fn exchange(origin: Origin, action: String, first: String, second: String, level: String) {
   case origin {
-    Production -> request(production, False, action, first, second)
-    Loopback(url) -> request(url, True, action, first, second)
+    Production -> request(production, False, action, first, second, level)
+    Loopback(url) -> request(url, True, action, first, second, level)
   }
 }
 
-/// Take responses contain the full binding. Mutations must use the gap from
-/// the durable lease, not a value discovered in their own response.
-pub fn outcome(handle: String, action: Action, reply: Reply) -> Result(Outcome, String) {
-  use _ <- result.try(require(valid_handle(handle)))
-  case action {
-    Take(_) -> take_outcome(handle, reply)
-    Beat(_) | Release(_, _) -> Error(unconfirmed)
-  }
-}
-
+/// Mutations must use the gap from the durable lease, not a value
+/// discovered in their own response.
 pub fn outcome_with_gap(
   handle: String,
   action: Action,
@@ -175,14 +169,24 @@ pub fn outcome_with_gap(
   }
 }
 
-fn take_outcome(handle: String, reply: Reply) -> Result(Outcome, String) {
+/// A missing level is only for replay of a pre-selector reservation.
+pub fn take_outcome(handle: String, level: Option(ProveLevel), reply: Reply) -> Result(Outcome, String) {
+  use _ <- result.try(require(valid_handle(handle)))
   use value <- result.try(object(reply.body))
   case reply.status {
     200 -> {
       use gap <- result.try(parse(value, decode.at(["gap"], decode.optional(decode.dynamic))))
       case gap {
-        None -> empty_take(handle, value, reply, Empty)
-        Some(_) -> granted_take(handle, value, reply)
+        None -> {
+          // No special nearest-unit envelope is assumed. A selected take
+          // must still match the ordinary null-gap, unleased response shape.
+          use _ <- result.try(case level {
+            None -> Ok(Nil)
+            Some(_) -> ordinary_empty_hint(value) |> result.try(require)
+          })
+          empty_take(handle, value, reply, Empty)
+        }
+        Some(_) -> granted_take(handle, level, value, reply)
       }
     }
     429 -> empty_take(handle, value, reply, Throttled)
@@ -214,9 +218,89 @@ fn empty_binding(handle: String, value: Dynamic) -> Result(Nil, String) {
   require(valid)
 }
 
-fn granted_take(handle: String, value: Dynamic, reply: Reply) {
+/// Exact, independently digest-pinned local handoff from the bound desk owner.
+@internal
+pub fn ended_take_evidence(raw: String, config_sha256: String) -> Result(#(Int, String, String, Reply), String) {
+  use value <- result.try(object(raw))
+  use #(owner, attempt, captured, method, path, status, received, body) <- result.try(parse(value, {
+    use owner <- decode.field("owner_config_sha256", decode.string)
+    use attempt <- decode.field("attempt", decode.int)
+    use captured <- decode.field("captured_sha256", decode.string)
+    use method <- decode.field("method", decode.string)
+    use path <- decode.field("path", decode.string)
+    use status <- decode.field("status", decode.int)
+    use received <- decode.field("received_ms", decode.int)
+    use body <- decode.field("body", decode.string)
+    decode.success(#(owner, attempt, captured, method, path, status, received, body))
+  }))
+  use _ <- result.try(require(owner == config_sha256 && attempt > 0 && method == "GET" && status == 200))
+  Ok(#(attempt, captured, path, Reply(status, body, received, None)))
+}
+
+/// Offline-only settlement validator. A hard grant remains unsupported by
+/// ordinary intake; no outcome produced here can admit or mutate a lease.
+@internal
+pub fn ended_hard_take(handle: String, path: String, captured: Reply, terminal: Reply) -> Result(String, String) {
+  use _ <- result.try(require(valid_handle(handle) && captured.status == 200 && terminal.status == 200))
+  use value <- result.try(object(captured.body))
+  use grant <- result.try(ordinary_desk.decode_grant(captured.body))
+  use _ <- result.try(require(grant.terms.level == "hard" && path == "/desk/lease?id=" <> grant.lease))
+  use _ <- result.try(grant_binding(handle, value, grant))
+  use _ <- result.try(body_delay(value))
+  use captured_terms <- result.try(parse(value, decode.at(["lease", "terms"], decode.dynamic)))
+  use issued <- result.try(parse(captured_terms, decode.at(["issued_at"], decode.string)))
+  // A take receipt may omit a holder. The exact captured request belongs
+  // to the bound owner journal; any holder aliases it supplies must agree.
+  use binding <- result.try(parse(value, {
+    use outer <- decode.then(settlement_binding(handle, grant))
+    use gap <- decode.field("gap", settlement_binding(handle, grant))
+    use lease <- decode.field("lease", {
+      use inner <- decode.then(settlement_binding(handle, grant))
+      use terms <- decode.field("terms", settlement_binding(handle, grant))
+      use gap_alias <- decode.optional_field("gap", True, decode.one_of(
+        decode.map(decode.string, fn(id) { id == grant.id }),
+        [settlement_binding(handle, grant)],
+      ))
+      decode.success(inner && terms && gap_alias)
+    })
+    decode.success(outer && gap && lease)
+  }))
+  use _ <- result.try(require(binding))
+  use observed <- result.try(ordinary_desk.decode_observation(terminal.body, grant.lease, grant.id, handle))
+  use readback <- result.try(object(terminal.body))
+  use valid <- result.try(parse(readback, {
+    use binding <- decode.then(settlement_binding(handle, grant))
+    use shard <- decode.then(unsharded())
+    use terms <- decode.field("terms", decode.dynamic)
+    use issued_at <- decode.field("issued_at", decode.string)
+    decode.success(binding && shard && terms == captured_terms && issued_at == issued)
+  }))
+  use _ <- result.try(require(!observed.live && observed.terms == grant.terms && valid))
+  Ok(grant.lease)
+}
+
+fn settlement_binding(handle: String, grant: Grant) -> Decoder(Bool) {
+  use lease <- decode.then(exact_field("lease_id", grant.lease))
+  use gap <- decode.then(exact_field("gap_id", grant.id))
+  use owner <- decode.then(owner_fields(handle))
+  use unknown_holder <- decode.then(empty_field("holder"))
+  use kind <- decode.then(exact_field("kind", "prove"))
+  use level <- decode.then(exact_field("level", "hard"))
+  decode.success(lease && gap && owner && unknown_holder && kind && level)
+}
+
+fn granted_take(handle: String, level: Option(ProveLevel), value: Dynamic, reply: Reply) {
   use grant <- result.try(ordinary_desk.decode_grant(reply.body))
-  use _ <- result.try(require(grant.terms.level == "warmup" || grant.terms.level == "solid"))
+  use _ <- result.try(require(case level {
+    Some(expected) -> grant.terms.level == level_name(expected)
+    None -> grant.terms.level == "warmup" || grant.terms.level == "solid"
+  }))
+  use _ <- result.try(grant_binding(handle, value, grant))
+  use _ <- result.try(body_delay(value))
+  Ok(Taken(grant.lease, grant.id, reply.body, grant.terms.issued_at, grant.expires_at))
+}
+
+fn grant_binding(handle: String, value: Dynamic, grant: Grant) -> Result(Nil, String) {
   use valid <- result.try(parse(value, {
     use flag <- decode.then(grant_flag(True))
     use owner <- decode.then(owner_fields(handle))
@@ -232,9 +316,7 @@ fn granted_take(handle: String, value: Dynamic, reply: Reply) {
     })
     decode.success(flag && owner && shard && lease_id && gap_id && gap && lease)
   }))
-  use _ <- result.try(require(valid))
-  use _ <- result.try(body_delay(value))
-  Ok(Taken(grant.lease, grant.id, reply.body, grant.terms.issued_at, grant.expires_at))
+  require(valid)
 }
 
 fn body_delay(value: Dynamic) -> Result(Int, String) {

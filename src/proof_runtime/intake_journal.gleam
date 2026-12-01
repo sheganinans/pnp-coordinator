@@ -7,6 +7,7 @@ import gleam/json
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import proof_runtime/journal
+import proof_runtime/os
 import sqlight
 
 pub type Action {
@@ -15,12 +16,32 @@ pub type Action {
   Release(lease: String, reason: String)
 }
 
+pub type ProveLevel {
+  Solid
+  Warmup
+}
+
+pub fn level_name(level: ProveLevel) -> String {
+  case level {
+    Solid -> "solid"
+    Warmup -> "warmup"
+  }
+}
+
+fn decode_level(level) {
+  case level {
+    "solid" -> Ok(Solid)
+    "warmup" -> Ok(Warmup)
+    _ -> Error(Nil)
+  }
+}
+
 pub type Reply {
   Reply(status: Int, body: String, received: Int, retry_after_ms: Option(Int))
 }
 
 pub type Attempt {
-  Attempt(id: Int, action: Action, sent: Int, reply: Option(Reply))
+  Attempt(id: Int, action: Action, sent: Int, reply: Option(Reply), level: Option(ProveLevel))
 }
 
 pub type Outcome {
@@ -110,6 +131,9 @@ const lease_source =
 const attempt_columns =
   "id,kind,lease,another,reason,sent,reply_status,reply_body,received,retry_ms"
 
+const attempt_source =
+  " FROM intake_attempts LEFT JOIN intake_take_levels ON attempt_id=id "
+
 const missing_lease = "intake lease is not in the journal"
 const missing_attempt = "intake attempt is not in the journal"
 const unavailable = "intake journal unavailable"
@@ -173,7 +197,7 @@ pub fn init(db: sqlight.Connection, initial_floor: Int) -> Result(Nil, String) {
       [],
       row_int(),
     ))
-    case tables {
+    use _ <- result.try(case tables {
       [0] -> {
         use _ <- result.try(journal.exec(schema, db) |> result.replace_error(unavailable))
         update(
@@ -185,8 +209,30 @@ pub fn init(db: sqlight.Connection, initial_floor: Int) -> Result(Nil, String) {
       }
       [6] -> validate(db)
       _ -> Error("incomplete intake journal schema")
-    }
+    })
+    init_take_levels(db)
   })
+}
+
+/// Additive startup step under the exclusive owner lock. Existing takes
+/// intentionally have no selector binding; never backfill their history.
+@internal
+pub fn init_take_levels(db: sqlight.Connection) -> Result(Nil, String) {
+  use _ <- result.try(journal.exec(
+    "CREATE TABLE IF NOT EXISTS intake_take_levels (
+       attempt_id INTEGER PRIMARY KEY REFERENCES intake_attempts(id),
+       level TEXT NOT NULL CHECK(level IN ('solid','warmup'))
+     ) STRICT",
+    db,
+  )
+  |> result.replace_error(unavailable))
+  query(
+    db,
+    "SELECT " <> attempt_columns <> ",level" <> attempt_source <> "LIMIT 0",
+    [],
+    attempt_decoder(),
+  )
+  |> result.map(fn(_) { Nil })
 }
 
 pub fn validate(db: sqlight.Connection) -> Result(Nil, String) {
@@ -198,7 +244,7 @@ pub fn validate(db: sqlight.Connection) -> Result(Nil, String) {
   ))
   use _ <- result.try(query(
     db,
-    "SELECT " <> attempt_columns <> ",outcome,recovered FROM intake_attempts LIMIT 0",
+    "SELECT " <> attempt_columns <> ",NULL,outcome,recovered FROM intake_attempts LIMIT 0",
     [],
     attempt_decoder(),
   ))
@@ -371,38 +417,48 @@ fn attempt_decoder() {
   use body <- decode.field(7, decode.optional(decode.string))
   use received <- decode.field(8, decode.optional(decode.int))
   use retry <- decode.field(9, decode.optional(decode.int))
+  use selected <- decode.field(10, decode.optional(decode.string))
   let action = case kind, lease, another, reason {
     "take", None, Some(another), None -> Ok(Take(another))
     "beat", Some(lease), None, None -> Ok(Beat(lease))
     "release", Some(lease), None, Some(reason) -> Ok(Release(lease, reason))
     _, _, _, _ -> Error(Nil)
   }
-  case action, status, body, received, retry {
-    Ok(action), None, None, None, None -> decode.success(Attempt(id, action, sent, None))
-    Ok(action), Some(status), Some(body), Some(received), retry ->
-      decode.success(Attempt(id, action, sent, Some(Reply(status, body, received, retry))))
-    _, _, _, _, _ -> decode.failure(Attempt(id, Take(False), sent, None), "intake attempt")
+  let level = case selected, action {
+    None, _ -> Ok(None)
+    Some(text), Ok(Take(_)) -> result.map(decode_level(text), Some)
+    Some(_), _ -> Error(Nil)
+  }
+  case action, status, body, received, retry, level {
+    Ok(action), None, None, None, None, Ok(level) ->
+      decode.success(Attempt(id, action, sent, None, level))
+    Ok(action), Some(status), Some(body), Some(received), retry, Ok(level) ->
+      decode.success(Attempt(id, action, sent, Some(Reply(status, body, received, retry)), level))
+    _, _, _, _, _, _ ->
+      decode.failure(Attempt(id, Take(False), sent, None, None), "intake attempt")
   }
 }
 
 pub fn pending(db: sqlight.Connection) -> Result(List(Attempt), String) {
   query(
     db,
-    "SELECT " <> attempt_columns <> " FROM intake_attempts WHERE outcome IS NULL ORDER BY id",
+    "SELECT " <> attempt_columns <> ",level" <> attempt_source <> "WHERE outcome IS NULL ORDER BY id",
     [],
     attempt_decoder(),
   )
 }
 
+// Point lookups use only the base journal: local settlement and repacing
+// can run before the selector table is installed. Replay uses pending.
 fn read_attempt(db, id) {
   let row = {
     use attempt <- decode.then(attempt_decoder())
-    use outcome <- decode.field(10, decode.optional(decode.string))
+    use outcome <- decode.field(11, decode.optional(decode.string))
     decode.success(#(attempt, outcome))
   }
   use rows <- result.try(query(
     db,
-    "SELECT " <> attempt_columns <> ",outcome FROM intake_attempts WHERE id=?",
+    "SELECT " <> attempt_columns <> ",NULL,outcome FROM intake_attempts WHERE id=?",
     [sqlight.int(id)],
     row,
   ))
@@ -566,6 +622,22 @@ pub fn repace_empty(db: sqlight.Connection, id: Int) -> Result(Nil, String) {
   )
 }
 
+fn reserve_take_level(db, id) {
+  // Alternate reservations, not outcomes. Beats/releases and pre-selector
+  // takes have no rows here and cannot affect the next level.
+  use rows <- result.try(query(
+    db,
+    "INSERT INTO intake_take_levels(attempt_id,level)
+     VALUES(?,COALESCE((SELECT CASE level WHEN 'solid' THEN 'warmup' ELSE 'solid' END
+                       FROM intake_take_levels ORDER BY attempt_id DESC LIMIT 1),'solid'))
+     RETURNING level",
+    [sqlight.int(id)],
+    row_text(),
+  ))
+  use text <- result.try(single(rows, unavailable))
+  decode_level(text) |> result.replace_error(unavailable)
+}
+
 pub fn reserve(db: sqlight.Connection, action: Action, now: Int) -> Result(Attempt, String) {
   use _ <- result.try(require(stamp(now), "invalid intake clock"))
   journal.transaction(db, fn() {
@@ -588,8 +660,12 @@ pub fn reserve(db: sqlight.Connection, action: Action, now: Int) -> Result(Attem
       ],
       unauthorized,
     ))
+    use level <- result.try(case action {
+      Take(_) -> result.map(reserve_take_level(db, id), Some)
+      _ -> Ok(None)
+    })
     use _ <- result.try(advance_turn(db, now))
-    Ok(Attempt(id, action, now, None))
+    Ok(Attempt(id, action, now, None, level))
   })
 }
 
@@ -640,6 +716,81 @@ fn outcome_key(outcome) {
     Ended -> [json.string("ended")]
   }
   json.to_string(json.array(fields, fn(field) { field }))
+}
+
+/// Close one captured take charge without changing receipt bytes or pacing.
+/// Evidence lives in the distinct outcome; old owners see a settled attempt
+/// without a lease, so there is no schema migration or second write to recover.
+@internal
+pub fn settle_ended_take(
+  db: sqlight.Connection,
+  id: Int,
+  captured_digest: String,
+  owner_config_digest: String,
+  evidence_digest: String,
+  terminal: Reply,
+  verify: fn(Reply, Reply) -> Result(String, String),
+) -> Result(Nil, String) {
+  journal.transaction(db, fn() {
+    use #(attempt, stored) <- result.try(read_attempt(db, id))
+    use captured <- result.try(case attempt.action, attempt.reply {
+      Take(_), Some(Reply(status: 200, ..) as captured) -> Ok(captured)
+      _, _ -> Error("settlement requires a captured HTTP 200 take")
+    })
+    use _ <- result.try(require(
+      os.sha256(captured.body) == captured_digest,
+      "captured take bytes differ from the bound digest",
+    ))
+    use _ <- result.try(require(
+      captured.received >= attempt.sent && stamp(terminal.received)
+      && terminal.received > captured.received && terminal.status == 200
+      && terminal.retry_after_ms == None,
+      "settlement requires a later HTTP 200 desk readback",
+    ))
+    use lease <- result.try(verify(captured, terminal))
+    let key = json.to_string(json.array([
+      json.string("ended-grant-never-admitted"),
+      json.string(lease),
+      json.string(captured_digest),
+      json.string(owner_config_digest),
+      json.string(evidence_digest),
+      json.int(terminal.status),
+      json.int(terminal.received),
+      json.string(os.sha256(terminal.body)),
+      json.string(terminal.body),
+    ], fn(field) { field }))
+    case stored {
+      Some(stored) -> require(stored == key, "intake attempt already has a different outcome or evidence")
+      // JSON atoms catch escaped/repeated aliases in other captures. If an
+      // unresolved 200 is malformed, it cannot rule out the same lease.
+      None -> update(
+        db,
+        "UPDATE intake_attempts SET outcome=?
+         WHERE id=? AND outcome IS NULL
+           AND NOT EXISTS (SELECT 1 FROM intake_leases WHERE lease=? OR take_attempt=intake_attempts.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM intake_attempts AS other
+             WHERE other.id<>intake_attempts.id AND (
+               other.lease=? OR (
+                 other.kind='take' AND (
+                   EXISTS (SELECT 1 FROM json_tree(
+                     CASE WHEN json_valid(other.reply_body) THEN other.reply_body END
+                   ) WHERE atom=?)
+                   OR instr(other.reply_body,?)>0
+                   OR (other.outcome IS NULL AND other.reply_status=200 AND NOT json_valid(other.reply_body))
+                 )
+               )
+             )
+           )
+         RETURNING 1",
+        [
+          sqlight.text(key), sqlight.int(id), sqlight.text(lease), sqlight.text(lease),
+          sqlight.text(lease), sqlight.text(lease),
+        ],
+        "another recorded lease association or ambiguous captured take blocks settlement",
+      )
+    }
+  })
 }
 
 pub fn apply(db: sqlight.Connection, id: Int, outcome: Outcome) -> Result(Nil, String) {

@@ -1,5 +1,7 @@
 import gleam/option.{None, Some}
-import proof_runtime/intake_journal.{Beat, Empty, Ended, Release, Renewed, Reply, Take, Taken, Throttled}
+import proof_runtime/intake_journal.{
+  Beat, Empty, Ended, Release, Renewed, Reply, Solid, Taken, Throttled, Warmup,
+}
 import proof_runtime/intake_wire
 import proof_runtime/ordinary_desk.{Loopback, Production}
 
@@ -19,7 +21,7 @@ fn grant(gap_fields, lease_fields, kind, level, prefix) {
 }
 
 fn take(body) {
-  intake_wire.outcome("owner", Take(False), Reply(200, body, 10_000, None))
+  intake_wire.take_outcome("owner", None, Reply(200, body, 10_000, None))
 }
 
 pub fn only_fixed_production_or_https_loopback_is_admitted_test() {
@@ -46,10 +48,34 @@ pub fn take_requires_an_ordinary_exact_grant_and_retains_raw_bytes_test() {
   let assert Error(_) = take(grant("", "\"id\":\"wrong\",", "prove", "solid", ""))
 }
 
+pub fn selected_take_accepts_only_its_bound_prove_level_test() {
+  let solid = Reply(200, grant("", "", "prove", "solid", ""), 10_000, None)
+  let warmup = Reply(200, grant("", "", "prove", "warmup", ""), 10_000, None)
+  let contradictory = grant("\"level\":\"solid\",", "", "prove", "warmup", "")
+  let outcome = fn(level, reply) { intake_wire.take_outcome("owner", level, reply) }
+  let assert Ok(Taken(..)) = outcome(Some(Solid), solid)
+  let assert Ok(Taken(..)) = outcome(Some(Warmup), warmup)
+  let assert Error(_) = outcome(Some(Warmup), solid)
+  let assert Error(_) = outcome(Some(Solid), warmup)
+  let assert Error(_) = outcome(Some(Warmup), Reply(200, contradictory, 10_000, None))
+}
+
+pub fn selected_take_accepts_null_gap_metadata_but_not_an_unproven_no_lease_shape_test() {
+  let outcome = intake_wire.take_outcome("owner", Some(Solid), _)
+  // Synthetic metadata on the known empty envelope, not a desk contract.
+  let empty = "{\"gap\":null,\"lease\":null,\"granted\":false,\"nearest\":{\"id\":\"L-meta-1\"}}"
+  let gap_metadata = "{\"gap\":{\"id\":\"L-meta-1\"},\"lease\":null,\"note\":\"not leased\"}"
+  let contradictory = "{\"gap\":null,\"lease_id\":\"" <> lease <> "\",\"granted\":false}"
+  let assert Ok(Empty(40_000)) = outcome(Reply(200, empty, 10_000, Some(30_000)))
+  let assert Error(_) = outcome(Reply(200, gap_metadata, 10_000, None))
+  let assert Error(_) = outcome(Reply(200, contradictory, 10_000, None))
+  let assert Error(_) = outcome(Reply(400, empty, 10_000, Some(30_000)))
+}
+
 pub fn quiet_take_replies_only_accept_noncontradictory_finite_delays_test() {
   let assert Ok(Empty(10_001)) = take("{\"gap\":null,\"retry_after_s\":0.0001}")
-  let assert Ok(Throttled(15_000)) = intake_wire.outcome(
-    "owner", Take(True), Reply(429, "{\"retry_after_s\":3}", 10_000, Some(5000)),
+  let assert Ok(Throttled(15_000)) = intake_wire.take_outcome(
+    "owner", None, Reply(429, "{\"retry_after_s\":3}", 10_000, Some(5000)),
   )
   let assert Error(_) = take("{\"gap\":null,\"retry_after_s\":\"30\"}")
   let assert Error(_) = take("{\"gap\":null,\"retry_after_s\":-1}")

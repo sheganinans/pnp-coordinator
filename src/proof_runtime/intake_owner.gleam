@@ -78,6 +78,10 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
   case args {
     ["init", file] -> initialize(root, file)
     _ -> {
+      use _ <- result.try(case args {
+        ["settle-ended-take", _, _] -> require_owner(root)
+        _ -> Ok(Nil)
+      })
       use raw <- result.try(read_private(root <> owner_file, 65_536))
       use config <- result.try(configure(raw))
       use _ <- result.try(check_binding(root, config, raw))
@@ -121,6 +125,21 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
             use _ <- result.try(journal.repace_empty(db, id))
             journal.status(db) |> result.map(protocol.ok)
           }
+          ["settle-ended-take", file, digest] -> {
+            use evidence <- result.try(read_private(file, 2_097_152))
+            use _ <- result.try(require(os.sha256(evidence) == digest, "terminal evidence differs from its trusted digest"))
+            let owner_digest = os.sha256(raw)
+            use #(id, captured_digest, path, terminal) <- result.try(wire.ended_take_evidence(evidence, owner_digest))
+            use _ <- result.try(journal.settle_ended_take(
+              db, id, captured_digest, owner_digest, digest, terminal,
+              fn(captured, terminal) {
+                use lease <- result.try(wire.ended_hard_take(config.handle, path, captured, terminal))
+                use _ <- result.try(require(!set.contains(config.fences.leases, lease), "take returned a fenced legacy lease"))
+                Ok(lease)
+              },
+            ))
+            journal.status(db) |> result.map(protocol.ok)
+          }
           ["clear-stop"] -> {
             use _ <- result.try(require_owner(root))
             use observed <- result.try(observe_stop(config))
@@ -135,6 +154,7 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
           }
           ["serve"] -> {
             use _ <- result.try(require_owner(root))
+            use _ <- result.try(journal.init_take_levels(db))
             use _ <- result.try(repair.init(db))
             use _ <- result.try(repair.recover(db))
             let repairs = case os.env("PNP_REPAIR_CONFIG"), os.env("PNP_REPAIR_CONFIG_SHA256") {
@@ -151,7 +171,7 @@ pub fn run(root: String, args: List(String)) -> Result(String, String) {
             let now = os.monotonic_ms()
             serve(root, db, config, repairs, Wake(now, 0, now, 0, 0, None, None))
           }
-          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | serve | clear-stop | repair-status PR | queue-repair PR RUN HEAD BLOB DIR SHA256")
+          _ -> Error("desk-owner commands: init CONFIG | status | arm | pause | repace-empty ATTEMPT | settle-ended-take EVIDENCE SHA256 | serve | clear-stop | repair-status PR | queue-repair PR RUN HEAD BLOB DIR SHA256")
         }
       })
     }
@@ -500,7 +520,7 @@ fn perform(db, config: Config, action: journal.Action) -> Result(journal.Outcome
     journal.Release(_, _) -> Ok(Nil)
     _ -> require_clear_stop(db, config)
   })
-  use #(status, body, hint) <- result.try(wire.send(config.origin, config.handle, config.model, action))
+  use #(status, body, hint) <- result.try(wire.send(config.origin, config.handle, config.model, attempt))
   let reply = journal.Reply(status, body, os.millis(), hint)
   use _ <- result.try(journal.capture(db, attempt.id, reply))
   apply_reply(db, config, attempt, reply)
@@ -516,7 +536,7 @@ fn exact_lease(db, id) {
 
 fn apply_reply(db, config: Config, attempt: journal.Attempt, reply: journal.Reply) {
   let outcome = case attempt.action {
-    journal.Take(_) -> wire.outcome(config.handle, attempt.action, reply)
+    journal.Take(_) -> wire.take_outcome(config.handle, attempt.level, reply)
     journal.Beat(id) | journal.Release(id, _) -> {
       use lease <- result.try(exact_lease(db, id))
       wire.outcome_with_gap(config.handle, attempt.action, reply, lease.gap)

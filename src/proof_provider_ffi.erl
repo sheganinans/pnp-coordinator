@@ -3,7 +3,7 @@
          github_notifications/3, utc_second/1, desk_request/5,
          desk_lease_id/1, desk_expiry/1, desk_statement/1,
          desk_gap_id/1, desk_handle/1, desk_imports/1, desk_release_reason/1,
-         desk_json/1, strict_json/1, intake_fixture_origin/1, intake_request/5,
+         desk_json/1, strict_json/1, intake_fixture_origin/1, intake_request/6,
          intake_delay_ms/1, intake_trusted_stop/2, intake_owner_locked/1]).
 -include_lib("kernel/include/file.hrl").
 
@@ -116,10 +116,10 @@ desk_path(_, _, _) -> error.
 
 intake_fixture_origin(Origin) -> desk_origin(Origin, true).
 
-intake_request(Origin, Fixture, Action, First, Second) ->
+intake_request(Origin, Fixture, Action, First, Second, Level) ->
     case desk_origin(Origin, Fixture) andalso (Fixture orelse intake_owner()) of
         true ->
-            case intake_path(Action, First, Second) of
+            case intake_path(Action, First, Second, Level) of
                 {ok, Path} ->
                     exchange(<<Origin/binary, Path/binary>>, none,
                              {intake, Action, nil}, []);
@@ -128,23 +128,25 @@ intake_request(Origin, Fixture, Action, First, Second) ->
         false -> {error, <<"Native desk request lacks an authorized owner or valid origin">>}
     end.
 
-intake_path(Action, Handle, Model)
+intake_path(Action, Handle, Model, Level)
   when Action =:= <<"take">>; Action =:= <<"take-another">> ->
-    case desk_handle(Handle) andalso intake_model(Model) of
+    case desk_handle(Handle) andalso intake_model(Model)
+        andalso (Level =:= <<"solid">> orelse Level =:= <<"warmup">>) of
         true ->
             Another = case Action of
                 <<"take-another">> -> <<"&another=1">>;
                 _ -> <<>>
             end,
             {ok, <<"/desk/next?handle=", Handle/binary, "&model=", Model/binary,
-                   "&kind=prove", Another/binary>>};
+                   "&kind=prove&level=", Level/binary, Another/binary>>};
         false -> error
     end;
-intake_path(Action, Lease, Reason) ->
+intake_path(Action, Lease, Reason, <<>>) ->
     case desk_lease_id(Lease) of
         true -> desk_path(Action, Lease, Reason);
         false -> error
-    end.
+    end;
+intake_path(_, _, _, _) -> error.
 
 intake_model(Model) when is_binary(Model), byte_size(Model) =< 96 ->
     re:run(Model, <<"\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z">>,
