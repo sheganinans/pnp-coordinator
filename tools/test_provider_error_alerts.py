@@ -145,6 +145,13 @@ class ProviderErrorAlerts(TestCase):
         self.assertEqual(self.watch(), [PREFIX + 'quota'])
         self.assertEqual(self.watch(), [])
 
+    def test_abi15_schema_diagnostics_are_exact_and_restart_safe(self):
+        for i, code in enumerate(('action_schema_rejected', 'action_schema_unsupported',
+                                  'action_schema_rejected fixture detail', 'ACTION_SCHEMA_UNSUPPORTED')):
+            self.commit_attempt(code, attempt=ATTEMPT + i)
+        self.assertEqual(self.watch(), [PREFIX + 'action_schema_rejected', PREFIX + 'action_schema_unsupported'])
+        self.assertEqual(self.watch(), [])
+
     def test_backlog_does_not_flood_or_skip_unemitted_diagnostics(self):
         for i, code in enumerate(('transport', 'quota', 'stream_incomplete')):
             self.commit_attempt(code, attempt=ATTEMPT + i)

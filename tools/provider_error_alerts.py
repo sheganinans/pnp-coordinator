@@ -9,13 +9,14 @@ import time
 from slow_proof_alerts import GAP, _binding, _identity, _leases, _read, _receipt, _routes
 
 KIND = 'native_provider_diagnostic_v1'
-# proof_runtime/store.gleam at 4ac025d57deaa4ffe516d2b328f37599910d5531.
+# proof_runtime/store.gleam at 0a5cbd6f4e6a4cbc6f11bac764702b9fc7c9f58d (ABI15).
 CODES = (
     'broker_credential_preflight', 'broker_credential_refresh', 'provider_preflight',
     'http_status', 'http_protocol', 'transport', 'timeout', 'quota', 'idle_timeout',
     'total_timeout', 'response_verification', 'stream_verification', 'stream_incomplete',
     'stream_identity_mismatch', 'post_terminal_output', 'unclassified_provider_failure',
     'malformed_action', 'action_structure_rejected', 'action_role_rejected',
+    'action_schema_rejected', 'action_schema_unsupported',
     'action_policy_rejected', 'action_rejected', 'model_worker_unavailable', 'model_worker_exited',
 )
 PAGE_SIZE = 64
