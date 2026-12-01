@@ -25,6 +25,7 @@ PATTERNS = {
     'pnp-ec2-github-alerts.service': r'^github inbox (?:alert |fault |ready;)',
     'pnp-ec2-github-discussions.service': r'^priority discussion (?:alert |fault |ready;)',
     'pnp-ec2-github-gap-alerts.service': r'^github gap (?:alert |fault |ready;)',
+    'pnp-ec2-high-point-proofs.service': r'^high-point proof (?:alert |fault: |ready$)',
     'pnp-ec2-upstream-status.service': r'^upstream status ',
     'pnp-ec2-policy.service': r'^upstream policy (?:review |source |fault|ready)',
     'pnp-ec2-proof-recovery.service': r'^(?:proof recovery|checked proof) ',
