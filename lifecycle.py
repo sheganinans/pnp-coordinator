@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS lead_job (
     commit_sha TEXT, pr INTEGER, message TEXT)
 """
 
+SUPERSEDED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_superseded_candidate (
+    lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
+    source BLOB NOT NULL, source_sha TEXT NOT NULL, replacement_sha TEXT NOT NULL,
+    superseded_at REAL NOT NULL, PRIMARY KEY(lease,revision)) WITHOUT ROWID
+"""
+
 TIMING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_timing (
     lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
@@ -365,7 +372,7 @@ def finish(work, capability, reason, evidence, now=None):
         return _status(_known(db, cap_hash), now)
 
 
-def _candidate_row(work, db, cap_hash, digest, now):
+def _candidate_row(work, db, cap_hash, digest, now, replacing):
     row = _known(db, cap_hash)
     desk.require(_live_worker(row, now, _authorization(work)), "completion lease is not live or has a release decision")
     receipt = _posted(row)
@@ -373,6 +380,13 @@ def _candidate_row(work, db, cap_hash, digest, now):
     desk.require(checker_mode(gap.get("kind", "check")) in ("check", "refute") and not gap.get("shard_spec")
                  and receipt.get("shard") is None and receipt.get("shards") is None,
                  "candidate submission is only for ordinary check/refute grants")
+    if replacing is not None:
+        desk.require(not desk._latched_stop(db), desk._STOPPED)
+        desk.require(row["phase"] == "queued" and (row["revision"], row["source_sha"]) == replacing
+                     and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None,
+                     "only the exact still-queued unchecked revision can be replaced")
+        desk.require(digest != row["source_sha"], "expect different corrected candidate bytes")
+        return row, False
     accepted = row["source_sha"] == digest and row["phase"] != "release"
     desk.require(accepted or row["phase"] in LEAD_PHASES, "completion is not accepting a new candidate revision")
     return row, accepted
@@ -394,6 +408,20 @@ def _snapshot(work, run, filename):
 
 def submit(work, capability, filename, sha256, now=None):
     """Snapshot a scratch candidate, then commit exactly those bytes as a new revision."""
+    return _submit(work, capability, filename, sha256, now, replacing=None)
+
+
+def replace_queued(work, run, revision, previous_sha256, filename, sha256, now=None):
+    """Replace the original lead's known-invalid queued bytes, operator only."""
+    desk.require(type(revision) is int and revision > 0, "expected a positive queued revision")
+    desk.require(isinstance(previous_sha256, str) and SOURCE_SHA.fullmatch(previous_sha256),
+                 "expected the old frozen candidate SHA-256")
+    desk._guard_stop(work)
+    return _submit(work, mount_token(work, run), filename, sha256, now,
+                   replacing=(revision, previous_sha256.lower()))
+
+
+def _submit(work, capability, filename, sha256, now, replacing):
     cap_hash = _cap_hash(capability)
     desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
                  and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
@@ -401,17 +429,26 @@ def submit(work, capability, filename, sha256, now=None):
     digest = sha256.lower()
     with _reader(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current, replacing)
         if accepted:
             return _status(row, current)
     # No write transaction across filesystem reads. Recheck capability,
     # generation, phase and release state when installing the snapshot.
     source = _snapshot(work, row["run"], filename)
     desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
+    if replacing is not None:
+        desk._guard_stop(work)
     with desk._local_writer(work) as db:
         current = _now(now)
-        row, accepted = _candidate_row(work, db, cap_hash, digest, current)
+        row, accepted = _candidate_row(work, db, cap_hash, digest, current, replacing)
         if not accepted:
+            if replacing is not None:
+                db.execute(SUPERSEDED_SCHEMA)
+                # Journal the original immutable bytes in the same transaction.
+                db.execute("""
+                    INSERT INTO lead_superseded_candidate
+                    SELECT lease,revision,source,source_sha,?,? FROM lead_job WHERE lease=?
+                    """, (digest, current, row["lease"]))
             db.execute("""
                 UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,source=?,source_sha=?,
                     ready=NULL,commit_sha=NULL,pr=NULL,message=NULL WHERE lease=?

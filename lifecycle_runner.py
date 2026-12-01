@@ -332,6 +332,12 @@ def main():
     retry.add_argument('run', type=Path)
     retry.add_argument('--revision', required=True, type=int)
     retry.add_argument('--pin', help='forward recheck of a locally ready candidate before a fork write')
+    replace = sub.add_parser('replace-queued', help='replace the original lead’s known-invalid queued bytes (Main only)')
+    replace.add_argument('run', type=Path)
+    replace.add_argument('--revision', required=True, type=int)
+    replace.add_argument('--sha256', required=True, help='SHA-256 of the exact queued bytes')
+    replace.add_argument('--filename', required=True, help='corrected candidate basename in assigned scratch')
+    replace.add_argument('--replacement-sha256', required=True, help='SHA-256 of the corrected bytes')
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
@@ -356,6 +362,10 @@ def main():
             return
         if args.command == 'retry-check':
             print(json.dumps(lifecycle.retry_check(desk.WORK, args.run, args.revision, pin=args.pin)))
+            return
+        if args.command == 'replace-queued':
+            print(json.dumps(lifecycle.replace_queued(desk.WORK, args.run, args.revision, args.sha256,
+                                                     args.filename, args.replacement_sha256)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

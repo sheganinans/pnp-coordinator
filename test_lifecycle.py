@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import tempfile
 from threading import Barrier, Event
 import unittest
@@ -18,6 +19,7 @@ from uuid import UUID
 
 import desk
 import lifecycle
+import lifecycle_runner
 from lifecycle_runner import Runner, publisher
 
 
@@ -796,6 +798,59 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.jobs(), [])
         self.assertFalse(self.transition(revision, "checking"))
         self.assertTrue(self.inspect(cap)["stale"])
+
+    def test_replace_queued_cli_preserves_old_frozen_bytes_and_invalidates_old_claim(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        old_job = self.job()
+        old_sha = old_job["source_sha"]
+        corrected = SOURCE + b"\n-- corrected\n"
+        candidate = self.write_candidate(run, corrected)
+        new_sha = sha256(corrected).hexdigest()
+        with self.assertRaisesRegex(desk.DeskError, "exact still-queued"):
+            lifecycle.replace_queued(self.work, run, 1, "0" * 64, candidate.name, new_sha, now=self.now)
+        self.assertEqual(self.job()["source"], SOURCE)
+
+        argv = ["lifecycle_runner.py", "replace-queued", str(run), "--revision", "1", "--sha256", old_sha,
+                "--filename", candidate.name, "--replacement-sha256", new_sha]
+        out = StringIO()
+        with (patch.object(desk, "WORK", self.work), patch.object(lifecycle.time, "time", return_value=self.now),
+              patch.object(sys, "argv", argv), redirect_stdout(out)):
+            lifecycle_runner.main()
+        response = json.loads(out.getvalue())
+        self.assertEqual((response["phase"], response["revision"]), ("queued", 2))
+        self.assertFalse({"lease", "cap_hash", "receipt", "source"} & response.keys())
+        candidate.unlink()
+        new_job = self.job()
+        self.assertEqual((new_job["revision"], new_job["source_sha"], new_job["source"]), (2, new_sha, corrected))
+        self.assertFalse(self.transition(old_job, "checking"))
+        self.assertTrue(self.transition(new_job, "checking"))
+        history = self.query("""SELECT lease,revision,source,source_sha,replacement_sha
+            FROM lead_superseded_candidate""")
+        self.assertEqual([tuple(row) for row in history], [(lease, 1, SOURCE, old_sha, new_sha)])
+
+    def test_replace_queued_loses_race_to_exact_checker_claim(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        old_job = self.job()
+        corrected = SOURCE + b"\n-- corrected\n"
+        self.write_candidate(run, corrected)
+        snapshot = lifecycle._snapshot
+
+        def claim_during_snapshot(work, path, name):
+            self.assertTrue(self.transition(old_job, "checking"))
+            return snapshot(work, path, name)
+
+        with (patch.object(lifecycle, "_snapshot", side_effect=claim_during_snapshot),
+              self.assertRaisesRegex(desk.DeskError, "exact still-queued")):
+            lifecycle.replace_queued(self.work, run, 1, old_job["source_sha"], "proof.lean",
+                                     sha256(corrected).hexdigest(), now=self.now)
+        current = self.job()
+        self.assertEqual((current["phase"], current["revision"], current["source"]), ("checking", 1, SOURCE))
+        self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name='lead_superseded_candidate'"), [])
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
 
     def test_candidate_refuses_unsafe_paths_files_and_manual_release(self):
         _, _, run, cap = self.issue()

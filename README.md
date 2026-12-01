@@ -305,6 +305,15 @@ Do not pass the binding or this tool to specialists. After an eval-host restart,
 
 The lead signals an exact complete candidate by calling `submit` immediately; it returns the frozen revision without waiting for Lean, Main, or GitHub. The worker emits `lifecycle candidate-ready GAP` on successful pinned build and `lifecycle converting GAP` when it reserves the exact fork write. Both include a safe run basename and revision: if action is needed, route it to that run's existing lead. These are advisory wakeups; `status` is authoritative. Neither phase needs acknowledgement. Never wait for an alert or start a second lead to move it.
 
+If the original lead reports an already-frozen candidate is known invalid and has corrected bytes, Main may replace it only before checker claim:
+
+```sh
+python3 lifecycle_runner.py replace-queued "$RUN" --revision N --sha256 "$OLD_SHA" \
+  --filename corrected.lean --replacement-sha256 "$NEW_SHA"
+```
+
+Use the exact old submitted hash. Both digests are SHA-256 and the replacement must be in the same run's scratch. The transaction archives the old frozen bytes in the private journal and queues a new revision. An intervening checker claim, replacement, release, STOP, or publication state refuses the operation. This is not a checker rejection or a way to retry checked bytes; no runner restart is needed.
+
 The existing lifecycle journal reader should also match `^lifecycle repair `. A local repair notice carries the same run/revision identity after the repair phase is committed; no PR head exists for that local result. Deduplicate by the exact run and revision and check current `status` before notifying the original Worker. Skip notices for a superseded revision, never start a second lead, and keep exact-head upstream feedback on the separate repair-inbox path. The journal notice is not evidence that a designated idle turn handled it.
 
 Only the publisher adds the upstream-required `Lease:` line for the exact verified generation. It checks that line before treating a PR as submitted; no other receipt data enters the PR.
