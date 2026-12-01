@@ -7,7 +7,8 @@ const SDK_VERSION = "19.1.0";
 const PROVIDER = "openai-codex";
 const SOL_MODEL = "gpt-6.2-sol";
 const API = "openai-codex-responses";
-const SERVICE_TIER = "priority";
+const ULTRAFAST = process.argv[2] === "--ultrafast";
+const SERVICE_TIER = ULTRAFAST ? "ultrafast" : "priority";
 const CODEX_BASE = "https://chatgpt.com/backend-api";
 const CODEX_URL = `${CODEX_BASE}/codex/responses`;
 const MAX_REQUEST_BYTES = 131_072;
@@ -41,7 +42,8 @@ type CompleteRequest = {
 };
 type RequestBody = { op: "refresh"; accounts: number[] } | CompleteRequest;
 type Media = "sse" | "json" | "html" | "plain" | "missing" | "other";
-type Diagnostic = { phase: "http" | "stream" | "transport"; status?: number; media?: Media };
+type TierReadback = "ultrafast" | "default" | "auto" | "missing" | "other";
+type Diagnostic = { phase: "http" | "stream" | "transport"; status?: number; media?: Media; tier_readback?: TierReadback };
 type UsageLimit = {
   id: string;
   scope: { provider: string; modelId?: string; tier?: string; windowId?: string };
@@ -465,6 +467,7 @@ function boundHeaderlessSse(response: Response): Response {
 }
 
 async function complete(request: CompleteRequest, deadline: AbortSignal) {
+  if (ULTRAFAST && request.model !== SOL_MODEL) return INVALID;
   const { broker, sdk } = await loadBroker(request.account);
   const { getBundledModel } = await sdk("pi-catalog", "models.ts");
   const { requireSupportedEffort } = await sdk("pi-catalog", "model-thinking.ts");
@@ -494,6 +497,11 @@ async function complete(request: CompleteRequest, deadline: AbortSignal) {
   // The wire check below also rejects a supported effort mapped to a different
   // spelling by the SDK. No clipped or implicit effort is allowed.
   requireSupportedEffort(model, request.reasoning);
+  // The pinned bundle has no account catalog. Enable only for a generation
+  // whose exact Sol route and configured accounts were qualified by the operator.
+  if (ULTRAFAST && model.serviceTiers === undefined) {
+    model = { ...model, serviceTiers: [SERVICE_TIER] };
+  }
   const { shouldSendServiceTier } = await sdk("pi-ai", "types.ts");
   if (!shouldSendServiceTier(SERVICE_TIER, model)) fail();
   const { quotaTierFor } = await sdk("pi-catalog", "compat/behavior.ts");
@@ -618,6 +626,15 @@ async function complete(request: CompleteRequest, deadline: AbortSignal) {
         } else if (event.type === "response.completed" || event.type === "response.done") {
           // Codex need not echo a model; when present it must agree (checked above).
           completed = response?.status === "completed";
+          if (ULTRAFAST) {
+            const tier = response?.service_tier;
+            // Codex OAuth can echo default/auto or omit the served tier even
+            // on premium turns. Don't treat those echoes as verified serving.
+            const readback = tier === undefined ? "missing" :
+              tier === "ultrafast" || tier === "default" || tier === "auto" ? tier : "other";
+            diagnostic.tier_readback = readback;
+            if (readback === "other") rejectStream();
+          }
           const usage = object(response?.usage);
           input_tokens = tokenCount(usage?.input_tokens);
           output_tokens = tokenCount(usage?.output_tokens);
@@ -653,10 +670,12 @@ async function complete(request: CompleteRequest, deadline: AbortSignal) {
   }
   const body = pieces.join("");
   if (!body.trim()) return rejected();
-  return { ok: true, body, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, first_token_ms };
+  return { ok: true, body, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, first_token_ms,
+    ...(ULTRAFAST ? { tier_readback: diagnostic.tier_readback } : {}) };
 }
 
 async function run() {
+  if (process.argv.length !== (ULTRAFAST ? 3 : 2)) return INVALID;
   const request = await readRequest();
   if (!request) return INVALID;
   try {
