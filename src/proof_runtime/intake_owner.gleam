@@ -344,7 +344,7 @@ fn tick(root, db, config, repairs, wake: Wake) -> Result(Wake, String) {
             }
           }
           let wake = Wake(..wake, read_at: monotonic + reconcile_ms, read_cursor: wake.read_cursor + 1)
-          start_work(root, config, wake, task)
+          start_work(root, db, config, wake, task)
         }
         False -> wake
       }
@@ -359,7 +359,7 @@ fn tick(root, db, config, repairs, wake: Wake) -> Result(Wake, String) {
           }
           let wake = Wake(..wake, work_at: os.monotonic_ms() + work_poll_ms,
             work_cursor: wake.work_cursor + 1)
-          let wake = start_work(root, config, wake, task)
+          let wake = start_work(root, db, config, wake, task)
           case repairs, wake.job {
             Some(repair_config), None -> {
               // Start optional checking only with no live scope, outside the publication job.
@@ -372,7 +372,7 @@ fn tick(root, db, config, repairs, wake: Wake) -> Result(Wake, String) {
                   let #(intent, path) = value
                   RepairWrite(intent, path, repair_config)
                 }))
-              start_work(root, config, wake, task)
+              start_work(root, db, config, wake, task)
             }
             _, _ -> wake
           }
@@ -414,10 +414,32 @@ fn reconcile_publication(db, stopped, cursor) -> Result(Option(Work), String) {
   })
 }
 
-fn start_work(root, config: Config, wake: Wake, task: Result(Option(Work), String)) {
+fn start_work(root, db, config: Config, wake: Wake, task: Result(Option(Work), String)) {
   case wake.job, task {
     _, Error(reason) -> {
       note("managed work", Error(reason))
+      wake
+    }
+    Some(active), Ok(Some(Finish(id, reason))) if active.lease != id -> {
+      // An unrelated publication can be blocked in an external preflight.
+      // This exact local finish has no publication to reconcile and needs
+      // no publisher slot. The sole owner still plans and sends release.
+      let outcome = {
+        use publication <- result.try(publisher.has_publication(db, id))
+        case publication {
+          True -> Ok(Nil)
+          False -> {
+            use _ <- result.try(require_clear_stop(db, config))
+            use lease <- result.try(exact_lease(db, id))
+            case lease.admitted && !lease.halted && !lease.terminal
+              && lease.expires_at > os.millis() {
+              True -> journal.queue_release(db, id, reason)
+              False -> Error("finished proof no longer has an eligible live lease")
+            }
+          }
+        }
+      }
+      note("finished scope", outcome)
       wake
     }
     None, Ok(Some(task)) -> {

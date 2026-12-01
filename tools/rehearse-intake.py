@@ -75,7 +75,9 @@ def write_private(file, content):
 
 
 def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=False,
-        combined_owner=False, stopped_disposition=False, worker_runtime=RUNTIME):
+        combined_owner=False, stopped_disposition=False, worker_runtime=RUNTIME,
+        finish_while_publishing=False):
+    global PIN
     ca, ca_key = root / "ca.pem", root / "ca.key"
     cert, key, request = root / "tls.pem", root / "tls.key", root / "tls.csr"
     extensions = root / "tls.extensions"
@@ -115,6 +117,9 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
             pass
 
         def do_GET(self):
+            if finish_while_publishing and self.path == "/user":
+                self.reply(200, {"login": "tester"})
+                return
             if combined_owner and not self.path.startswith("/desk/next?"):
                 with lock:
                     calls.append(("unexpected-read", self.path, time.monotonic()))
@@ -148,7 +153,7 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
                 self.reply(200, grant(80, take_level(n)))
             elif relative <= 5:
                 payload = grant(relative, take_level(n))
-                if stopped_disposition:
+                if stopped_disposition or finish_while_publishing:
                     payload["lease"]["expires_at"] = stamp(600)
                 self.reply(200, payload)
             elif legacy:
@@ -159,6 +164,14 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
                 self.connection.close()
 
         def do_POST(self):
+            if finish_while_publishing:
+                expected = f"/desk/release?lease={lease_id(2)}&reason=other"
+                with lock:
+                    calls.append(("release" if self.path == expected else "unexpected-post",
+                                  self.path, time.monotonic()))
+                self.reply(200 if self.path == expected else 400,
+                           {"released": "L-meta-2", "reason": "other"})
+                return
             if combined_owner:
                 expected = {
                     f"/desk/beat?lease={lease_id(1)}":
@@ -212,12 +225,33 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
     assert true_bin is not None
     inert = str(Path(true_bin).resolve())
     token = write_private(root / "fixture-token", "fixture-token-not-a-credential")
+    guard = inert
+    if finish_while_publishing:
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(trusted), *args], text=True).strip()
+
+        git("init", "-q", "--object-format=sha1")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "commit", "--allow-empty", "-qm", "fixture proof pin")
+        PIN = git("rev-parse", "HEAD")
+        entered, leave, exited = (root / f"publication-{phase}" for phase in ("entered", "leave", "exited"))
+        guard = write_private(root / "publication-guard", f"""#!{sys.executable}
+from pathlib import Path
+import time
+Path({str(entered)!r}).touch()
+stop = time.monotonic() + 35
+while not Path({str(leave)!r}).exists() and time.monotonic() < stop:
+    time.sleep(0.05)
+Path({str(exited)!r}).touch()
+raise SystemExit(1)
+""")
+        os.chmod(guard, 0o700)
     managed = write_private(root / "managed.json", json.dumps({
         "pin": PIN, "source": str(trusted), "lean": inert, "lean_path": [],
         "tools": [], "checker": inert,
     }))
     publish = json.dumps({"owner": "tester", "key_file": token, "source": str(trusted),
-                          "guard": inert, "loopback": origin, "ca_file": str(ca)})
+                          "guard": guard, "loopback": origin, "ca_file": str(ca)})
     publisher = write_private(root / "publisher.json", publish)
 
     def cli(*args, succeeds=True) -> Any:
@@ -447,7 +481,7 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
         wait_for((node / "operator.sock").exists)
         cli("handoff", router, "enroll", "fixture", node)
         if worker_runtime != RUNTIME:
-            assert cli("status", node)["loop"]["abi"] == 13
+            assert cli("status", node)["loop"]["abi"] == (15 if finish_while_publishing else 13)
         cli("handoff", router, "cutover", "fixture")
         unrelated = write_private(root / "unrelated.json", json.dumps({
             "command": "start", "grant": "unrelated", "module": "PEqualNP.Outside.Unrelated",
@@ -536,6 +570,62 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
         time.sleep(1.2)
         assert not calls
         assert cli("desk-owner", owner, "arm")["armed"]
+        if finish_while_publishing:
+            wait_for(lambda: all(phases().get(scope(n)) == "open" for n in (1, 2)), 35)
+            cli("desk-owner", owner, "pause")  # Isolate these two synthetic grants.
+            db_path = node / "runtime.sqlite3"
+            with closing(sqlite3.connect(db_path)) as db, db:
+                leads = dict(db.execute("SELECT scope,id FROM agents WHERE role='lead' AND parent=0"))
+                first = leads[scope(1)]
+                now = time.time_ns() // 1_000_000
+                freeze, verify = (
+                    db.execute("INSERT INTO attempts(agent,lane,phase,started,ended) "
+                               "VALUES (?,?,'finished',?,?) RETURNING id",
+                               (first, lane, now - 1, now)).fetchone()[0]
+                    for lane in ("freeze", "verify")
+                )
+                name = db.execute("SELECT file FROM scopes WHERE id=?", (scope(1),)).fetchone()[0]
+                path = f"{freeze}/{name}"
+                candidate = node / "candidates" / path
+                candidate.parent.mkdir(parents=True, mode=0o700)
+                for directory in (node, candidate.parent.parent):
+                    directory.chmod(0o700)
+                contents = "theorem fixture : True := True.intro\n"
+                write_private(candidate, contents)
+                candidate.chmod(0o400)
+                digest = hashlib.sha256(contents.encode()).hexdigest()
+                db.execute("INSERT INTO candidates VALUES (?,?,?,?,'kernel_checked')",
+                           (scope(1), digest, path, freeze))
+                # Synthetic immutable verified receipt; only the actual owner
+                # schedule and wire effects are under test, not Lean.
+                db.executemany("INSERT INTO events(scope,agent,at,kind,detail,attempt) VALUES (?,?,?,?,?,?)", [
+                    (scope(1), first, now, "candidate_frozen", digest, 0),
+                    (scope(1), first, now, "finished", "candidate frozen", freeze),
+                    (scope(1), first, now, "candidate_kernel_checked", digest, 0),
+                    (scope(1), first, now, "message", "from 0", 0),
+                    (scope(1), first, now, "finished", "kernel_checked", verify),
+                ])
+            try:
+                wait_for(entered.exists)
+                request = write_private(root / "finish-during-publication.json", json.dumps({
+                    "command": "act", "target": leads[scope(2)],
+                    "step": {"action": "finish", "arg": "other"},
+                }))
+                cli("rpc", node, request)
+
+                def closeout():
+                    with closing(sqlite3.connect(owner / "intake.sqlite3")) as db:
+                        return db.execute("SELECT terminal,halted,closed FROM intake_leases WHERE lease=?",
+                                          (lease_id(2),)).fetchone() == (1, 1, 1)
+
+                wait_for(closeout, 22)
+                assert not exited.exists() and phases()[scope(1)] == "open"
+                assert candidate.read_text() == contents
+                assert [method for method, _, _ in calls] == ["take", "take", "release"]
+                print("PASS: an exact unrelated release completed while the publisher guard was blocked")
+            finally:
+                leave.touch()
+            return
         if stopped_disposition:
             wait_for(lambda: all(phases().get(scope(n)) == "open" for n in (1, 2)), 30)
             cli("desk-owner", owner, "pause")
@@ -873,7 +963,10 @@ def run(root, legacy=False, cadence=False, closeout=False, explicit_failure=Fals
 if __name__ == "__main__":
     args = sys.argv[1:]
     disposition = args[:1] == ["--stopped-disposition"]
-    worker = Path(args[1]).resolve(strict=True) if disposition and len(args) == 2 else RUNTIME
+    busy = args[:1] == ["--finish-while-publishing"]
+    if busy and len(args) != 2:
+        raise SystemExit("usage: --finish-while-publishing BUILT_ABI15_WORKER")
+    worker = Path(args[1]).resolve(strict=True) if (disposition or busy) and len(args) == 2 else RUNTIME
     if disposition and (len(args) > 2 or not worker.is_file()):
         raise SystemExit("usage: --stopped-disposition [BUILT_ABI13_FIXTURE_LAUNCHER]")
     with tempfile.TemporaryDirectory(prefix="gleam-intake-") as tmp:
@@ -881,4 +974,4 @@ if __name__ == "__main__":
             cadence=args == ["--poll-cadence"], closeout=args == ["--closeout"],
             explicit_failure=args == ["--explicit-failure"],
             combined_owner=args == ["--combined-owner"],
-            stopped_disposition=disposition, worker_runtime=worker)
+            stopped_disposition=disposition, worker_runtime=worker, finish_while_publishing=busy)
