@@ -748,7 +748,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         else:
             selector = getattr(args, "level", None) or "solid"
             require(selector in ("solid", "warmup"), "invalid ordinary take level")
-            params["level"] = selector
+            params.update(kind="prove", level=selector)
     else:
         gap = args.gap
         target = next((r["id"] for r in active if r["gap"] == gap), None)

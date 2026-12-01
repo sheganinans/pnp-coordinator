@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import UUID
+from urllib.parse import parse_qs, urlsplit
 
 import desk
 
@@ -136,7 +137,7 @@ class DeskCommands(unittest.TestCase):
             self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
             when, wanted, wanted_params, *_ = expected
             if wanted == "next" and "hard" not in wanted_params:
-                wanted_params = wanted_params | {"level": level}
+                wanted_params = wanted_params | {"kind": "prove", "level": level}
             self.assertEqual(observed, (when, wanted, wanted_params))
             response = expected[3]
             self.calls.append((action, params.copy()))
@@ -182,13 +183,13 @@ class DeskCommands(unittest.TestCase):
                 "JOIN request r ON r.id=s.request WHERE r.id=?", (pending["id"],)
             ).fetchone()
         self.assertEqual((row[0], row[1], json.loads(row[2]), row[3]), ("solid", 200, body, None))
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove", "level": "solid"})])
 
     def test_selected_null_gap_with_grant_identity_stays_pending(self):
         self.cmd("next", response=reply({"gap": None, "lease_id": str(UUID(int=1))}), code=2)
         self.assertEqual(self.status()["active"], [])
         self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove", "level": "solid"})])
 
     def test_legacy_capacity_and_lease_fence_survive_an_empty_successor(self):
         token = str(UUID(int=1))
@@ -198,7 +199,9 @@ class DeskCommands(unittest.TestCase):
         self.cmd("schedule", code=2)  # No legacy ordinary-then-hard scheduler.
         self.cmd("next", "--hard", code=2)
         self.cmd("next", response=reply(receipt(1)), code=2)
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "another": "1", "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {
+            "handle": desk.HANDLE, "another": "1", "kind": "prove", "level": "solid",
+        })])
         self.assertEqual(self.status()["active"], [])
         [row] = self.status()["pending"]
         self.assertEqual((row["action"], row["status"]), ("next", 200))
@@ -230,6 +233,18 @@ class DeskCommands(unittest.TestCase):
         })
         self.cmd("next", code=2)
         self.assertEqual(self.calls, [])
+
+    def test_selected_take_sends_prove_and_level_in_actual_query(self):
+        self.authorize(legacy_fences={"another": True, "leases": [], "publication_gaps": []})
+        with patch.object(desk.subprocess, "check_output", return_value=b'{"gap":null}\n200') as curl:
+            self.cmd("next", "--level", "warmup", response=lambda: desk.send(*self.calls[-1]), code=1)
+        argv, = curl.call_args.args
+        url = urlsplit(argv[-1])
+        self.assertEqual((url.scheme, url.netloc, url.path), ("https", "pequalnp.com", "/desk/next"))
+        self.assertEqual(parse_qs(url.query), {
+            "model": ["gpt-6.2-sol"], "handle": [desk.HANDLE], "kind": ["prove"],
+            "level": ["warmup"], "another": ["1"],
+        })
 
     def test_explicit_disarm_survives_scheduler_restart(self):
         self.cmd("arm")
@@ -1124,7 +1139,7 @@ class DeskCommands(unittest.TestCase):
         expired = [i for i, line in enumerate(lines) if line.startswith("lease expired L-meta-1;")]
         self.assertEqual((len(risk), len(expired)), (1, 1))
         self.assertLess(risk[0], expired[0])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove", "level": "solid"})])
         self.assertEqual(self.status()["intake"], {
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
@@ -1380,13 +1395,13 @@ class DeskCommands(unittest.TestCase):
         self.cmd("schedule", sleep=park, code=2)
         self.cmd("release", gap, "other", code=2)
         self.assertEqual(self.status()["queued_releases"], [{"gap": gap, "reason": "other"}])
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove", "level": "solid"})])
 
     def test_next_preserves_expired_grant_without_retrying(self):
         data = receipt(1)
         data["lease"]["expires_at"] = datetime.fromtimestamp(self.now - 1, timezone.utc).isoformat()
         self.assertEqual(self.cmd("next", response=reply(data), code=1), "grant L-meta-1")
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "level": "solid"})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove", "level": "solid"})])
         state = self.status()
         self.assertEqual([r["gap"] for r in state["active"]], ["L-meta-1"])
         self.assertEqual(state["undispatched"], ["L-meta-1"])
