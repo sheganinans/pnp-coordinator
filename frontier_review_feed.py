@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import time
@@ -16,6 +17,7 @@ from frontier_catalog import ACCEPTED_REF
 import frontier_sources as sources
 
 IDLE_SECONDS = 2
+LOCAL_TRANSFER_TIMEOUT = 1800
 ZERO = '0' * 40
 MARK = 'review_feed_v1'
 KINDS = "kind IN ('accepted','advisory')"
@@ -213,16 +215,31 @@ def _local_fetch(source, target, pin):
     env = dict(sources._env(), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1', GIT_NO_REPLACE_OBJECTS='1',
                GIT_TERMINAL_PROMPT='0')
+    command = ['git', '--git-dir', str(target), '-c', 'core.hooksPath=/dev/null',
+               '-c', 'fetch.fsckObjects=true', '-c', 'fetch.writeCommitGraph=false',
+               'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=',
+               '--upload-pack=git -c uploadpack.allowReachableSHA1InWant=true upload-pack',
+               '--no-recurse-submodules', '--no-auto-maintenance', source.as_uri(), pin]
     try:
-        subprocess.run(['git', '--git-dir', str(target), '-c', 'core.hooksPath=/dev/null',
-                        '-c', 'fetch.fsckObjects=true', '-c', 'fetch.writeCommitGraph=false',
-                        'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=',
-                        '--upload-pack=git -c uploadpack.allowReachableSHA1InWant=true upload-pack',
-                        '--no-recurse-submodules', '--no-auto-maintenance', source.as_uri(), pin],
-                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=180, check=True)
-    except (OSError, subprocess.SubprocessError):
-        raise FeedError('local accepted object transfer failed') from None
+        child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        raise FeedError('local accepted object transfer: could not start command') from None
+    with child:
+        try:
+            code = child.wait(timeout=LOCAL_TRANSFER_TIMEOUT)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            # Pack and file-transport helpers are owned by this transfer.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise FeedError(f'local accepted object transfer: timed out after {LOCAL_TRANSFER_TIMEOUT:g}s') from None
+        if code:
+            raise FeedError(f'local accepted object transfer: command failed (exit {code})')
 
 
 def _verify_pins(store, tip, pins):

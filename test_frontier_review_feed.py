@@ -1,6 +1,9 @@
 """Exercise the local review feed with synthetic SQLite and independent bare Git stores."""
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -60,6 +63,44 @@ class ReviewFeed(unittest.TestCase):
     def state(self):
         with journal(self.archive) as db:
             return get(db, 'accepted_tip'), get(db, feed.MARK), db.execute('SELECT count(*) FROM item').fetchone()[0]
+
+    def test_exact_local_transfer_leaves_refs_journal_and_fetch_head_unchanged(self):
+        pin, _ = self.commit(b'local transfer fixture\n')
+        self.source_ref(pin)
+        fetch_head = self.archive_git / 'FETCH_HEAD'
+        fetch_head.write_text('retained fixture\n')
+        state = self.state()
+        feed._local_fetch(self.source_git, self.archive_git, pin)
+        self.assertEqual(sources._git(self.archive_git, 'cat-file', '-t', pin), b'commit\n')
+        self.assertEqual(sources._git(self.archive_git, 'for-each-ref'), b'')
+        self.assertEqual(fetch_head.read_text(), 'retained fixture\n')
+        self.assertEqual(self.state(), state)
+
+    def test_transfer_deadline_reaps_the_owned_group_and_is_not_child_exit_124(self):
+        shim = self.archive / 'git'
+        fifo = self.archive / 'stop-child'
+        held = self.archive / 'child.lock'
+        os.mkfifo(fifo)
+        gate = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        child = ('import fcntl, sys; gate=open(sys.argv[1]); lock=open(sys.argv[2],"w"); '
+                 'fcntl.flock(lock, fcntl.LOCK_EX); gate.readline()')
+        shim.write_text(f'#!{sys.executable}\nimport subprocess, sys\n'
+                        f'p = subprocess.Popen([sys.executable, "-c", {child!r}, {str(fifo)!r}, {str(held)!r}])\n'
+                        'raise SystemExit(p.wait())\n')
+        shim.chmod(0o700)
+        try:
+            with (patch.dict(os.environ, {'PATH': f'{self.archive}:{os.environ["PATH"]}'}),
+                  patch.object(feed, 'LOCAL_TRANSFER_TIMEOUT', 1)):
+                with self.assertRaisesRegex(feed.FeedError, r'local accepted object transfer: timed out after 1s'):
+                    feed._local_fetch(self.source_git, self.archive_git, 'a' * 40)
+                self.assertTrue(held.is_file(), 'transfer helper actually ran')
+                subprocess.run(['flock', '-w', '2', held, 'true'], check=True, timeout=3)
+                shim.write_text(f'#!{sys.executable}\nraise SystemExit(124)\n')
+                with self.assertRaisesRegex(feed.FeedError, r'local accepted object transfer: command failed \(exit 124\)'):
+                    feed._local_fetch(self.source_git, self.archive_git, 'a' * 40)
+        finally:
+            os.write(gate, b'stop\n')
 
     def test_replay_maps_overlap_and_superseded_pins_without_touching_other_data(self):
         with journal(self.archive, write=True) as db:
