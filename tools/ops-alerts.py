@@ -13,6 +13,7 @@ import time
 from contextlib import closing
 
 import proof_evidence_alerts
+import provider_error_alerts
 import slow_proof_alerts
 
 OWNER = 'pnp-gleam-desk-owner.service'
@@ -143,11 +144,13 @@ def native_snapshot(path, now_ms):
     return counts, issues, confirmed, ended
 
 
-def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidence_state=None):
+def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidence_state=None,
+                 provider_errors=False):
     old_counts, old_issues, old_confirmed, healthy = None, set(), None, True
     publication_since = {}
     old_ended = None
     slow_health = None
+    provider_incomplete = False
     evidence_healthy = None
     while True:
         now = time.time()
@@ -192,8 +195,21 @@ def watch_native(state, stop_dir, once, registry=None, alert_state=None, evidenc
                 slow_health = incomplete
             for message in alerts:
                 emit('slow-proof', message)
+        if provider_errors and healthy and not stop_fault:
+            try:
+                codes, incomplete = provider_error_alerts.scan(
+                    state / 'intake.sqlite3', registry, alert_state, int(now * 1000),
+                    lambda: stop_health(stop_dir, time.time()) is None,
+                )
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                codes, incomplete = [], True
+            if incomplete and not provider_incomplete:
+                emit('provider-error-health', 'diagnostic evidence incomplete')
+            provider_incomplete = incomplete
+            for code in codes:
+                emit('provider-error', code)
         if once:
-            return 0 if healthy and not stop_fault and slow_health is not True else 1
+            return 0 if healthy and not stop_fault and slow_health is not True and not provider_incomplete else 1
         if evidence_state is not None:
             try:
                 proof_evidence_alerts.deliver(evidence_state, emit)
@@ -219,10 +235,13 @@ def main():
     native.add_argument('--registry', type=Path, help='bound managed handoff.sqlite3 for slow-phase evidence')
     native.add_argument('--alert-state', type=Path, help='private local slow-phase cursor database')
     native.add_argument('--evidence-state', type=Path, help='private reviewed proof evidence queue (watch only)')
+    native.add_argument('--provider-errors', action='store_true', help='read committed Worker diagnostic codes')
     native.add_argument('--once', action='store_true')
     args = parser.parse_args()
     if args.source == 'native' and bool(args.registry) != bool(args.alert_state):
         native.error('--registry and --alert-state must be provided together')
+    if args.source == 'native' and args.provider_errors and args.registry is None:
+        native.error('--provider-errors requires --registry and --alert-state')
     if args.source == 'native' and args.once and args.evidence_state is not None:
         native.error('--evidence-state requires the persistent reader')
     try:
@@ -232,7 +251,7 @@ def main():
             os.umask(0o077)
             return watch_native(args.state.resolve(), args.stop_dir, args.once,
                                 args.registry.resolve() if args.registry else None, args.alert_state,
-                                args.evidence_state)
+                                args.evidence_state, args.provider_errors)
     except BrokenPipeError:
         return 1
     except (OSError, ValueError, RuntimeError):

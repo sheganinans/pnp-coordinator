@@ -71,8 +71,8 @@ def _routes(path, scopes):
         return router, rows
 
 
-def _runtime(registry, router, route, scope, gap):
-    generation, directory, identity, fingerprint = route
+def _binding(registry, router, route):
+    generation, directory, identity, _ = route
     directory = Path(directory)
     if not directory.is_absolute() or directory.resolve() != directory:
         raise ValueError('noncanonical generation state')
@@ -84,22 +84,34 @@ def _runtime(registry, router, route, scope, gap):
                                                   identity=identity, router=str(registry.parent),
                                                   router_identity=router):
         raise ValueError('generation marker mismatch')
+    return database, original
+
+
+def _receipt(db, scope, gap, fingerprint):
+    receipt = db.execute('''
+        SELECT s.phase,r.fingerprint,r.response,a.id,a.phase,a.lane,b.pin
+        FROM scopes s JOIN admission_receipts r ON r.grant_id=s.id
+        JOIN agents a ON a.scope=s.id AND a.role='lead' AND a.parent=0
+        JOIN scope_inputs b ON b.scope=s.id
+        WHERE s.id=? AND s.kind='grant' AND s.module=?
+    ''', (scope, 'PEqualNP.Outside.' + gap.replace('-', '_'))).fetchall()
+    if not receipt:
+        if db.execute('SELECT 1 FROM scopes WHERE id=?', (scope,)).fetchone():
+            raise ValueError('incomplete admission receipt')
+        return None
+    (scope_phase, receipt_fp, response, lead, phase, lane, pin), = receipt
+    if receipt_fp != fingerprint or json.loads(response) != {'ok': True, 'data': lead}:
+        raise ValueError('admission receipt mismatch')
+    return scope_phase, lead, phase, lane, pin
+
+
+def _runtime(registry, router, route, scope, gap):
+    database, original = _binding(registry, router, route)
     with _read(database) as db:
-        receipt = db.execute('''
-            SELECT s.phase,r.fingerprint,r.response,a.id,a.phase,a.lane,b.pin
-            FROM scopes s JOIN admission_receipts r ON r.grant_id=s.id
-            JOIN agents a ON a.scope=s.id AND a.role='lead' AND a.parent=0
-            JOIN scope_inputs b ON b.scope=s.id
-            WHERE s.id=? AND s.kind='grant' AND s.module=?
-        ''', (scope, 'PEqualNP.Outside.' + gap.replace('-', '_'))).fetchall()
-        if not receipt:
-            if db.execute('SELECT 1 FROM scopes WHERE id=?', (scope,)).fetchone():
-                raise ValueError('incomplete admission receipt')
+        receipt = _receipt(db, scope, gap, route[3])
+        if receipt is None:
             return original, None
-        (scope_phase, receipt_fp, response, lead, phase, lane, pin), = receipt
-        response = json.loads(response)
-        if receipt_fp != fingerprint or response != {'ok': True, 'data': lead}:
-            raise ValueError('admission receipt mismatch')
+        scope_phase, lead, phase, lane, pin = receipt
         if scope_phase != 'open':
             return original, ('resolved', pin, None, None, None)
         claim = db.execute('''
