@@ -1,5 +1,6 @@
 """Prepare one held, undispatched grant locally; never start or acknowledge its lead."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -100,16 +101,36 @@ def _eligible_receipt(work, db, gap, expected_lease, now):
     return row['id'], row['receipt']
 
 
-def _queue_undispatched_other(work, gap, token, clock):
+def _queue_undispatched_other(work, gap, token, clock, *, receipt=None):
     _guard_stop(work)
     with desk._local_writer(work) as db:
         now = clock()
-        _eligible_receipt(work, db, gap, token, now)
+        _, current_receipt = _eligible_receipt(work, db, gap, token, now)
+        if receipt is not None and current_receipt != receipt:
+            raise Ineligible('the exact posted receipt changed during preparation')
         if native_dispatch._has_table(db) and db.execute(
                 'SELECT 1 FROM native_dispatch WHERE lease=?', (token,)).fetchone():
             raise Ineligible('this lease has a native dispatch claim; reconcile before release')
         # The held gap is unique and was resolved to the exact token in this write transaction.
         desk._queue_release(db, gap, 'other', None, now)
+
+
+def _queue_import_blocked(work, gap, token, clock, ref, receipt):
+    # Absence is not monotonic. Fence the short decision against a local
+    # accepted-ref update; do not hold this lock during a network call.
+    with os.fdopen(os.open(work / 'upstream-fetch.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                           0o600), 'ab') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Ineligible('accepted pin is being refreshed; re-evaluate before release') from None
+        current = desk.upstream.accepted(work)
+        if current is None:
+            raise ValueError('current accepted pin unavailable')
+        if current.sha != ref or current.stopped:
+            raise Ineligible('accepted pin changed or stopped; re-evaluate before release')
+        desk.require_unfenced_publication(work, gap)
+        _queue_undispatched_other(work, gap, token, clock, receipt=receipt)
 
 
 def _checkout(base, tree, ref, gap, remaining):
@@ -180,10 +201,11 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_p
     _guard_stop(work)
     report = run / 'race-dispatch.json'
     with report.open('wb') as out:
-        timed('race', subprocess.run, [sys.executable, ROOT / 'race.py', '--ref', ref, '--receipt', receipt_path],
+        timed('race', subprocess.run, [sys.executable, ROOT / 'race.py', '--ref', ref, '--receipt', receipt_path,
+                                       '--listed-imports'],
               stdout=out, stderr=quiet, pass_fds=(receipt_fd,), check=True, timeout=remaining())
-    present = json.loads(report.read_bytes())['present']
-    if not present:
+    preflight = json.loads(report.read_bytes())
+    if not preflight['present'] and not preflight.get('blocked_imports'):
         posted, _ = receipt_fields(Path(receipt_path))
         tree = run / 'tree'
         phases['workspace'] = timed('checkout', _checkout, base, tree, ref, posted, remaining)
@@ -201,7 +223,7 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_p
                   check=True, timeout=remaining())
     phases['total'] = round(time.monotonic() - started, 3)
     (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
-    return ref, present
+    return ref, preflight
 
 
 def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=WORK, clock=time.time,
@@ -245,8 +267,17 @@ def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=
                     _queue_undispatched_other(work, gap, token, clock)
                     return {'gap': gap, 'run': str(run), 'state': 'own-pr-queued', **prior_evidence}
             phase = 'workspace'
-            ref, present = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
+            ref, preflight = _prepare_files(work, run, ref, receipt, evidence, frontier_notes, batch_pin=batch_pin)
         phase = 'bind'
+        present = preflight['present']
+        if not present and preflight.get('blocked_imports'):
+            phase = 'canonical_import'
+            note.write_text(f'# {gap}\n\nAccepted pin: `{ref}`. The posted imports name files that are not plain '
+                            'files at this pin. No lead dispatched and no proof verdict. '
+                            '[Import preflight](race-dispatch.json).\n')
+            if expected_lease is not None:
+                _queue_import_blocked(work, gap, token, clock, ref, receipt_data)
+            return {'gap': gap, 'run': str(run), 'ref': ref, 'state': 'import-blocked'}
         if not present or expected_lease is None:
             current_token, _ = _current_receipt(work, gap, expected_lease, clock)
             if current_token != token:
@@ -295,7 +326,7 @@ def main():
     except (OSError, ValueError, sqlite3.Error):
         parser.exit(1, 'prepare: invalid input or private state I/O failure\n')
     print(json.dumps(result))
-    return 3 if result['state'] == 'settled' else 0
+    return 3 if result['state'] in ('settled', 'import-blocked') else 0
 
 
 if __name__ == '__main__':

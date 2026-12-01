@@ -51,11 +51,11 @@ class DispatchSweep(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def grant(self, generation, gap=GAP, *, expiry=NOW + 300, kind=None):
+    def grant(self, generation, gap=GAP, *, expiry=NOW + 300, kind=None, imports=()):
         token = str(UUID(int=generation))
         stem = gap.replace('-', '_')
         receipt = {'gap': {'id': gap, 'module': f'PEqualNP.Outside.{stem}',
-                           'file': f'lean/PEqualNP/Outside/{stem}.lean', 'statement': 'True', 'imports': []},
+                           'file': f'lean/PEqualNP/Outside/{stem}.lean', 'statement': 'True', 'imports': list(imports)},
                    'lease': {'id': token, 'expires_at': datetime.fromtimestamp(expiry, timezone.utc).isoformat()}}
         if kind is not None:
             receipt['gap']['kind'] = kind
@@ -80,7 +80,8 @@ class DispatchSweep(unittest.TestCase):
         data = json.loads(receipt.read())
         gap, lease = data['gap']['id'], data['lease']['id']
         self.calls.append((gap, lease))
-        return self.do_prepare(gap, run)
+        ref, present = self.do_prepare(gap, run)
+        return ref, {'present': present}
 
     @staticmethod
     def ready_files(gap, run):
@@ -466,6 +467,126 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(result['state'], 'settled')
         held = self.status()['held'][0]
         self.assertEqual((held['state'], held['release']), ('unprepared', None))
+
+    def import_repo(self):
+        self.base = self.work / 'proofs'
+        self.base.mkdir()
+        self.git('init', '-q', '--object-format=sha1', '--template=')
+        self.modules = self.base / 'lean/PEqualNP/Meta'
+        self.modules.mkdir(parents=True)
+        (self.modules / 'Sibling.lean').write_text('def sibling := 1\n')
+        return self.import_commit()
+
+    def git(self, *args):
+        return subprocess.check_output(['git', '-C', self.base, *args]).decode().strip()
+
+    def import_commit(self):
+        self.git('add', 'lean')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net', 'commit', '-qm', 'pin')
+        ref = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/upstream/main', ref)
+        return ref
+
+    @contextmanager
+    def real_import_preflight(self, pin, after_race=lambda: None):
+        run_command = subprocess.run
+
+        def command(args, *rest, **options):
+            if args[1] == prepare_grant.ROOT / 'race.py':
+                configure = ('import sys; from pathlib import Path; import race; '
+                             'race.BASE = Path(sys.argv.pop(1)); race.main()')
+                result = run_command([sys.executable, '-B', '-c', configure, self.base, *args[2:]],
+                                     *rest, **options)
+                after_race()
+                return result
+            if args[1] in (prepare_grant.ROOT / 'brief.py', prepare_grant.ROOT / 'proof.sh'):
+                # Runtime attachment and brief rendering are outside this token/commit probe.
+                return subprocess.CompletedProcess(args, 0)
+            return run_command(args, *rest, **options)
+
+        with (patch.object(prepare_grant, '_prepare_files', wraps=self.prepare_files),
+              patch.object(prepare_grant, '_fetch_pin', return_value=pin),
+              patch.object(subprocess, 'run', side_effect=command)):
+            yield
+
+    def test_listed_import_blocks_only_exact_automatic_generation(self):
+        self.import_repo()
+        (self.modules / 'Link.lean').symlink_to('Sibling.lean')
+        (self.modules.parent / 'Alias').symlink_to('Meta')
+        pin = self.import_commit()
+        imports = ['PEqualNP.Meta.Missing', 'PEqualNP.Meta.Link', 'PEqualNP.Alias.Sibling']
+        lease = self.grant(1, kind='prove', imports=imports)
+        with prepare_grant.ownership(self.work), self.real_import_preflight(pin):
+            manual = prepare_grant.prepare(GAP, None, None, work=self.work, clock=lambda: NOW)
+        self.assertEqual(manual['state'], 'import-blocked')
+        self.assertEqual(self.status()['held'][0]['state'], 'unprepared')
+        self.arm()
+        with self.real_import_preflight(pin), self.sweep() as sweep:
+            sweep.step()
+            result = sweep.in_flight[lease].result(timeout=5)
+            self.drain(sweep)
+        run = Path(result['run'])
+        report = json.loads((run / 'race-dispatch.json').read_text())
+        self.assertEqual(report['blocked_imports'], {
+            'PEqualNP.Meta.Missing': 'missing', 'PEqualNP.Meta.Link': 'not-plain',
+        })
+        self.assertFalse((run / 'tree').exists())
+        self.assertTrue(any(line.startswith(f'dispatch import-blocked {GAP} ') for line in self.messages))
+        with desk._local_writer(self.work) as db:
+            queued, = db.execute('SELECT lease, reason, program FROM release_queue')
+            self.assertEqual(tuple(queued), (lease, 'other', None))
+            self.assertFalse(desk._has_lead_jobs(db))
+            self.assertIsNone(db.execute('SELECT 1 FROM request').fetchone())
+            receipt = json.loads(db.execute('SELECT receipt FROM lease WHERE id=?', (lease,)).fetchone()[0])
+            self.assertEqual((receipt['gap']['imports'], receipt['lease']['terms']), (imports, {'kind': 'prove', 'level': 'solid'}))
+
+    def test_obsolete_import_pin_cannot_release_and_repaired_pin_prepares(self):
+        before = self.import_repo()
+        lease = self.grant(1, imports=['PEqualNP.Meta.Repaired'])
+        self.arm()
+        (self.modules / 'Repaired.lean').write_text('def repaired := 1\n')
+        after = self.import_commit()
+        with self.real_import_preflight(before), self.sweep() as sweep:
+            sweep.step()
+            error = sweep.in_flight[lease].exception(timeout=5)
+            self.assertIsInstance(error, prepare_grant.Ineligible)
+            self.assertIn('pin changed', str(error))
+        self.assertEqual(self.status()['held'][0]['state'], 'unprepared')
+        with self.real_import_preflight(after), self.sweep() as sweep:
+            sweep.step()
+            self.drain(sweep)
+        ready = self.status()['held'][0]
+        self.assertEqual((ready['state'], ready['ref'], ready['release']), ('ready', after, None))
+
+    def test_listed_import_does_not_settle_a_pending_action(self):
+        pin = self.import_repo()
+        lease = self.grant(1, imports=['PEqualNP.Meta.Missing'])
+        self.arm()
+
+        def pending_after_evidence():
+            with desk._local_writer(self.work) as db:
+                self.pending(db, GAP, lease)
+
+        with self.real_import_preflight(pin, pending_after_evidence), self.sweep() as sweep:
+            sweep.step()
+            self.assertIsInstance(sweep.in_flight[lease].exception(timeout=5), prepare_grant.Ineligible)
+        held = self.status()['held'][0]
+        self.assertEqual((held['state'], held['pending_action'], held['release']), ('fenced', True, None))
+
+    def test_unavailable_pinned_tree_cannot_be_used_as_missing_import(self):
+        pin = self.import_repo()
+        lease = self.grant(1, imports=['PEqualNP.Meta.Missing'])
+        self.arm()
+        tree = self.git('rev-parse', f'{pin}^{{tree}}')
+        (self.base / '.git/objects' / tree[:2] / tree[2:]).unlink()
+        with self.real_import_preflight(pin), self.sweep() as sweep:
+            sweep.step()
+            error = sweep.in_flight[lease].exception(timeout=5)
+            self.assertIsInstance(error, prepare_grant.PreparationFault)
+            self.assertEqual(error.phase, 'race')
+            self.drain(sweep)
+        self.assertTrue(any(line.startswith(f'dispatch fault {GAP} ') for line in self.messages))
+        self.assertIsNone(self.status()['held'][0]['release'])
 
     def test_independent_in_flight_and_release_during_preparation(self):
         first = self.grant(1)

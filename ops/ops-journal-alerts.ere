@@ -1,4 +1,5 @@
 dispatch fault
+dispatch import-blocked
 lifecycle blocked
 lifecycle .*fault
 lifecycle check-timeout
