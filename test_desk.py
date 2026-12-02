@@ -1162,6 +1162,48 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["wait_seconds"], 15)
         self.assertEqual(self.status()["capacity"]["upstream_slots"], 311)
 
+    def test_throttled_release_keeps_exact_decision_and_retries_after_its_floor(self):
+        first, second = [self.acquire(n) for n in (1, 2)]
+        start = self.now
+        token = str(UUID(int=1))
+        program = 'a' * 64
+        first_params = {"lease": token, "reason": "exhausted", "program": program}
+        self.cmd("queue-release", first, "exhausted", "--program", program)
+        self.cmd("queue-release", second, "missing_lemma")
+
+        self.run_schedule(arm=False, jumps=[], requests=[
+            (start, "release", first_params, reply({}, status=429)),
+            (start, "release", {"lease": str(UUID(int=2)), "reason": "missing_lemma"},
+             reply({"released": second, "reason": "missing_lemma"})),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], [])
+        self.assertEqual([row["gap"] for row in state["active"]], [first])
+        self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "exhausted"}])
+        self.cmd("release", first, "exhausted", "--program", program, code=2)
+        self.cmd("queue-release", first, "other", code=2)
+        self.run_schedule(arm=False, jumps=[start + desk.SPACING], requests=[
+            (start + desk.SPACING, "release", first_params,
+             reply({"released": first, "reason": "exhausted"})),
+        ])
+        self.assertEqual(self.status()["active"], [])
+        self.assertEqual(self.status()["queued_releases"], [])
+
+    def test_throttle_with_release_ack_fields_stays_fenced(self):
+        gap = self.acquire(1)
+        self.cmd("queue-release", gap, "missing_lemma")
+        start = self.now
+        self.run_schedule(arm=False, jumps=[start + desk.SPACING], requests=[
+            (start, "release", {"lease": str(UUID(int=1)), "reason": "missing_lemma"},
+             reply({"released": gap, "reason": "missing_lemma"}, status=429)),
+        ])
+        state = self.status()
+        pending, = state["pending"]
+        self.assertEqual((pending["gap"], pending["status"]), (gap, 429))
+        self.assertEqual(state["intake"]["blocker"], "pending_request")
+        self.cmd("release", gap, "missing_lemma", code=2)
+        self.assertEqual(state["queued_releases"], [])
+
     def test_uncertain_queued_release_moves_to_pending_and_is_not_replayed(self):
         gap = self.acquire(1)
         start = self.now

@@ -181,6 +181,8 @@ CREATE TABLE IF NOT EXISTS request (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, gap TEXT, lease TEXT, reason TEXT,
     sent REAL NOT NULL, floor REAL NOT NULL, received REAL, status INTEGER, body BLOB,
     evidence TEXT, outcome TEXT);
+CREATE INDEX IF NOT EXISTS release_retry ON request(lease,floor)
+    WHERE action='release' AND outcome='rate_limited';
 -- Keep the historical named mode distinguishable from ordinary and hard.
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
@@ -501,9 +503,15 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                 if quarantine := _quarantine_rows(db):
                     out["quarantined_intake"] = quarantine
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_queue'").fetchone():
-                out["queued_releases"] = [dict(r) for r in db.execute(
-                    "SELECT l.gap,q.reason,q.program FROM release_queue q JOIN lease l ON l.id=q.lease "
-                    "WHERE l.closed IS NULL ORDER BY q.queued,l.gap")]
+                out["queued_releases"] = [dict(r) for r in db.execute("""
+                    SELECT l.gap,q.reason,q.program,
+                        (SELECT max(r.floor) FROM request r WHERE r.lease=q.lease
+                         AND r.action='release' AND r.outcome='rate_limited') AS retry_at
+                    FROM release_queue q JOIN lease l ON l.id=q.lease
+                    WHERE l.closed IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM request r WHERE r.lease=q.lease AND r.action='release' AND r.outcome IS NULL
+                    ) ORDER BY q.queued,l.gap
+                """)]
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='intake'").fetchone():
                 out["intake_armed"] = bool(db.execute("SELECT coalesce(max(armed),0) FROM intake").fetchone()[0])
             out["intake_draining"] = _draining(db)
@@ -708,6 +716,8 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
     if reply.status == 429:
         body = response_object(reply.body)
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
+        if action == "release":
+            require(not body or "released" not in body, "throttle response carries possible release")
         if level is not None or proof_default:
             _selected_take(body, level, a["handle"], empty=True, throttled=True)
         return "rate_limited", 1
@@ -900,11 +910,18 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         db.execute("BEGIN IMMEDIATE")
         if action == "release":
             require(not _publication_busy(db, target), "target has a publication in progress")
-            # Validate and consume together; a local decision may have been
-            # queued since the network command acquired its lock.
+            # Keep the exact queued decision while its request is in flight.
+            # Pending fences it; only a definitive rejection makes it runnable again.
             queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?", (target,)).fetchone()
             require(queued is None or tuple(queued) == (reason, program),
                     "different release decision already queued for this lease")
+            retry_at = db.execute("""
+                SELECT max(floor) FROM request WHERE lease=? AND action='release' AND outcome='rate_limited'
+            """, (target,)).fetchone()[0]
+            if retry_at is not None and now < retry_at:
+                if scheduled:
+                    raise _ScheduleChanged
+                raise DeskError(f"release retry floor: wait {math.ceil(retry_at - now)} seconds")
         elif _latched_stop(db):
             raise _UpstreamStopped(_STOPPED)
         if action == "next" and _draining(db):
@@ -937,9 +954,6 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             if research is not None:
                 db.execute("INSERT INTO research_intake(signal,request,header) VALUES (?,?,?)",
                            (research, rid, header))
-        # Transfer release intent to the pending request atomically.
-        if action == "release":
-            db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
     req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
     try:
         reply = transport(action, params)
@@ -1113,6 +1127,9 @@ def recover(db, args, a, now, *, work=None):
             db.execute("UPDATE lease SET closed='inactive' WHERE id=? AND closed IS NULL", (token,))
             db.execute("DELETE FROM release_queue WHERE lease=?", (token,))
             db.execute("INSERT OR IGNORE INTO retired(id) VALUES(?)", (token,))
+        elif req["action"] == "release":
+            # As before, operator reconciliation is not an automatic retry.
+            db.execute("DELETE FROM release_queue WHERE lease=?", (req["lease"],))
         db.execute("UPDATE request SET outcome=?,evidence=? WHERE id=?", (disposition, evidence, req["id"]))
     return 0, "reconciled: " + disposition
 
@@ -1172,7 +1189,7 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="standby")
     pending = set(state.get("pending_on_active", ()))
     for row in state.get("queued_releases", ()):
-        if row["gap"] not in pending:
+        if row["gap"] not in pending and (row["retry_at"] is None or now >= row["retry_at"]):
             return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=row["gap"])
     if state.get("upstream_stop"):
         return _SchedulePlan(blocker="upstream_stop")
