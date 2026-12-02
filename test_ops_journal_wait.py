@@ -92,9 +92,7 @@ class JournalWakeTest(unittest.TestCase):
         self.assertEqual(self.cli("wait"), first_wake)  # Restart adopts, not skips or re-ingests.
         self.assertIn("not the pending page", self.cli("ack", "wrong", ok=False))
         self.assertIn("no automatic reset", self.cli("init", "--since", self.since, ok=False))
-        expected = self.native_matches((UNIT, PERFORMANCE, GAP_ALERTS))
-        self.assertIn(" contains-error: ordinary", "\n".join(expected))
-        self.assertIn(" alert exact fixture gap reference", "\n".join(expected))
+        expected = self.native_matches((UNIT,))
         self.assertTrue(any(line.startswith(" ") and "failed fixture" in line for line in expected))
         seen = []
         cursor = None
@@ -107,8 +105,24 @@ class JournalWakeTest(unittest.TestCase):
             seen.extend(page["lines"])
             self.assertEqual(self.cli("ack", cursor), {"ack": cursor})
         self.assertEqual(seen, expected)
+        self.assertNotIn("contains-error", "\n".join(seen))
+        self.assertNotIn("alert exact fixture gap reference", "\n".join(seen))
         self.assertIsNone(self.cli("pending"))
         self.assertIn("not the pending page", self.cli("ack", cursor, ok=False))
+
+    def test_discussion_notifications_are_muted_but_pr_feedback_and_auth_faults_wake(self):
+        github = "pnp-ec2-github-alerts.service"
+        discussion = "github inbox alert #1 participating thread: https://github.com/open-goat/pequalnp-proofs/discussions/105453"
+        proof = "github inbox alert #2 participating thread: https://github.com/open-goat/pequalnp-proofs/pull/143897"
+        fault = "github inbox poll failed: authentication unavailable"
+        self.ingest([(github, "fixture", discussion), (github, "fixture", proof),
+                     (github, "fixture", fault)])
+        self.initialize()
+        self.cli("wait")
+        lines = "\n".join(self.cli("pending")["lines"])
+        self.assertNotIn(discussion, lines)
+        self.assertIn(proof, lines)
+        self.assertIn(fault, lines)
 
     def test_idle_wait_exclusive_then_real_append(self):
         self.ingest([(UNIT, "fixture", "routine before idle")])
@@ -127,7 +141,7 @@ class JournalWakeTest(unittest.TestCase):
                         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertIn("active waiter", self.cli("wait", ok=False))
                 self.assertIsNone(self.cli("pending"))
-                self.ingest([(PERFORMANCE, "fixture", "error real idle append")])
+                self.ingest([(UNIT, "fixture", "error real idle append")])
                 stdout, stderr = proc.communicate(timeout=6)
                 self.assertEqual(proc.returncode, 0, stderr)
                 self.assertEqual(json.loads(stdout)["lines"], 1)

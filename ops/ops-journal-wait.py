@@ -19,13 +19,9 @@ UNITS = (
     "pnp-ec2-dispatch.service",
     "pnp-ec2-lifecycle.service",
     "pnp-ec2-github-alerts.service",
-    "pnp-ec2-github-discussions.service",
-    "pnp-ec2-github-gap-alerts.service",
     "pnp-ec2-policy.service",
-    "pnp-ec2-high-point-proofs.service",
-    "pnp-gleam-leader-discussions.service",
-    "pnp-ec2-frontier-review-feed.service",
     "pnp-ec2-repair.service",
+    "pnp-ec2-prune.service",
 )
 PATTERNS = Path(__file__).with_name("ops-journal-alerts.ere")
 PAGE = 16
@@ -120,7 +116,9 @@ def matching_lines(journal, ids):
     result = run(["grep", "-E", "-f", str(PATTERNS)], input=body + b"\n")
     if result.returncode not in (0, 1):
         raise Refused(f"journal alert matcher failed (exit {result.returncode})")
-    return result.stdout.decode().splitlines()
+    return [line for line in result.stdout.decode().splitlines()
+            if "github inbox alert #" not in line
+            or "https://github.com/open-goat/pequalnp-proofs/pull/" in line]
 
 
 def wait_for_entry(journal, start, prior):
