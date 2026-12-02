@@ -22,6 +22,8 @@ PUBLICATION_PHASES = ("ready", "push_pending", "pushed", "pr_wait", "pr_pending"
 CHECK_CANCELLING = "check_cancelling"
 OPERATIONAL = ("queued", "checking", CHECK_CANCELLING, *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
+_TERMINAL_PHASES = (*LEAD_PHASES, "queued", "checking", "ready", "blocked")
+_TERMINAL_EVIDENCE = "Public /desk/step confirmed not_open for this exact assigned gap."
 WORKER_FIELDS = frozenset({"ready", "commit_sha", "pr", "message"})
 BASE_SHA = re.compile(r"[a-f0-9]{40}")
 SOURCE_SHA = re.compile(r"[a-fA-F0-9]{64}")
@@ -544,6 +546,92 @@ def _current_job(db, work, job, now):
     return row if row is not None and _live_worker(row, now, _authorization(work)) else None
 
 
+def _terminal_eligible(db, row, authority, now):
+    return (_live_worker(row, now, authority["retired"])
+            and row["commit_sha"] is None and row["pr"] is None
+            and not desk._publication_fenced(authority, row["gap"])
+            and not db.execute("SELECT 1 FROM request WHERE outcome IS NULL"
+                               " AND (lease=? OR (lease IS NULL AND gap=?))",
+                               (row["lease"], row["gap"])).fetchone())
+
+
+def terminal_targets(work, now=None):
+    """Snapshot exact dispatched generations before the public read, never their receipts."""
+    now = _now(now)
+    with _reader(work) as db:
+        if db is None or not _has_table(db) or desk._latched_stop(db):
+            return []
+        a = desk.authority(work)
+        phases = ",".join("?" for _ in _TERMINAL_PHASES)
+        rows = db.execute(SELECT_JOB + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
+                          " ORDER BY l.expiry,l.gap", (*_TERMINAL_PHASES, now))
+        return [{k: row[k] for k in ("gap", "lease", "run", "revision", "source_sha")}
+                for row in rows if _terminal_eligible(db, row, a, now)]
+
+
+def apply_terminal(work, target, *, owned_check, now=None):
+    """After an exact positive desk read, fence only the observed generation and revision."""
+    try:
+        desk._guard_stop(work)
+    except desk._UpstreamStopped:
+        return False
+    with desk._local_writer(work) as db:
+        if desk._latched_stop(db):
+            return False
+        now = _now(now)
+        row = db.execute(SELECT_JOB + " WHERE j.lease=? AND l.gap=? AND j.run=? AND j.revision=?",
+                         (target["lease"], target["gap"], target["run"], target["revision"])).fetchone()
+        if (row is None or row["phase"] not in _TERMINAL_PHASES or row["source_sha"] != target["source_sha"]
+                or not _terminal_eligible(db, row, desk.authority(work), now)):
+            return False
+        if row["phase"] == "checking":
+            if owned_check:
+                db.execute("UPDATE lead_job SET phase=?,reason='other',evidence=?,message=? WHERE lease=?",
+                           (CHECK_CANCELLING, _TERMINAL_EVIDENCE, _TERMINAL_EVIDENCE, row["lease"]))
+            return False
+        _queue_terminal(db, row, now)
+        return True
+
+
+def _queue_terminal(db, row, now):
+    desk._queue_release(db, row["gap"], "other", None, now)
+    db.execute("UPDATE lead_job SET phase='release',reason='other',evidence=?,message=? WHERE lease=?",
+               (_TERMINAL_EVIDENCE, _TERMINAL_EVIDENCE, row["lease"]))
+
+
+def ended_dispatches(work, now=None):
+    """Read terminal states for held and recently dispatched original generations."""
+    now = _now(now)
+    with _reader(work) as db:
+        if db is None or not _has_table(db):
+            return []
+        rows = db.execute("""
+            WITH recent AS (SELECT lease FROM dispatched ORDER BY rowid DESC LIMIT 32),
+            watched AS (
+                SELECT lease FROM recent
+                UNION SELECT l.id FROM lease l JOIN dispatched d ON d.lease=l.id WHERE l.closed IS NULL
+            )
+            SELECT l.id AS lease,l.gap,j.run,j.revision,j.source_sha AS source_sha,l.closed,l.expiry
+            FROM watched w JOIN lease l ON l.id=w.lease JOIN lead_job j ON j.lease=l.id
+            WHERE l.closed IS NOT NULL OR l.expiry<=?
+            """, (now,))
+        events = []
+        for row in rows:
+            closed = row["closed"]
+            if closed in desk.REASONS:
+                state, source = "released", "desk release acknowledgment: " + closed
+            elif closed == "gone":
+                state, source = "lost", "correlated desk HTTP 410 for original lease"
+            elif closed in ("inactive", "superseded"):
+                state, source = closed, "desk journal: " + closed
+            elif closed is None:
+                state, source = "expired", "last confirmed lease expiry elapsed; not a release acknowledgment"
+            else:
+                continue
+            events.append((row, state, source))
+        return events
+
+
 def _check_cancellable(db, work, row, now):
     return (row is not None and _live_worker(row, now, _authorization(work))
             and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
@@ -575,7 +663,7 @@ def request_check_cancel(work, run, revision, sha256, evidence, now=None):
 
 
 def finish_check_cancel(work, job, now=None):
-    """Record operator repair only after the verifier owner confirms no child remains."""
+    """Finish repair or terminal release only after the verifier owner confirms no child remains."""
     if job["phase"] != CHECK_CANCELLING or desk._observe_stop(work):
         return False
     with desk._local_writer(work) as db:
@@ -583,11 +671,17 @@ def finish_check_cancel(work, job, now=None):
         row = _current_job(db, work, job, now)
         if not _check_cancellable(db, work, row, now) or row["source_sha"] != job["source_sha"]:
             return False
+        terminal = row["reason"] == "other" and row["evidence"] == _TERMINAL_EVIDENCE
+        if terminal and not _terminal_eligible(db, row, desk.authority(work), now):
+            return False
         message = _diagnostic(row, f"Operator stopped this check; no checker verdict. {row['message']}")
         db.execute(CANCELLED_CHECK_SCHEMA)
         db.execute("""INSERT INTO lead_cancelled_check
             SELECT lease,revision,source,source_sha,? FROM lead_job WHERE lease=?""", (now, row["lease"]))
-        db.execute("UPDATE lead_job SET phase='repair',message=? WHERE lease=?", (message, row["lease"]))
+        if terminal:
+            _queue_terminal(db, row, now)
+        else:
+            db.execute("UPDATE lead_job SET phase='repair',message=? WHERE lease=?", (message, row["lease"]))
         _mark_timing(db, row, "check_finished_at", now)
         return True
 

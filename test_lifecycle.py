@@ -433,6 +433,15 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.query("SELECT reason FROM release_queue"), [])
 
     def test_cancel_active_check_reaps_only_owned_group_before_operator_repair(self):
+        self._assert_scoped_check_cancel("repair")
+
+    def test_terminal_monitor_reaps_only_the_original_checker_before_release(self):
+        self._assert_scoped_check_cancel("terminal")
+
+    def test_desk_loss_reaps_only_the_original_checker_without_a_release(self):
+        self._assert_scoped_check_cancel("lost")
+
+    def _assert_scoped_check_cancel(self, route):
         lease, _, run, cap = self.issue()
         other_gap = "L-meta-43"
         other_lease, _ = self.grant(2, gap=other_gap)
@@ -473,11 +482,32 @@ with (root / 'child.lock').open('ab') as f:
         requested = False
         digest = sha256(SOURCE).hexdigest()
         deadline = time.monotonic() + 7
+        probe_positive = False
+        self.step_status.side_effect = lambda gap: probe_positive and gap == GAP
         runner = Runner(self.work, clock=lambda: self.now)
 
         def tick(_interval):
-            nonlocal requested
-            if not requested and all((scope / "started").exists() for scope in (run, other_run)):
+            nonlocal requested, probe_positive
+            both_started = all((scope / "started").exists() for scope in (run, other_run))
+            if route == "terminal" and both_started:
+                probe_positive = True
+                if self.inspect(cap)["phase"] == lifecycle.CHECK_CANCELLING:
+                    self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+                    requested = True
+            if route == "lost" and both_started and not requested:
+                with desk._local_writer(self.work) as db:
+                    desk.apply_reply(db, {"action": "beat", "lease": lease, "gap": GAP},
+                                     desk.Reply(410, None, b""), self.now, self.auth, self.now)
+                requested = True
+            if route == "lost" and requested and not locked(run):
+                self.assertTrue(locked(other_run))
+                self.assertEqual(self.inspect(other_cap)["phase"], "checking")
+                self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+                self.assertTrue(self.inspect(cap)["stale"])
+                self.assertEqual(self.query("SELECT source FROM lead_job WHERE lease=?", lease)[0][0], SOURCE)
+                (other_run / "exit").touch()
+                raise InterruptedError
+            if route == "repair" and not requested and both_started:
                 before = next(job for job in self.jobs() if job["lease"] == lease)
                 self.assertEqual(before["phase"], "checking")
                 with self.assertRaisesRegex(desk.DeskError, "exact live active check"):
@@ -493,19 +523,27 @@ with (root / 'child.lock').open('ab') as f:
                 self.assertFalse(self.transition(before, "ready", ready={}))
                 self.assertFalse(lifecycle.check_timed_out(self.work, before, "late", now=self.now))
                 requested = True
-            if self.inspect(cap)["phase"] == "repair":
+            phase = self.inspect(cap)["phase"]
+            if (route, phase) in (("terminal", "release"), ("repair", "repair")):
                 self.assertFalse(locked(run))
                 self.assertTrue(locked(other_run))
                 self.assertEqual(self.inspect(other_cap)["phase"], "checking")
-                self.assertIn("no checker verdict", self.inspect(cap)["message"])
                 log = self.work / "verify" / "lifecycle" / run.name / "1" / "check.log"
                 self.assertIn("checker child started", log.read_text())
                 self.assertIn("stopped by operator", log.read_text())
+                archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
+                self.assertEqual(tuple(archived), (lease, 1, SOURCE, digest))
+                if route == "terminal":
+                    self.assertTrue(requested)
+                    self.assertEqual([tuple(r) for r in self.query("SELECT lease,reason FROM release_queue")],
+                                     [(lease, "other")])
+                    self.assertIn("not_open", self.inspect(cap)["message"])
+                    (other_run / "exit").touch()
+                    raise InterruptedError
+                self.assertIn("no checker verdict", self.inspect(cap)["message"])
                 updated = SOURCE + b"\n-- corrected\n"
                 self.write_candidate(run, updated)
                 self.assertEqual(self.submit(cap, data=updated)["revision"], 2)
-                archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
-                self.assertEqual(tuple(archived), (lease, 1, SOURCE, digest))
                 self.assertEqual(self.query("SELECT * FROM release_queue"), [])
                 (other_run / "exit").touch()
                 raise InterruptedError
@@ -518,6 +556,7 @@ with (root / 'child.lock').open('ab') as f:
         with (patch.object(publisher, "_sandbox_runtime", return_value=(None, None)),
               patch.object(publisher, "_prepare", side_effect=lambda _w, _a, job, _g, _r: (BASE, job["gap"], None, None)),
               patch.object(publisher, "_sandbox", side_effect=sandbox),
+              patch.object(lifecycle_runner, "monotonic", side_effect=lambda: time.monotonic() * 10000),
               patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
               self.assertRaises(InterruptedError)):
             runner.run(2)
@@ -643,6 +682,86 @@ with (root / 'child.lock').open('ab') as f:
                 self.assertEqual((status["phase"], status["reason"], status["release"]), ("release", "other", "queued"))
                 self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
                 self.assertIn(BASE, status["message"])
+
+    def test_working_terminal_survey_keeps_unknown_and_rechecks_exact_generation(self):
+        lease, _, run, cap = self.issue()
+        seen = Event()
+        positive = Event()
+
+        def observe(_gap):
+            result = positive.is_set()
+            seen.set()
+            return result
+
+        self.step_status.side_effect = observe
+        runner = Runner(self.work, clock=lambda: self.now,
+                        transport=lambda *_: self.fail("monitor took desk transport"))
+        deadline = time.monotonic() + 3
+
+        def tick(_interval):
+            if self.inspect(cap)["phase"] == "release":
+                self.assertEqual([tuple(r) for r in self.query("SELECT lease,reason FROM release_queue")],
+                                 [(lease, "other")])
+                raise InterruptedError
+            self.assertLess(time.monotonic(), deadline)
+            if seen.is_set():
+                self.assertIsNone(self.inspect(cap)["release"])
+                positive.set()
+            time.sleep(.02)
+
+        out = StringIO()
+        with (patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
+              patch.object(lifecycle_runner, "monotonic", side_effect=lambda: time.monotonic() * 10000),
+              redirect_stdout(out), self.assertRaises(InterruptedError)):
+            runner.run()
+        notice, = alert_lines(out.getvalue())
+        self.assertIn(f'"generation":"{sha256(lease.encode()).hexdigest()}"', notice)
+        self.assertIn(f'"run":"{run.name}","revision":0', notice)
+        self.assertNotIn(lease, notice)
+
+    def test_terminal_rejects_late_result_after_candidate_change_pending_effect_or_reoffer(self):
+        lease, _, run, cap = self.issue()
+        old, = lifecycle.terminal_targets(self.work, now=self.now)
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertFalse(lifecycle.apply_terminal(self.work, old, owned_check=False, now=self.now))
+        current, = lifecycle.terminal_targets(self.work, now=self.now)
+        with desk._local_writer(self.work) as db:
+            db.execute("INSERT INTO request(id,action,gap,lease,sent,floor) VALUES(?,?,?,?,?,?)",
+                       ("unknown-beat", "beat", GAP, lease, self.now, self.now))
+        self.assertFalse(lifecycle.apply_terminal(self.work, current, owned_check=False, now=self.now))
+        self.assertEqual(lifecycle.terminal_targets(self.work, now=self.now), [])
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE request SET outcome='renewed' WHERE id='unknown-beat'")
+        self.assertTrue(self.transition(self.job(), "ready", ready={}))
+        self.assertTrue(self.transition(self.job(), "push_pending", commit_sha=BASE))
+        self.assertFalse(lifecycle.apply_terminal(self.work, current, owned_check=False, now=self.now))
+        with desk._local_writer(self.work) as db:
+            desk.apply_reply(db, {"action": "beat", "lease": lease, "gap": GAP},
+                             desk.Reply(410, None, b""), self.now, self.auth, self.now)
+        replacement, _ = self.grant(2)
+        next_run = self.run_dir("replacement")
+        next_cap = lifecycle.issue(self.work, GAP, replacement, next_run, BASE, now=self.now)
+        self.ack(next_run)
+        self.assertFalse(lifecycle.apply_terminal(self.work, current, owned_check=False, now=self.now))
+        self.assertEqual(self.inspect(next_cap)["phase"], "working")
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual([(r["lease"], s) for r, s, _ in lifecycle.ended_dispatches(self.work, now=self.now)],
+                         [(lease, "lost")])
+
+    def test_grant_end_distinguishes_expiry_from_confirmed_release(self):
+        lease, _, _, cap = self.issue()
+        self.finish(cap)
+        future = self.now + 3601
+        expired, = lifecycle.ended_dispatches(self.work, now=future)
+        self.assertEqual(expired[1], "expired")
+        self.assertIn("not a release acknowledgment", expired[2])
+        with desk._local_writer(self.work) as db:
+            desk.apply_reply(db, {"action": "release", "lease": lease, "gap": GAP, "reason": "missing_lemma"},
+                             desk.Reply(200, None, json.dumps({"released": GAP, "reason": "missing_lemma"})),
+                             self.now, self.auth, self.now)
+        released, = lifecycle.ended_dispatches(self.work, now=future)
+        self.assertEqual((released[0]["lease"], released[1]), (lease, "released"))
 
     def test_exact_terminal_step_settles_before_build_or_fork_write(self):
         for stage in ("check", "push"):

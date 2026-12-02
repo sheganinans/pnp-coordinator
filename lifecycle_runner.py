@@ -1,11 +1,13 @@
 """Run the trusted side of lead completion; no proof lead receives network credentials."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import time
+from time import monotonic
 
 import _upstream_controls as upstream
 import desk
@@ -16,6 +18,7 @@ import own_publication
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
+TERMINAL_INTERVAL = 30
 CHECK_SLOTS = 2
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
 PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
@@ -275,6 +278,27 @@ class Runner:
     def _check_identity(job):
         return job['run'], job['revision'], job['source_sha']
 
+    def _terminal_notice(self, job, *, checker_reaped=False):
+        self._notice(job, 'terminal', release='queued', evidence='desk/step HTTP 200 exact gap not_open',
+                     generation=self._generation(job), checker_reaped=checker_reaped)
+
+    @staticmethod
+    def _generation(job):
+        return sha256(job['lease'].encode('ascii')).hexdigest()
+
+    def _notice_ended_dispatches(self, seen, checking):
+        current = set()
+        for job, state, evidence in lifecycle.ended_dispatches(self.work, now=self.clock()):
+            identity = job['lease'], state
+            current.add(identity)
+            if identity not in seen:
+                self._notice(job, 'grant-ended', state=state, evidence=evidence,
+                             expiry=job['expiry'], generation=self._generation(job))
+                owned = checking.get(job['lease'])
+                if owned is not None and owned[0] == self._check_identity(job):
+                    owned[1].requested.set()
+        return current
+
     def _cancel_requested_checks(self, jobs, checking, reaped):
         pending = {}
         for job in jobs:
@@ -287,18 +311,25 @@ class Runner:
                 owned[1].requested.set()
             elif reaped.get(lease) == identity:
                 if lifecycle.finish_check_cancel(self.work, job, now=self.clock()):
-                    self._notice(job, 'repair')
+                    if job['reason'] == 'other':
+                        self._terminal_notice(job, checker_reaped=True)
+                    else:
+                        self._notice(job, 'repair')
                 else:
                     pending[lease] = identity
         return pending
 
     def run(self, check_slots=CHECK_SLOTS):
         with desk._desk_lock(self.work, 'lifecycle.lock', 'another lifecycle runner is active'):
-            with ThreadPoolExecutor(check_slots + 1) as pool:
+            with ThreadPoolExecutor(check_slots + 2) as pool:
                 checking = {}
                 reaped = {}
                 publication = None
+                ended = set()
                 recovery = {}
+                next_survey = 0
+                targets = iter(())
+                probe = None
                 previous_stop = None
                 decoder = ('queued', 'checking')
                 print(f'lifecycle ready ({check_slots} check slots)', flush=True)
@@ -312,6 +343,21 @@ class Runner:
                     if publication is not None and publication.done():
                         publication.result()
                         publication = None
+                    ended = self._notice_ended_dispatches(ended, checking)
+                    # Consume each positive reply before the next lookup. No desk
+                    # transport, checker or publication slot is used for these GETs.
+                    if probe is not None and probe[1].done():
+                        target, result = probe
+                        probe = None
+                        try:
+                            if result.result():
+                                owned = checking.get(target['lease'])
+                                if lifecycle.apply_terminal(
+                                        self.work, target, now=self.clock(),
+                                        owned_check=owned is not None and owned[0] == self._check_identity(target)):
+                                    self._terminal_notice(target)
+                        except LOCAL_FAILURE:
+                            self._notice(target, 'terminal-monitor fault')
                     # Read after reaping so a completed check cannot be relaunched
                     # from a snapshot taken before its final journal transition.
                     now = self.clock()
@@ -325,6 +371,17 @@ class Runner:
                     if stopped and stopped != previous_stop:
                         desk._observe_stop(self.work)
                     previous_stop = stopped
+                    if not stopped and probe is None:
+                        target = next(targets, None)
+                        if target is None and monotonic() >= next_survey:
+                            next_survey = monotonic() + TERMINAL_INTERVAL
+                            try:
+                                targets = iter(lifecycle.terminal_targets(self.work, now=now))
+                            except LOCAL_FAILURE:
+                                print('lifecycle terminal-monitor fault: held snapshot unavailable', flush=True)
+                            target = next(targets, None)
+                        if target is not None:
+                            probe = target, pool.submit(upstream.terminal_step, target['gap'])
                     if not stopped:
                         for job in jobs:
                             if len(checking) == check_slots:

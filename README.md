@@ -283,7 +283,7 @@ Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2
   "command": "exec python3 -u lifecycle_runner.py run",
   "pty": true,
   "ready": {"log": "^lifecycle ready", "timeout": 15},
-  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |check-timeout |reconcile |final_beat_)"
+  "notify": "^lifecycle (submitted |confirmed |blocked |settled |repair |check-timeout |reconcile |final_beat_|terminal |grant-ended )"
 }
 ```
 
@@ -338,6 +338,10 @@ python3 lifecycle_runner.py cancel-check "$RUN" --revision N --sha256 "$OLD_SHA"
 `check_cancelling` fences off readiness and release-on-timeout but does not mean the process stopped. The runner signals only its own matching checker group and keeps that slot occupied until the attempt is reaped. The final transition archives the frozen bytes and records `repair` with an operator/no-verdict diagnostic. If a candidate defect prompted cancellation, the original Worker can submit corrected bytes. If the exact path is already accepted, use the existing scoped settlement and release; do not submit a replacement. If a runner restart leaves no owned attempt to reconcile, the phase stays parked: do not launch or signal another check or infer the old process is gone.
 
 Once the exact transition commits, local `repair`, `blocked`, `check-timeout` and `reconcile` notices carry a run basename and revision. A reconciliation notice also carries the pending phase; read the journal status for the diagnostic rather than parsing raw compiler or remote text. Deduplicate by topic, run, revision and pending phase, then check the authoritative row. Timeout becomes `release` with `out_of_time`, not `repair`; pending does not authorize replay. Older unstructured notices prompt an inventory check, not routing by gap alone. Only notify the original Worker for a still-current `repair`, and keep exact-head upstream feedback separate. A matched notice is not proof a designated idle turn handled it.
+
+The lifecycle resident samples exact dispatched held gaps with a single read-only `/desk/step` request at a time (at most one sweep per 30 seconds, or slower if the previous sweep is still running). Only HTTP 200 with the same gap and `state=not_open` can queue `other`. Recheck generation, run, revision, live lease, STOP, and the absence of pending desk or publication effects before committing. An owned active checker is fenced and reaped before release; its frozen bytes are retained. This is not a mathematical verdict or an acknowledgment that the desk released the lease.
+
+Main must handle `lifecycle terminal` (`not_open`, release only queued) and `lifecycle grant-ended` (journal-confirmed release or loss, local expiry, inactive or superseded) separately. Join the run, revision and SHA-256 generation fingerprint to the authoritative local journal and exact originally dispatched native job. Never route by gap alone or assume a delayed expiry still holds. Message that worker directly via Main's `agent://EXACT_JOB` with the observed state, instruct it to stop proof, checks and publication and retain its evidence, then stop only that matching subtree via `proc://EXACT_JOB/kill`. Never cancel a later reoffer or use an uncertain write as release confirmation. Enqueue is not a model read acknowledgment. A runner restart may repeat end notices for up to the latest 32 dispatches; reconcile with the actual Main inventory, deduplicate before acting, and keep the existing journal receiver and lease reconciliation.
 
 Only the publisher adds the upstream-required `Lease:` line for the exact verified generation. It checks that line before treating a PR as submitted; no other receipt data enters the PR.
 
