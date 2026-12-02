@@ -1258,6 +1258,61 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return original["id"], missing[0]["id"]
 
+    def test_three_holds_and_one_uncertain_take_can_fill_exactly_one_slot(self):
+        for n in range(1, 4):
+            self.acquire(n)
+        self.advance()
+        now = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        self.run_schedule(jumps=[now + 15, now + 30], requests=[
+            (now, "next", params, TimeoutError()),
+            (now + 15, "next", params, reply(receipt(4))),
+        ])
+        state = self.status()
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual(state["quarantined_intake"], [state["pending"][0]["id"]])
+        self.assertEqual(len(state["active"]), 4)
+
+    def test_four_holds_charge_uncertain_take_and_release_until_confirmed(self):
+        for n in range(1, 5):
+            self.acquire(n)
+        self.advance()
+        now = self.now
+        params = {"handle": desk.HANDLE, "another": "1"}
+        self.run_schedule(jumps=[now + 15], requests=[(now, "next", params, TimeoutError())])
+        [take] = self.status()["pending"]
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+        self.cmd("queue-release", "L-meta-4", "other")
+        lease = str(UUID(int=4))
+        self.run_schedule(jumps=[now + 30], requests=[
+            (now + 15, "release", {"lease": lease, "reason": "other"}, TimeoutError()),
+        ])
+        state = self.status()
+        self.assertEqual(state["intake"]["blocker"], "at_capacity")
+        self.assertEqual(state["quarantined_intake"], [take["id"]])
+        release = next(row for row in state["pending"] if row["action"] == "release")
+        self.cmd("recover", release["id"], "--evidence",
+                 self.evidence(release, lease=lease, status=200, body={"released": "L-meta-4", "reason": "other"}))
+        self.advance()
+        self.run_schedule(jumps=[], requests=[(self.now, "next", params, reply(receipt(5)))])
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+
+    def test_recovered_fifth_grant_replaces_its_unknown_take_charge(self):
+        for n in range(1, 5):
+            self.acquire(n)
+        self.advance()
+        before = len(self.calls)
+        with patch.object(desk, "finish", side_effect=StopSchedule):
+            with self.assertRaises(StopSchedule):
+                self.cmd("next", response=reply(receipt(5)))
+        status = self.status()
+        [pending] = status["pending"]
+        self.assertEqual(len(status["active"]), 4)
+        self.cmd("recover", pending["id"])
+        status = self.status()
+        self.assertEqual((len(status["active"]), status["pending"]), (5, []))
+        self.assertEqual(len(self.calls), before + 1)
+
     def test_release_timeout_and_quarantine_allow_fresh_grants_and_an_exact_reoffer(self):
         gap = self.acquire(1)
         self.advance()

@@ -333,8 +333,14 @@ def _isolated_requests(db, fences):
     return set(_quarantine_rows(db)) | {r["id"] for r in fences.values()}
 
 
-def _uses_slot(fence, now):
-    return fence is None or (fence["action"] == "beat" and fence["expiry"] > now)
+def _slots_used(active, pending, *, resolving=None):
+    # A beat or release belongs to its existing hold; only an unresolved take
+    # can represent an additional lease. Exclude the take being resolved.
+    return len(active) + sum(r["action"] == "next" and r["id"] != resolving for r in pending)
+
+
+def _pending_takes(db):
+    return db.execute("SELECT id,action FROM request WHERE outcome IS NULL AND action='next'")
 
 
 def _draining(db):
@@ -708,17 +714,20 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
             "duplicate or retired lease identity")
         fences = _lease_fences(db)
         active = held(db)
-        require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
-                "confirmed lease capacity exceeded")
+        replaced = 0
         for old in active:
             if old["gap"].replace("-", "_") != gap.replace("-", "_"):
                 continue
             fence = fences.get(old["id"])
             # A fresh generation can replace the old local binding without
             # resolving its old request or claiming the remote release landed.
-            require(old["gap"] == gap and fence is not None and not _uses_slot(fence, now) and expiry > now
+            require(old["gap"] == gap and fence is not None
+                    and (fence["action"] == "release" or fence["expiry"] <= now) and expiry > now
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
+            replaced += 1
+        require(_slots_used(active, _pending_takes(db), resolving=req["id"]) - replaced < CAPACITY,
+                "lease capacity exceeded")
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         if requested is not None:
             # A historical named request can still be recovered in place.
@@ -775,8 +784,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     if action == "next":
         fences = _lease_fences(db) if scheduled else {}
         isolated = _isolated_requests(db, fences) if scheduled else set()
-        require(sum(_uses_slot(fences.get(r["id"]), now) for r in active) < CAPACITY,
-                "five confirmed leases already held")
+        require(_slots_used(active, _pending_takes(db)) < CAPACITY, "five occupied or uncertain lease slots")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
         carried = a.get("legacy_fences", {}).get("another", False)
         require(not (isolated or carried) or not args.hard,
@@ -1100,8 +1108,7 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="disarmed")
     if state.get("intake_draining"):
         return _SchedulePlan(blocker="draining")
-    if sum(not lease.get("release_fenced") and (not lease.get("beat_fenced") or lease["expiry"] > now)
-           for lease in active) >= CAPACITY:
+    if _slots_used(active, state["pending"]) >= CAPACITY:
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
@@ -1193,7 +1200,8 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 except _ScheduleChanged:
                     continue
                 if args.command == "next":
-                    filled = message.startswith("grant ") and len(state["active"]) == CAPACITY - 1
+                    filled = (message.startswith("grant ")
+                              and _slots_used(state["active"], state["pending"]) == CAPACITY - 1)
                     hard_next = with_hard and not args.hard and not filled and not args.ordinary_only
             if args.command == "release":
                 message = f"release {message} {args.gap}"
