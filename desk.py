@@ -787,10 +787,12 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         proof_default = not args.hard and getattr(args, "proof_default", False)
         if args.hard:
             params["hard"] = "1"
-        elif not proof_default:
-            selector = getattr(args, "level", None) or "solid"
-            require(selector in ("solid", "warmup"), "invalid ordinary take level")
-            params.update(kind="prove", level=selector)
+        else:
+            params["kind"] = "prove"
+            if not proof_default:
+                selector = getattr(args, "level", None) or "solid"
+                require(selector in ("solid", "warmup"), "invalid ordinary take level")
+                params["level"] = selector
     else:
         gap = args.gap
         target = next((r["id"] for r in active if r["gap"] == gap), None)
@@ -1216,7 +1218,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     selection.add_argument("--level", choices=("solid", "warmup"),
                            help="level for the selected ordinary take (default: solid)")
     selection.add_argument("--proof-default", action="store_true",
-                           help="omit kind and level using the desk's default prove lane; no hard fallback")
+                           help="request prove explicitly without a level selector; no hard fallback")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")

@@ -159,9 +159,9 @@ class DeskCommands(unittest.TestCase):
                 self.assertNotIn(params["lease"], log)
         return log
 
-    def test_default_prove_accepts_all_levels_without_adding_selectors_or_hard_fallback(self):
+    def test_default_prove_selects_prove_at_all_levels_without_hard_fallback(self):
         start = self.now
-        params = {"handle": desk.HANDLE}
+        params = {"handle": desk.HANDLE, "kind": "prove"}
         another = params | {"another": "1"}
         levels = ("warmup", "solid", "hard", "open")
         self.run_schedule(proof_default=True, ordinary_only=False, jumps=[start + 15 * n for n in range(1, 5)],
@@ -171,24 +171,34 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual({row["gap"] for row in self.status()["active"]},
                          {f"L-meta-{i}" for i in range(1, 5)})
 
-    def test_default_prove_rejects_unsupported_reply_and_recovery_uses_same_contract(self):
+    def test_default_prove_fileless_value_requires_exact_inactivity_and_never_dispatches(self):
         body = receipt(1, "open")
+        body["gap"] = {"id": body["gap"]["id"], "kind": "value", "value_max": 16, "value_holes": 2,
+                       "template": "@@VALUE@@ = @@VALUE@@", "file_form": "lean/PEqualNP/Outside/V_meta_1__k<k>.lean"}
         body["lease"]["terms"]["kind"] = "value"
-        self.run_schedule(proof_default=True, jumps=[],
-                          requests=[(self.now, "next", {"handle": desk.HANDLE}, reply(body))])
+        params = {"handle": desk.HANDLE, "kind": "prove"}
+        self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", params, reply(body))])
         [pending] = self.status()["pending"]
         self.cmd("recover", pending["id"], code=2)
         self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, outcome="not_applied"), code=2)
-        self.assertEqual(self.status()["active"], [])
+        wrong = self.evidence(pending, outcome="inactive", affected_lease=str(UUID(int=2)),
+                              affected_gap=body["gap"]["id"])
+        self.cmd("recover", pending["id"], "--evidence", wrong, code=2)
+        self.assertEqual((self.status()["pending"], self.status()["active"]), ([pending], []))
+        exact = self.evidence(pending, outcome="inactive", affected_lease=body["lease"]["id"],
+                              affected_gap=body["gap"]["id"])
+        self.cmd("recover", pending["id"], "--evidence", exact)
+        self.assertEqual((self.status()["pending"], self.status()["active"]), ([], []))
         with desk.writer(self.work) as db:
             row = db.execute("SELECT status,body,outcome FROM request WHERE id=?", (pending["id"],)).fetchone()
-            self.assertEqual((row[0], json.loads(row[1]), row[2]), (200, body, None))
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+            self.assertEqual((row[0], json.loads(row[1]), row[2]), (200, body, "inactive"))
+            self.assertIsNone(db.execute("SELECT id FROM lease WHERE id=?", (body["lease"]["id"],)).fetchone())
+        self.assertEqual(self.calls, [("next", params)])
 
     def test_default_prove_requires_exact_inactivity_for_a_captured_alias(self):
         body = {"gap": None, "gap_id": "L-meta-1", "lease_id": str(UUID(int=1))}
         self.run_schedule(proof_default=True, jumps=[],
-                          requests=[(self.now, "next", {"handle": desk.HANDLE}, reply(body))])
+                          requests=[(self.now, "next", {"handle": desk.HANDLE, "kind": "prove"}, reply(body))])
         [pending] = self.status()["pending"]
         wrong = self.evidence(pending, outcome="inactive", affected_lease=str(UUID(int=2)), affected_gap="L-meta-1")
         self.cmd("recover", pending["id"], "--evidence", wrong, code=2)
@@ -196,12 +206,12 @@ class DeskCommands(unittest.TestCase):
         exact = self.evidence(pending, outcome="inactive", affected_lease=body["lease_id"], affected_gap=body["gap_id"])
         self.cmd("recover", pending["id"], "--evidence", exact)
         self.assertEqual((self.status()["pending"], self.status()["active"]), ([], []))
-        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE, "kind": "prove"})])
 
     def test_default_prove_does_not_accept_a_same_token_different_level(self):
         gap = self.acquire(1)
         self.advance()
-        expected = {"handle": desk.HANDLE, "another": "1"}
+        expected = {"handle": desk.HANDLE, "another": "1", "kind": "prove"}
         self.run_schedule(proof_default=True, jumps=[],
                           requests=[(self.now, "next", expected, reply(receipt(1, "hard")))])
         self.assertEqual([row["gap"] for row in self.status()["active"]], [gap])
