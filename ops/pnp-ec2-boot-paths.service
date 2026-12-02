@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify PNP Main lease storage and prepare the private boot stamp directory
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=pnp-boot
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ExecStart=/run/current-system/sw/bin/bash -ec 'for path; do if ! test -f "$$path" || ! test "$$(/run/current-system/sw/bin/findmnt --noheadings --output UUID --target "$$path")" = "f222513b-ded1-49fa-b591-20ce86a2fe7f"; then echo "PNP boot: required path missing or on the wrong filesystem: $$path" >&2; exit 1; fi; done' -- %h/src/pnp/.workdir/omp-live-rollback/.workdir/authority.json %h/src/pnp/.workdir/omp-live-rollback/.workdir/desk/state.sqlite3 %h/.local/state/pnp/runtime/python/bin/python3
