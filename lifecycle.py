@@ -148,6 +148,57 @@ def _live_worker(row, now, retired):
     return _live(row, now, retired) and row["queued_reason"] is None and not row["pending_release"]
 
 
+def _research_binding(db, lease):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_intake'").fetchone():
+        return None
+    return db.execute("""SELECT s.signal,s.header,s.request,r.action,r.gap,r.status,r.received,
+                                 r.body,r.outcome,r.evidence
+                          FROM research_intake s JOIN request r ON r.id=s.request WHERE s.lease=?""",
+                      (lease,)).fetchone()
+
+
+def _research_receipt(binding, gap, receipt):
+    if binding["action"] != "next" or binding["gap"] != gap or binding["outcome"] != "grant " + gap:
+        return False
+    if binding["status"] == 200:
+        return binding["body"] == receipt
+    if any(binding[key] is not None for key in ("status", "received", "body")):
+        return False
+    # Only an unobserved send may acquire its first reply through private recovery.
+    evidence = desk.response_object(binding["evidence"])
+    posted = desk.response_object(receipt)
+    if (evidence is None or posted is None or not isinstance(evidence.get("body"), dict)
+            or type(evidence.get("status")) is not int
+            or any(evidence.get(key) != value for key, value in (
+                ("outcome", "reply"), ("status", 200), ("request", binding["request"]),
+                ("action", "next"), ("gap", gap), ("handle", desk.HANDLE)))
+            or "lease" not in evidence or evidence["lease"] is not None):
+        return False
+    return json.dumps(evidence["body"], sort_keys=True) == json.dumps(posted, sort_keys=True)
+
+
+def _research_marker(lease, header, base, source_sha, receipt):
+    # lead_job requires a unique hash even for jobs with no completion capability.
+    return hashlib.sha256(b"research-intake\0" + b"\0".join(
+        (lease.encode("ascii"), base.encode("ascii"), source_sha.encode("ascii"), header, receipt))).digest()
+
+
+def _operational_lease(db, row, now, retired):
+    """A Research revision has a posted-grant binding, not a dispatch acknowledgement."""
+    if row["dispatched"] is not None:
+        return _live_worker(row, now, retired)
+    return (row["revision"] == 1 and row["closed"] is None and row["expiry"] > now
+            and not row["retired"] and retired is not None and row["lease"] not in retired
+            and row["queued_reason"] is None and not row["pending_release"]
+            and (binding := _research_binding(db, row["lease"])) is not None
+            and _research_receipt(binding, row["gap"], row["receipt"])
+            and isinstance(binding["header"], bytes) and isinstance(row["receipt"], bytes)
+            and desk.uuid_ok(row["lease"]) and BASE_SHA.fullmatch(row["base"])
+            and isinstance(row["source_sha"], str) and SOURCE_SHA.fullmatch(row["source_sha"])
+            and row["cap_hash"] == _research_marker(row["lease"], binding["header"], row["base"],
+                                                    row["source_sha"], row["receipt"]))
+
+
 def _posted(row):
     receipt = desk.response_object(row["receipt"])
     if receipt is None:
@@ -234,9 +285,9 @@ def mount_token(work, run):
     """Recover the private capability for an exact issued run (Main only)."""
     _, run = _run_paths(work, run)
     with _reader(work) as db:
-        row = (db.execute("SELECT cap_hash FROM lead_job WHERE run=?", (str(run),)).fetchone()
+        row = (db.execute("SELECT cap_hash,lease FROM lead_job WHERE run=?", (str(run),)).fetchone()
                if db is not None and _has_table(db) else None)
-        if row is None:
+        if row is None or _research_binding(db, row["lease"]) is not None:
             raise desk.DeskError("no operator completion binding for this run")
         with _completion_files(work) as directory:
             return _read_token(directory, run.name, row["cap_hash"])
@@ -264,6 +315,7 @@ def issue(work, gap, lease, run, base, now=None):
             """, (lease, gap, _now(now))).fetchone()
         if row is None or lease in retired:
             raise desk.DeskError("expected a live undispatched prepared lease")
+        desk.require(_research_binding(db, lease) is None, "Research leases cannot issue a completion capability")
         _posted(row)
         db.execute(SCHEMA)
         other_run = db.execute("SELECT 1 FROM lead_job WHERE run=? AND lease!=?", (run, lease)).fetchone()
@@ -529,10 +581,12 @@ def jobs(work, now=None):
                             " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
         result = []
         for row in rows:
-            if _live_worker(row, now, retired):
+            if _operational_lease(db, row, now, retired):
                 job = {key: row[key] for key in ("lease", "gap", "receipt", "run", "base", "phase", "revision",
                                                  "reason", "evidence", "submitted_at", "source", "source_sha",
                                                  "commit_sha", "pr", "message")}
+                if row["dispatched"] is None:
+                    job["provenance"] = "research"
                 job["ready"] = json.loads(row["ready"]) if row["ready"] is not None else None
                 result.append(job)
         return result
@@ -543,11 +597,15 @@ def _current_job(db, work, job, now):
         return None
     row = db.execute(SELECT_JOB + " WHERE j.lease=? AND j.phase=? AND j.revision=?",
                      (job["lease"], job["phase"], job["revision"])).fetchone()
-    return row if row is not None and _live_worker(row, now, _authorization(work)) else None
+    if row is None or not _operational_lease(db, row, now, _authorization(work)):
+        return None
+    if row["dispatched"] is None and any(row[key] != job[key] for key in ("run", "base", "source_sha", "receipt")):
+        return None
+    return row
 
 
 def _terminal_eligible(db, row, authority, now):
-    return (_live_worker(row, now, authority["retired"])
+    return (_operational_lease(db, row, now, authority["retired"])
             and row["commit_sha"] is None and row["pr"] is None
             and not desk._publication_fenced(authority, row["gap"])
             and not db.execute("SELECT 1 FROM request WHERE outcome IS NULL"
@@ -633,7 +691,7 @@ def ended_dispatches(work, now=None):
 
 
 def _check_cancellable(db, work, row, now):
-    return (row is not None and _live_worker(row, now, _authorization(work))
+    return (row is not None and _operational_lease(db, row, now, _authorization(work))
             and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
             and not desk._latched_stop(db)
             and not db.execute("SELECT 1 FROM request WHERE lease=? AND outcome IS NULL",
@@ -681,7 +739,8 @@ def finish_check_cancel(work, job, now=None):
         if terminal:
             _queue_terminal(db, row, now)
         else:
-            db.execute("UPDATE lead_job SET phase='repair',message=? WHERE lease=?", (message, row["lease"]))
+            phase = "blocked" if row["dispatched"] is None else "repair"
+            db.execute("UPDATE lead_job SET phase=?,message=? WHERE lease=?", (phase, message, row["lease"]))
         _mark_timing(db, row, "check_finished_at", now)
         return True
 

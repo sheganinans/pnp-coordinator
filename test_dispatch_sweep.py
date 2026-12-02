@@ -1,6 +1,6 @@
 """Offline dispatch reconciliation against real lease and lifecycle journals."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import io
@@ -9,6 +9,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,10 @@ import desk
 import dispatch_sweep
 import lead_tools
 import lifecycle
+import lifecycle_runner
 import native_dispatch
 import prepare_grant
+import research_signal
 
 
 NOW = 1_700_000_000
@@ -232,6 +235,135 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual((row['state'], row['dispatched']), ('ready', False))
         with desk.writer(self.work) as db:
             self.assertEqual(db.execute('SELECT receipt FROM lease WHERE id=?', (lease,)).fetchone()[0], before)
+
+    def research_grant(self):
+        pin = self.import_repo()
+        gap = 'L-fixture-research-42'
+        lease = str(UUID(int=42))
+        path, module = research_signal.target_names(gap)
+        posted_at = '2023-11-14T00:00:00+00:00'
+        imports = ['Mathlib', 'PEqualNP.Defs']
+        source = f'import Mathlib\nimport PEqualNP.Defs\n\ntheorem {module} : True := by trivial\n'.encode()
+        row = dict(schema=research_signal.SCHEMA, unit=gap, generation='000001', source_pin=pin,
+                   proof_pin=pin, kind='prove', path=path, module=module, posted_at=posted_at, imports=imports,
+                   statement_sha256=sha256(b'True').hexdigest(), source_sha256=sha256(source).hexdigest(),
+                   verdict=f'ACCEPTED (check): {module}; axioms []', bytes=len(source))
+        row['id'] = research_signal.signal_id(row)
+        header = research_signal.canonical(row)
+        (self.work / 'research-receipts').mkdir(mode=0o700)
+        research_signal.receive(self.work / 'research-receipts', 1024 * 1024, io.BytesIO(header + b'\n' + source))
+        receipt = {
+            'gap': dict(id=gap, file=path, module=module, statement='True', imports=imports,
+                        posted_at=posted_at, kind='prove'),
+            'lease': dict(id=lease, owner=desk.HANDLE, terms=dict(kind='prove', level='solid'),
+                          expires_at=datetime.fromtimestamp(NOW + 300, timezone.utc).isoformat()),
+        }
+        raw = research_signal.canonical(receipt)
+        request = 'offline-research-request'
+        with desk.writer(self.work) as db, db:
+            db.execute('UPDATE intake SET armed=1')
+            db.execute("""INSERT INTO request(id,action,gap,sent,floor,received,status,body)
+                          VALUES (?,'next',?,?,?,?,200,?)""", (request, gap, NOW, NOW, NOW, raw))
+            db.execute("INSERT INTO request_intake VALUES (?,'named')", (request,))
+            db.execute('INSERT INTO request_proof_default VALUES (?)', (request,))
+            db.execute('INSERT INTO research_intake(signal,request,header) VALUES (?,?,?)',
+                       (row['id'], request, header))
+            req = db.execute('SELECT * FROM request WHERE id=?', (request,)).fetchone()
+            self.assertEqual(desk.finish(db, req, desk.Reply(200, None, raw), NOW, self.auth, NOW, work=self.work),
+                             (0, 'grant ' + gap))
+        return row, lease, raw, source
+
+    def test_research_sweep_queues_one_frozen_revision_for_the_trusted_checker(self):
+        signal, lease, receipt, source = self.research_grant()
+        popen = subprocess.Popen
+
+        def git_only(args, *extra, **kwargs):
+            self.assertEqual(Path(args[0]).name, 'git', 'prequeue must not invoke Lean or a checker')
+            return popen(args, *extra, **kwargs)
+
+        with (patch.object(lifecycle_runner.publisher, 'verify') as verify,
+              patch.object(lifecycle_runner.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', return_value=None),
+              patch.object(subprocess, 'Popen', side_effect=git_only)):
+            for _ in range(2):
+                with self.sweep() as sweep:
+                    sweep.step()
+                    self.drain(sweep)
+            self.assertEqual(self.calls, [])
+            verify.assert_not_called()
+            held, = self.status()['held']
+            job, = lifecycle.jobs(self.work, now=NOW)
+            self.assertEqual((held['state'], held['dispatched'], held['run']),
+                             ('research-queued', False, job['run']))
+            self.assertEqual(list((self.work / 'runs').iterdir()), [Path(job['run'])])
+            self.assertEqual((job['provenance'], job['lease'], job['receipt'], job['base'],
+                              job['phase'], job['revision'], job['source'], job['source_sha']),
+                             ('research', lease, receipt, signal['proof_pin'], 'queued', 1, source,
+                              signal['source_sha256']))
+            self.assertFalse((self.work / 'desk' / 'completions').exists())
+            with desk.writer(self.work) as db:
+                self.assertFalse(native_dispatch._has_table(db))
+                self.assertIsNone(db.execute('SELECT 1 FROM dispatched').fetchone())
+            with desk._local_writer(self.work) as db, self.assertRaisesRegex(desk.DeskError, 'not a dispatch'):
+                desk._ack_dispatch(db, job['gap'], NOW, run=job['run'])
+            with self.assertRaisesRegex(desk.DeskError, 'no operator completion binding'):
+                lifecycle.mount_token(self.work, job['run'])
+            verify.return_value = {'inert_contract_only': True}
+            runner = lifecycle_runner.Runner(self.work, clock=lambda: NOW)
+            runner.verify(job)
+            checking = dict(job, phase='checking')
+            verify.assert_called_once_with(self.work, checking, runner.stage(checking), None)
+            ready, = lifecycle.jobs(self.work, now=NOW)
+            self.assertEqual((ready['phase'], ready['revision'], ready['source']), ('ready', 1, source))
+            with desk._local_writer(self.work) as db:
+                desk._queue_release(db, ready['gap'], 'other', None, NOW)
+            self.assertEqual(lifecycle.jobs(self.work, now=NOW), [])
+            self.assertFalse(lifecycle.transition(self.work, ready, 'push_pending', now=NOW, commit_sha=BASE))
+
+    def test_invalid_research_does_not_fall_back_or_change_lease_fences(self):
+        signal, lease, receipt, source = self.research_grant()
+        gap = signal['unit']
+        with self.assertRaises(prepare_grant.Ineligible):
+            prepare_grant.prepare(gap, None, None, expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with self.assertRaises(prepare_grant.Ineligible):
+            prepare_grant.prepare_research(gap, expected_lease=str(UUID(int=99)), work=self.work, clock=lambda: NOW)
+        ledger = self.work / 'research-receipts' / 'received.sqlite3'
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute('UPDATE received SET source=?', (b'!' + source[1:],))
+        with self.assertRaisesRegex(prepare_grant.Ineligible, 'artifact'):
+            prepare_grant.prepare_research(gap, expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute('UPDATE received SET source=?', (source,))
+        with desk._local_writer(self.work) as db:
+            original = db.execute('SELECT header FROM research_intake').fetchone()[0]
+            db.execute('UPDATE research_intake SET header=?', (original + b' ',))
+        with self.assertRaisesRegex(prepare_grant.Ineligible, 'artifact'):
+            prepare_grant.prepare_research(gap, expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk._local_writer(self.work) as db:
+            db.execute('UPDATE research_intake SET header=?', (original,))
+            tampered = json.loads(receipt)
+            tampered['gap']['imports'].reverse()
+            wrong = research_signal.canonical(tampered)
+            request = db.execute('SELECT id FROM request').fetchone()[0]
+            evidence = dict(outcome='reply', status=200, request=request, action='next', gap=gap,
+                            handle=desk.HANDLE, lease=None, body=json.loads(receipt))
+            db.execute('UPDATE request SET body=?, evidence=?', (wrong, json.dumps(evidence)))
+        with self.assertRaisesRegex(prepare_grant.Ineligible, 'binding'):
+            prepare_grant.prepare_research(gap, expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk._local_writer(self.work) as db:
+            db.execute('UPDATE lease SET receipt=?', (wrong,))
+        with self.assertRaisesRegex(prepare_grant.Ineligible, 'artifact'):
+            prepare_grant.prepare_research(gap, expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk.writer(self.work) as db:
+            self.assertEqual(tuple(db.execute('SELECT id,expiry,closed FROM lease').fetchone()),
+                             (lease, NOW + 300, None))
+            self.assertEqual(db.execute('SELECT lease FROM research_intake').fetchone()[0], lease)
+            for table in ('release_queue', 'dispatched'):
+                self.assertIsNone(db.execute(f'SELECT 1 FROM {table}').fetchone())
+            self.assertFalse(desk._has_lead_jobs(db))
+            self.assertFalse(native_dispatch._has_table(db))
+        self.assertFalse((self.work / 'runs').exists())
+        self.assertEqual(self.status()['held'][0]['state'], 'research-staged')
 
     def test_unsupported_receipt_mode_retains_redacted_fault_without_a_binding(self):
         lease = self.grant(1, kind='private-fixture-kind')

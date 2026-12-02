@@ -79,7 +79,8 @@ class Runner:
         except publisher.Settled as exc:
             self.settle(job, str(exc))
         except publisher.Rejected as exc:
-            self.change(job, 'repair', message=str(exc)[-2000:])
+            phase = 'blocked' if job.get('provenance') == 'research' else 'repair'
+            self.change(job, phase, message=str(exc)[-2000:])
         except publisher.CheckTimedOut as exc:
             if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
                 self._notice(job, 'check-timeout')
@@ -101,6 +102,9 @@ class Runner:
             (job['lease'], job['gap'], self.clock() + reserve, job['revision'], job['phase']),
         ).fetchone()
         if current is None or job['lease'] in a['retired']:
+            return None
+        if (job.get('provenance') == 'research'
+                and lifecycle._current_job(db, self.work, job, self.clock() + reserve) is None):
             return None
         return a
 

@@ -57,6 +57,7 @@ from uuid import UUID
 
 import _upstream_controls as upstream
 from brief import BriefError, _receipt_fields
+import research_signal
 
 
 HANDLE = "sheganinans"
@@ -190,6 +191,9 @@ CREATE TABLE IF NOT EXISTS request_ordinary_level (
     level TEXT NOT NULL CHECK(level IN ('solid','warmup')));
 CREATE TABLE IF NOT EXISTS request_proof_default (
     request TEXT PRIMARY KEY REFERENCES request(id));
+CREATE TABLE IF NOT EXISTS research_intake (
+    signal TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE REFERENCES request(id),
+    header BLOB NOT NULL, lease TEXT UNIQUE REFERENCES lease(id));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -672,7 +676,7 @@ def _captured_proof_identity(original, known_token, known_gap):
     return next(iter(tokens), None), next(iter(gaps), None)
 
 
-def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=False):
+def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=False, research=None):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
     if reply.status == 429:
@@ -700,6 +704,7 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
         existing = db.execute("SELECT receipt FROM lease WHERE id=? AND gap=? AND closed IS NULL",
                               (token, gap)).fetchone()
         if existing:
+            require(research is None, "Research take returned an independently held lease")
             old = json.loads(existing[0])
             if proof_default:
                 old_terms, terms = old["lease"].get("terms"), body["lease"]["terms"]
@@ -726,10 +731,15 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
             replaced += 1
-        require(_slots_used(active, _pending_takes(db), resolving=req["id"]) - replaced < CAPACITY,
+        resolving = req["id"] if "id" in req.keys() else None
+        require(_slots_used(active, _pending_takes(db), resolving=resolving) - replaced < CAPACITY,
                 "lease capacity exceeded")
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
-        if requested is not None:
+        if research is not None:
+            changed = db.execute("UPDATE research_intake SET lease=? WHERE request=? AND signal=? AND lease IS NULL",
+                                 (token, req["id"], research)).rowcount
+            require(changed == 1, "Research request has no unlinked attempt")
+        elif requested is not None:
             # A historical named request can still be recovered in place.
             changed = db.execute("UPDATE named_intent SET granted_lease=? WHERE request=?",
                                  (token, req["id"])).rowcount
@@ -756,21 +766,58 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
     return "released", 0
 
 
-def finish(db, req, reply, received, a, now, evidence=None):
+def finish(db, req, reply, received, a, now, evidence=None, *, work=None):
     with db:
-        policy = (db.execute("""SELECT l.level,p.request FROM request r
+        policy = (db.execute("""SELECT l.level,p.request,s.signal,s.header,i.mode,s.lease FROM request r
                     LEFT JOIN request_ordinary_level l ON l.request=r.id
-                    LEFT JOIN request_proof_default p ON p.request=r.id WHERE r.id=?""",
+                    LEFT JOIN request_proof_default p ON p.request=r.id
+                    LEFT JOIN request_intake i ON i.request=r.id
+                    LEFT JOIN research_intake s ON s.request=r.id WHERE r.id=?""",
                     (req["id"],)).fetchone() if req["action"] == "next" else None)
+        research = policy[2] if policy else None
+        if research is not None:
+            require(policy[0] is None and policy[1] and policy[4] == "named" and policy[5] is None
+                    and valid_gap(req["gap"]) and req["lease"] is None, "invalid Research request policy")
+            body = None
+            if reply.status in (200, 429) and reply.body is not None:
+                try:
+                    body = research_signal.read_object(reply.body)
+                except (ValueError, RecursionError):
+                    raise DeskError("ambiguous captured Research response") from None
+            if reply.status == 200 and body is not None and body.get("gap") is not None:
+                # Verify the immutable artifact, not current intake readiness:
+                # a later accepted pin cannot reinterpret a transmitted take.
+                artifact = research_signal.artifact(work, research) if work is not None else None
+                require(artifact is not None and research_signal.canonical(artifact[0]) == policy[3]
+                        and research_signal.matches_grant(artifact[0], body),
+                        "Research grant does not match the original signal")
         outcome, code = apply_reply(db, req, reply, received, a, now,
                                     level=policy[0] if policy else None,
-                                    proof_default=bool(policy and policy[1]))
+                                    proof_default=bool(policy and policy[1]), research=research)
         delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
         floor = received + delay
         message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
     return code, message
+
+
+def _ready_research(work, active, a):
+    if not research_signal.enabled(work):
+        return None
+    path = (work / "desk" / "state.sqlite3").absolute().as_uri()
+    try:
+        with closing(sqlite3.connect(path + "?mode=ro", uri=True, timeout=0.05)) as db:
+            excluded = {row[0] for row in db.execute("SELECT signal FROM research_intake")}
+    except sqlite3.Error:
+        return None
+    excluded.update(row["gap"] for row in active)
+    excluded.update(a.get("legacy_fences", {}).get("publication_gaps", ()))
+    selected = research_signal.ready(work, excluded=excluded)
+    if selected is None:
+        return None
+    row, _ = selected
+    return row["id"], row["unit"], research_signal.canonical(row)
 
 
 def dispatch(db, args, a, clock, transport, *, schedule_work=None):
@@ -821,6 +868,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
+        research = None
         db.execute("BEGIN IMMEDIATE")
         if action == "release":
             require(not _publication_busy(db, target), "target has a publication in progress")
@@ -840,15 +888,27 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             plan = _schedule_plan(status(schedule_work, now, _read_ref=False), now)
             if plan.action is None or plan.action.command != "next":
                 raise _ScheduleChanged
+            if proof_default and not (isolated or carried or plan.action.ordinary_only):
+                chosen = getattr(args, "research_offer", None)
+                if chosen is not None:
+                    signal, unit, header = chosen
+                    if (research_signal.enabled(schedule_work) and not _publication_fenced(a, unit)
+                            and all(r["gap"].replace("-", "_") != unit.replace("-", "_") for r in active)
+                            and not db.execute("SELECT 1 FROM research_intake WHERE signal=?", (signal,)).fetchone()):
+                        research, gap = signal, unit
+                        params.update(gap=gap, have="proof")
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
                    (rid, action, gap, target, reason, now, now))
         if action == "next":
-            intake_mode = "hard" if args.hard else "ordinary"
+            intake_mode = "named" if research is not None else "hard" if args.hard else "ordinary"
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
             if selector is not None:
                 db.execute("INSERT INTO request_ordinary_level VALUES (?,?)", (rid, selector))
             elif proof_default:
                 db.execute("INSERT INTO request_proof_default VALUES (?)", (rid,))
+            if research is not None:
+                db.execute("INSERT INTO research_intake(signal,request,header) VALUES (?,?,?)",
+                           (research, rid, header))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -867,7 +927,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
                    (received, reply.status, reply.body, rid))
     try:
-        return finish(db, req, reply, received, a, clock())
+        return finish(db, req, reply, received, a, clock(), work=schedule_work)
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -955,12 +1015,12 @@ def _recover_expired_release_and_quarantine(db, args, now):
     return 0, "reconciled both requests: empty_holding"
 
 
-def recover(db, args, a, now):
+def recover(db, args, a, now, *, work=None):
     req = db.execute("SELECT * FROM request WHERE id=? AND outcome IS NULL", (args.request,)).fetchone()
     require(req is not None, "unknown or already reconciled request")
     if req["status"] is not None:
         try:
-            return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now)
+            return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now, work=work)
         except DeskError:
             if args.evidence is None and args.board is None:
                 raise
@@ -991,6 +1051,9 @@ def recover(db, args, a, now):
                     (not valid_gap(known_gap) or gap == known_gap), "evidence conflicts with captured grant identity")
 
     if disposition == "reply":
+        require(req["status"] is None or not db.execute("SELECT 1 FROM research_intake WHERE request=?",
+                                                       (req["id"],)).fetchone(),
+                "cannot replace a captured Research reply; reconcile the exact original effect")
         require(type(data.get("status")) is int and 100 <= data["status"] <= 599
                 and "body" in data and (data.get("retry_after") is None or isinstance(data["retry_after"], str)),
                 "invalid response evidence")
@@ -1000,7 +1063,7 @@ def recover(db, args, a, now):
             gap, token, _ = grant(data["body"])
             match_original(token, gap)
         reply = Reply(data["status"], data.get("retry_after"), json.dumps(data["body"], ensure_ascii=False).encode())
-        return finish(db, req, reply, data["observed_at"], a, now, evidence)
+        return finish(db, req, reply, data["observed_at"], a, now, evidence, work=work)
     require(disposition in ("not_applied", "inactive"), "unrecognized evidence disposition")
     named = req["action"] == "next" and req["gap"] is not None
     captured_identity = uuid_ok(known_token) or valid_gap(known_gap)
@@ -1056,6 +1119,9 @@ def _ack_dispatch(db, gap, now, *, run=None):
     row = db.execute("SELECT id FROM lease WHERE gap=? AND closed IS NULL AND expiry>?",
                      (gap, now)).fetchone()
     require(row is not None, "gap is not held and unexpired")
+    require(not (db.execute("SELECT 1 FROM sqlite_master WHERE name='research_intake'").fetchone()
+                 and db.execute("SELECT 1 FROM research_intake WHERE lease=?", (row["id"],)).fetchone()),
+            "Research custody is not a dispatch")
     binding = (db.execute("SELECT run FROM lead_job WHERE lease=?", (row["id"],)).fetchone()
                if _has_lead_jobs(db) else None)
     expected = binding["run"] if binding is not None else None
@@ -1177,6 +1243,13 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                     if not refreshing.done():
                         sleep(0.25 if state["active"] else 1.0)
                     continue
+            research_offer = None
+            if proof_default and plan.action.command == "next" and not plan.action.ordinary_only:
+                a = authority(work)
+                if not a.get("legacy_fences", {}).get("another", False):
+                    # Verify only local metadata before taking the transport lock.
+                    # Replan below for any release, renewal, STOP or capacity change.
+                    research_offer = _ready_research(work, state["active"], a)
             with writer(work, blocking=True) as db:
                 a = authority(work)
                 now = clock()
@@ -1188,6 +1261,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                     args.hard = hard_next and not args.ordinary_only
                     args.level = level
                     args.proof_default = proof_default
+                    args.research_offer = research_offer
                 try:
                     code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
@@ -1226,7 +1300,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     selection.add_argument("--level", choices=("solid", "warmup"),
                            help="level for the selected ordinary take (default: solid)")
     selection.add_argument("--proof-default", action="store_true",
-                           help="request prove explicitly without a level selector; no hard fallback")
+                           help="request prove without a level; try ready Research first; no hard fallback")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")
@@ -1340,7 +1414,7 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                                 "need an ended request recorded as unqualified ordinary next with no response")
                     code, message = 0, "isolated unanswered intake; request remains pending"
                 elif args.command == "recover":
-                    code, message = recover(db, args, a, clock())
+                    code, message = recover(db, args, a, clock(), work=work)
                 elif args.command == "recover-empty-board":
                     with db:
                         db.execute("BEGIN IMMEDIATE")

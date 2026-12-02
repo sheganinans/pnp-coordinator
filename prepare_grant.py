@@ -15,6 +15,7 @@ import desk
 import lifecycle
 import native_dispatch
 import own_publication
+import research_signal
 from brief import UnsupportedCheckerMode, add_frontier_note_argument, only_core_imports, receipt_fields
 from frontier_grants import publish as prepare_frontier_grant
 
@@ -76,7 +77,7 @@ def _current_receipt(work, gap, expected_lease, clock):
         return _eligible_receipt(work, db, gap, expected_lease, clock())
 
 
-def _eligible_receipt(work, db, gap, expected_lease, now):
+def _eligible_receipt(work, db, gap, expected_lease, now, *, research=False):
     try:
         authority = desk.authority(work)
     except desk.DeskError:
@@ -96,6 +97,8 @@ def _eligible_receipt(work, db, gap, expected_lease, now):
     if (row is None or row['id'] in authority['retired']
             or (expected_lease is not None and row['id'] != expected_lease)):
         raise Ineligible('expected the same live, undispatched lease with no queued or pending action')
+    if research != (lifecycle._research_binding(db, row['id']) is not None):
+        raise Ineligible('Research grants require their exact receipt and cannot prepare a Worker')
     if desk._has_lead_jobs(db) and db.execute('SELECT 1 FROM lead_job WHERE lease=?', (row['id'],)).fetchone():
         raise Ineligible('this lease already has a prepared binding; reconcile and reuse it')
     return row['id'], row['receipt']
@@ -224,6 +227,73 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_p
     phases['total'] = round(time.monotonic() - started, 3)
     (run / 'prepare-timings.json').write_text(json.dumps(phases, indent=2) + '\n')
     return ref, preflight
+
+
+def prepare_research(gap, *, expected_lease, work=WORK, clock=time.time):
+    """Install the exact admitted Research bytes directly into Main's checker queue."""
+    _guard_stop(work)
+    if not desk.valid_gap(gap) or not desk.uuid_ok(expected_lease):
+        raise Ineligible('expected an exact Research lease identity')
+    with lifecycle._reader(work) as db:
+        if db is None:
+            raise Ineligible('no admitted Research lease')
+        lease, receipt = _eligible_receipt(work, db, gap, expected_lease, clock(), research=True)
+        binding = lifecycle._research_binding(db, lease)
+        if not lifecycle._research_receipt(binding, gap, receipt):
+            raise Ineligible('Research grant binding does not match the posted receipt')
+        expected = tuple(binding)
+        signal = binding['signal']
+    try:
+        prior = own_publication.find_open(work, receipt)
+    except own_publication.Unverified:
+        prior = None  # As for ordinary candidates, recheck before any fork effect.
+    _guard_stop(work)
+    run = None
+    try:
+        with desk._local_writer(work) as db:
+            _, current = _eligible_receipt(work, db, gap, lease, clock(), research=True)
+            authority = desk.require_unfenced_publication(work, gap)
+            binding = lifecycle._research_binding(db, lease)
+            if (current != receipt or tuple(binding) != expected or lease in authority['retired']
+                    or desk._native_phase(db, lease) is not None
+                    or db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND gap=? AND lease IS NULL",
+                                  (gap,)).fetchone()):
+                raise Ineligible('Research grant binding changed or is fenced')
+            posted = lifecycle._posted({'gap': gap, 'lease': lease, 'receipt': current})
+            desk._selected_take(posted, None, authority['handle'], empty=False)
+            artifact = research_signal.artifact(work, signal)
+            if artifact is None:
+                raise Ineligible('exact Research artifact is missing or invalid')
+            row, source = artifact
+            header = research_signal.canonical(row)
+            if (header != binding['header'] or not research_signal.matches_grant(row, posted)
+                    or not research_signal.eligible(work, row)):
+                raise Ineligible('exact Research artifact no longer matches an eligible grant and pin')
+            now = clock()
+            _eligible_receipt(work, db, gap, lease, now, research=True)
+            if desk._observed_stop(work):
+                raise Ineligible(desk._STOPPED)
+            if prior is not None:
+                desk._queue_release(db, gap, 'other', None, now)
+                return {'state': 'research-pr-release'}
+            runs = work.resolve(strict=True) / 'runs'
+            runs.mkdir(parents=True, exist_ok=True)
+            with lifecycle._directory(runs):
+                run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(now)}-research-', dir=runs))
+            db.execute(lifecycle.SCHEMA)
+            db.execute("""INSERT INTO lead_job(lease,cap_hash,run,base,phase,revision,submitted_at,source,source_sha)
+                          VALUES(?,?,?,?,'queued',1,?,?,?)""",
+                       (lease, lifecycle._research_marker(lease, header, row['proof_pin'], row['source_sha256'],
+                                                          current),
+                        str(run), row['proof_pin'], now, source, row['source_sha256']))
+    except (OSError, sqlite3.Error):
+        if run is not None:
+            try:
+                run.rmdir()
+            except OSError:
+                pass
+        raise
+    return {'state': 'research-queued'}
 
 
 def prepare(gap, ref, evidence, frontier_notes=(), *, expected_lease=None, work=WORK, clock=time.time,

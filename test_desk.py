@@ -3,9 +3,11 @@ from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import formatdate
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from uuid import UUID
 from urllib.parse import parse_qs, urlsplit
 
 import desk
+import research_signal
 
 
 def receipt(n, level="solid"):
@@ -158,6 +161,231 @@ class DeskCommands(unittest.TestCase):
             if "lease" in params:
                 self.assertNotIn(params["lease"], log)
         return log
+
+    def research_repo(self):
+        # Keep the real accepted-ref and receipt checks, never refresh a network ref.
+        for name, result in (("available", False), ("refresh", None)):
+            guard = patch.object(desk.upstream, name, return_value=result)
+            guard.start()
+            self.addCleanup(guard.stop)
+        _, git = self.proof_repo()
+        git("commit", "--allow-empty", "-qm", "Synthetic accepted pin")
+        git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
+        self.research_receipts = self.work / "research-receipts"
+        self.research_receipts.mkdir(mode=0o700)
+        path = self.research_receipts / "enabled"
+        path.write_text(research_signal.COMMAND + "\n", encoding="ascii")
+        path.chmod(0o600)
+        return git
+
+    def research_offer(self, n, git):
+        source = b"-- Synthetic scheduler fixture; not a proof.\n"
+        body = receipt(n)
+        gap = body["gap"]
+        gap.update(kind="prove", posted_at="2023-11-13T00:00:00Z", imports=["Mathlib", "Mathlib.Data.Nat.Basic"])
+        pin = git("rev-parse", "HEAD")
+        row = dict(schema=research_signal.SCHEMA, unit=gap["id"], generation="000001",
+                   source_pin=pin, proof_pin=pin, kind="prove", path=gap["file"], module=gap["module"],
+                   posted_at=gap["posted_at"], imports=gap["imports"], bytes=len(source),
+                   statement_sha256=sha256(gap["statement"].encode()).hexdigest(),
+                   source_sha256=sha256(source).hexdigest(),
+                   verdict=f"ACCEPTED (check): {gap['module']}; axioms []")
+        row["id"] = research_signal.signal_id(row)
+        research_signal.receive(self.research_receipts, 1024 * 1024,
+                                io.BytesIO(research_signal.canonical(row) + b"\n" + source))
+        return row, body
+
+    def rewrite_research_header(self, signal, row):
+        db = sqlite3.connect(self.research_receipts / "received.sqlite3")
+        try:
+            with db:
+                db.execute("UPDATE received SET header=? WHERE id=?", (research_signal.canonical(row), signal))
+        finally:
+            db.close()
+
+    def test_research_schedule_runs_release_due_beat_then_ready_before_ordinary(self):
+        _, second = self.two_live_leases()
+        git = self.research_repo()
+        row, body = self.research_offer(3, git)
+        self.now = start = second + desk.BEAT_INTERVAL
+        self.cmd("queue-release", "L-meta-1", "other")
+        self.cmd("arm")
+        params = {"handle": desk.HANDLE, "kind": "prove", "another": "1"}
+
+        def exact_response():
+            # The request and immutable policy must be durable before transport.
+            with desk._journal(self.work / "desk") as db:
+                attempt, = db.execute("""SELECT s.header,s.lease,r.gap,r.lease,r.outcome,i.mode,p.request
+                    FROM research_intake s JOIN request r ON r.id=s.request
+                    JOIN request_intake i ON i.request=r.id JOIN request_proof_default p ON p.request=r.id""")
+                self.assertEqual(tuple(attempt)[:-1],
+                                 (research_signal.canonical(row), None, row["unit"], None, None, "named"))
+            return reply(body)
+
+        self.run_schedule(proof_default=True, jumps=[start + 5, start + 10, start + 25], requests=[
+            (start, "release", {"lease": receipt(1)["lease"]["id"], "reason": "other"},
+             reply({"released": "L-meta-1", "reason": "other"})),
+            (start + 5, "beat", {"lease": receipt(2)["lease"]["id"]}, reply({"lease": receipt(2)["lease"]})),
+            (start + 10, "next", params | {"gap": row["unit"], "have": "proof"}, exact_response),
+            (start + 25, "next", params, reply({"gap": None})),
+        ])
+        self.assertCountEqual([r["gap"] for r in self.status()["active"]], ["L-meta-2", row["unit"]])
+        self.cmd("dispatched", row["unit"], code=2)
+        with desk.writer(self.work) as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT signal,lease FROM research_intake")],
+                             [(row["id"], body["lease"]["id"])])
+            self.assertIsNone(db.execute("SELECT 1 FROM dispatched").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='named_intent'").fetchone())
+
+    def test_research_skips_held_fenced_and_corrupt_targets_and_never_changes_other_modes(self):
+        git = self.research_repo()
+        self.acquire(1)
+        self.research_offer(1, git)
+        fenced, _ = self.research_offer(2, git)
+        corrupt, _ = self.research_offer(3, git)
+        ready, _ = self.research_offer(4, git)
+        self.authorize(legacy_fences={"another": False, "leases": [], "publication_gaps": [fenced["unit"]]})
+        self.rewrite_research_header(corrupt["id"], corrupt | {"path": ready["path"]})
+        self.advance()
+        self.cmd("next", "--hard", response=reply({"gap": None}), code=1)
+        params = {"handle": desk.HANDLE, "another": "1"}
+        self.assertEqual(self.calls[-1], ("next", params | {"hard": "1"}))
+        self.advance()
+        self.run_schedule(jumps=[], requests=[(self.now, "next", params, reply({"gap": None}))])
+        self.advance()
+        params |= {"kind": "prove"}
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", params | {"gap": ready["unit"], "have": "proof"}, reply({"gap": None})),
+        ])
+        self.advance()
+        self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", params, reply({"gap": None}))])
+        with desk.writer(self.work) as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT signal,lease FROM research_intake")],
+                             [(ready["id"], None)])
+
+    def test_disabling_research_after_eligibility_checks_does_not_take_the_artifact(self):
+        row, _ = self.research_offer(5, self.research_repo())
+        ready = research_signal.ready
+
+        def disable(work, *, excluded):
+            result = ready(work, excluded=excluded)
+            self.assertIsNotNone(result)
+            (self.research_receipts / "enabled").unlink()
+            return result
+
+        with patch.object(research_signal, "ready", side_effect=disable):
+            self.run_schedule(proof_default=True, jumps=[], requests=[
+                (self.now, "next", {"handle": desk.HANDLE, "kind": "prove"}, reply({"gap": None})),
+            ])
+        self.assertIsNotNone(research_signal.artifact(self.work, row["id"]))
+        with desk.writer(self.work) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM research_intake WHERE signal=?", (row["id"],)).fetchone())
+
+    def test_research_does_not_bypass_isolated_ordinary_take_fence(self):
+        git = self.research_repo()
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove"}, TimeoutError()),
+        ])
+        row, _ = self.research_offer(5, git)
+        self.advance()
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove", "another": "1"}, reply({"gap": None})),
+        ])
+        self.assertEqual(len(self.status()["quarantined_intake"]), 1)
+        with desk.writer(self.work) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM research_intake WHERE signal=?", (row["id"],)).fetchone())
+
+    def test_research_duplicate_ack_fields_keep_raw_response_pending(self):
+        row, body = self.research_offer(5, self.research_repo())
+        raw = b'{"gap":null,' + reply(body).body[1:]
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove",
+                                "gap": row["unit"], "have": "proof"}, desk.Reply(200, None, raw)),
+        ])
+        [pending] = self.status()["pending"]
+        self.assertEqual(self.status()["active"], [])
+        self.cmd("recover", pending["id"], code=2)
+        with desk.writer(self.work) as db:
+            stored = db.execute("SELECT body,outcome FROM request WHERE id=?", (pending["id"],)).fetchone()
+            self.assertEqual(tuple(stored), (raw, None))
+
+    def test_uncertain_research_charges_the_fifth_slot_and_recovers_without_reissue(self):
+        for n in range(1, 5):
+            self.acquire(n)
+        git = self.research_repo()
+        row, body = self.research_offer(5, git)
+        self.advance()
+        start = self.now
+        self.run_schedule(proof_default=True, jumps=[start + 15], requests=[
+            (start, "next", {"handle": desk.HANDLE, "kind": "prove", "another": "1",
+                             "gap": row["unit"], "have": "proof"}, TimeoutError()),
+        ])
+        [pending] = self.status()["pending"]
+        self.assertEqual(self.status()["intake"]["blocker"], "pending_request")
+        self.cmd("quarantine-next", pending["id"], code=2)
+        self.run_schedule(proof_default=True, jumps=[start + 45], requests=[])
+        evidence = self.evidence(pending, status=200, body=body)
+        self.cmd("recover", pending["id"], "--evidence", evidence)
+        self.assertEqual(len(self.status()["active"]), 5)
+        self.assertEqual(self.status()["pending"], [])
+        self.run_schedule(proof_default=True, jumps=[start + 60], requests=[])
+        self.assertEqual(self.status()["intake"]["blocker"], "at_capacity")
+
+    def test_research_mismatched_reply_is_captured_and_recovery_keeps_original_header(self):
+        git = self.research_repo()
+        row, body = self.research_offer(5, git)
+        wrong_body = body | {"gap": body["gap"] | {"imports": list(reversed(body["gap"]["imports"]))}}
+        wrong = reply(wrong_body)
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove",
+                                "gap": row["unit"], "have": "proof"}, wrong),
+        ])
+        [pending] = self.status()["pending"]
+        self.assertEqual(self.status()["active"], [])
+        self.cmd("recover", pending["id"], code=2)
+        evidence = self.evidence(pending, status=200, body=body)
+        # A self-consistent replacement for the same ID cannot reinterpret the take.
+        self.rewrite_research_header(row["id"], row | {"imports": wrong_body["gap"]["imports"]})
+        self.cmd("recover", pending["id"], code=2)
+        self.cmd("recover", pending["id"], "--evidence", evidence, code=2)
+        self.assertEqual(self.status()["pending"], [pending])
+        self.rewrite_research_header(row["id"], row)
+        # Even with the original manifest restored, a replacement response
+        # cannot rewrite the known wrong grant into a publishable generation.
+        self.cmd("recover", pending["id"], "--evidence", evidence, code=2)
+        inactive = self.evidence(pending, outcome="inactive", affected_gap=body["gap"]["id"],
+                                 affected_lease=body["lease"]["id"])
+        self.cmd("recover", pending["id"], "--evidence", inactive)
+        with desk.writer(self.work) as db:
+            attempt, = db.execute("""SELECT r.body,r.outcome,s.header,s.lease
+                FROM request r JOIN research_intake s ON s.request=r.id""")
+            self.assertEqual(tuple(attempt), (wrong.body, "inactive", research_signal.canonical(row), None))
+        self.assertEqual(self.status()["active"], [])
+
+    def test_matching_research_reply_waits_if_its_source_disappears_after_send(self):
+        git = self.research_repo()
+        row, body = self.research_offer(5, git)
+        response = reply(body)
+        ledger = self.research_receipts / "received.sqlite3"
+        moved = ledger.with_suffix(".offline")
+
+        def exact_response():
+            ledger.rename(moved)
+            return response
+
+        self.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove",
+                                "gap": row["unit"], "have": "proof"}, exact_response),
+        ])
+        [pending] = self.status()["pending"]
+        self.assertEqual(self.status()["active"], [])
+        self.cmd("recover", pending["id"], code=2)
+        self.advance()
+        self.run_schedule(proof_default=True, jumps=[], requests=[])
+        moved.rename(ledger)
+        self.cmd("recover", pending["id"])
+        self.assertEqual(self.status()["pending"], [])
+        self.assertEqual([r["gap"] for r in self.status()["active"]], [row["unit"]])
 
     def test_default_prove_selects_prove_at_all_levels_without_hard_fallback(self):
         start = self.now
@@ -1208,7 +1436,7 @@ class DeskCommands(unittest.TestCase):
             "blocker": "expired_lease", "reconsider_at": None, "gap": "L-meta-1",
         })
 
-    def test_uncertain_intake_does_not_consume_a_confirmed_slot(self):
+    def test_uncertain_intake_limits_refill_but_does_not_delay_renewals(self):
         first, second = self.two_live_leases()
         third = self.acquire(3)
         self.advance()
@@ -1227,7 +1455,6 @@ class DeskCommands(unittest.TestCase):
                  reply({"released": third, "reason": "other"})),
                 (first + 260, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(4))),
                 (first + 275, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(5))),
-                (first + 290, "next", {"handle": desk.HANDLE, "another": "1"}, reply(receipt(6))),
                 (first + 600, "beat", {"lease": str(UUID(int=1))}, reply({"lease": receipt(1)["lease"]})),
                 (second + 600, "beat", {"lease": str(UUID(int=2))}, reply({"lease": receipt(2)["lease"]})),
             ],
@@ -1240,7 +1467,7 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual((item["action"], item["gap"], item["sent"]), ("next", None, start))
         self.assertEqual(state["quarantined_intake"], [item["id"]])
         self.assertEqual(state["intake"]["blocker"], "at_capacity")
-        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600, None, None, None])
+        self.assertEqual([r["beat"] for r in state["active"]], [first + 600, second + 600, None, None])
         self.assertIn("L-meta-4", state["undispatched"])
         self.assertIn("L-meta-5", state["undispatched"])
 

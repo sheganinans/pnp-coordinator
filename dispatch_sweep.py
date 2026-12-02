@@ -49,9 +49,12 @@ def _snapshot(work):
         else:
             claim = 'NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref'
             claim_join = ''
+        research = ("EXISTS(SELECT 1 FROM research_intake s WHERE s.lease=l.id)"
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='research_intake'").fetchone()
+                    else '0')
         rows = db.execute(f"""
             SELECT l.id AS lease, l.gap, l.expiry, d.at IS NOT NULL AS dispatched,
-                   q.lease IS NOT NULL AS queued_release, {binding}, {claim},
+                   q.lease IS NOT NULL AS queued_release, {binding}, {claim}, {research} AS research,
                    EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL) AS pending,
                    EXISTS(SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL
                           AND r.action='release') AS pending_release
@@ -103,6 +106,11 @@ def _project(work, row, now, stopped):
         state = 'fenced'
     elif stopped:
         state = 'paused'
+    elif row['research']:
+        if row['run'] is None:
+            state = 'research-staged'
+        else:
+            state = 'research-queued' if row['phase'] == 'queued' else 'research-bound'
     elif row['phase'] == 'working' and 'ref' in run:
         state = 'ready'
     elif row['run'] is not None:
@@ -218,6 +226,8 @@ class Sweep:
             state, release = projected['state'], projected['release']
             if state == 'ready':
                 alerts[lease, state] = _alert(state, gap, {'run': projected['run'], 'ref': projected['ref']})
+            elif state == 'research-queued':
+                alerts[lease, state] = _alert(state, gap, _run_fields(self.work, row['run'], row['base']))
             elif row['expiry'] <= now:
                 alerts[lease, 'expired-held'] = _alert('expired-held', gap, {})
             if release is not None:
@@ -227,14 +237,18 @@ class Sweep:
                 event, fields = self.outcomes[lease]
                 if state != 'ready':
                     alerts[lease, event] = _alert(event, gap, fields)
-            elif (armed and state == 'unprepared' and lease not in self.in_flight
+            elif (armed and state in ('unprepared', 'research-staged') and lease not in self.in_flight
                   and len(self.in_flight) + len(batch) < desk.CAPACITY):
-                batch.append((lease, gap))
-        batch_pin = _BatchPin(self.work) if len(batch) > 1 else None
-        for lease, gap in batch:
-            self.in_flight[lease] = self.executor.submit(
-                prepare_grant.prepare, gap, None, None, expected_lease=lease, work=self.work,
-                clock=self.clock, batch_pin=batch_pin)
+                batch.append((lease, gap, row['research']))
+        batch_pin = _BatchPin(self.work) if sum(not research for _, _, research in batch) > 1 else None
+        for lease, gap, research in batch:
+            if research:
+                self.in_flight[lease] = self.executor.submit(
+                    prepare_grant.prepare_research, gap, expected_lease=lease, work=self.work, clock=self.clock)
+            else:
+                self.in_flight[lease] = self.executor.submit(
+                    prepare_grant.prepare, gap, None, None, expected_lease=lease, work=self.work,
+                    clock=self.clock, batch_pin=batch_pin)
         for key, line in alerts.items():
             if self.reported.get(key) != line:
                 self.emit(line)
