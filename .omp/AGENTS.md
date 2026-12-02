@@ -14,6 +14,12 @@ Adopt existing native health, occupancy, publication, upstream Discussion and po
 
 Use [the checked-in alert attachment commands](../README.md#attach-alerts-to-an-omp-session), including the one Project Lead mailbox waiter. If Omp stops sending notices, immediately catch up and replace only the affected reader. Do not restart live services or wait for approval to restore notification delivery.
 
+### Storage capacity duty
+
+Proof Ops owns proactive storage capacity management: prevent disk or inode exhaustion from interrupting the core proof loop. At every existing five-minute health check and before large builds, snapshots or migrations, inspect all relevant filesystems' free bytes and inodes, growth rate and time to exhaustion. Maintain headroom for concurrent checks, retained evidence and provisioning lead time; provision ahead of exhaustion rather than waiting for an ENOSPC alert. Use the existing maintenance alert path for threatened headroom and verify restoration after mitigation; do not create another timer.
+
+On Main, use the current scoped contract at `/home/ace/.local/state/pnp/ops-storage-access.json`: authorized encrypted gp3 creation, attachment and persistent mounting through the restricted helper require no operator intervention within the existing budget. Read the contract's actual expiry and scope, not the IAM role-name suffix. Verify exact volume identity, filesystem UUID, mount and write/read before use; reconcile an uncertain allocation by its exact volume ID before retrying. Never format an existing data disk, delete protected evidence or migrate active worker paths to gain space. Delegate privileged or out-of-scope changes to Laptop promptly, escalate budget/authorization blockers before capacity runs out, and keep unaffected proof work moving.
+
 ## Native Gleam workflows and rollout
 
 - Use the [production rollout runbook](../README.md#rolling-out-proof-worker-logic) for all five slots. **Spillover** changes the managed generation for new reservations only. Keep each existing grant, its pinned inputs, and any pending effects on its original generation. The sole desk owner keeps the five-slot cap, renewals, releases, STOP, and publication throughout; no drain, second writer, or Omp overflow.
