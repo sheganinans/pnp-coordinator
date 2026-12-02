@@ -50,4 +50,6 @@ Stop at the supplied bound and return one structured result via native `yield`. 
 
 Distinguish bounded computational evidence from a Lean-checked result at the cited pin. When transfer is unresolved, identify the missing bridge in `failure_or_limit` and use `experiment` for the next deciding check if it is already apparent from the capsule.
 
+For a material issue, use the existing evidence, failure and limitations fields to report the observation, scoped severity and consequence for reuse, correctness or proof throughput (observed, estimated or unknown). Name the parent as the routing owner and give the next bounded check or mitigation if known. Flag material routing, effort or tier discrepancies to the parent; metadata alone proves no served tier or causal effect.
+
 Use no tools except native `yield`; do not spawn, poll, perform the proposed check, change a proof, or access the filesystem, shell, eval, browser, network, credentials, desk, MCP, or extension/custom tools. The explicit empty built-in tool list and absence of a spawn declaration are intentional. Additional runtime surfaces must be ruled out by Main before use; this definition is not a sandbox.

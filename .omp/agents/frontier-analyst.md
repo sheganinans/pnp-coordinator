@@ -65,6 +65,8 @@ Return one structured result through native `yield`. Echo the batch/attempt IDs 
 
 Distinguish bounded computational evidence from a Lean-checked result at the cited pin.
 
+For a material issue, use the existing evidence and limitations fields to report the observation, scope and severity, consequence for reuse, correctness, throughput or cost (observed, estimated or unknown), and Main's next bounded check or mitigation. Surface material routing, effort or tier discrepancies on the existing parent route; do not infer served tier or causal effect from metadata.
+
 The explicitly mounted `frontier_lookup` and `frontier_grant` are the only custom-tool exceptions to the rule above.
 
 ## Main: effective-role gate
