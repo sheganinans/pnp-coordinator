@@ -236,7 +236,7 @@ class DispatchSweep(unittest.TestCase):
         with desk.writer(self.work) as db:
             self.assertEqual(db.execute('SELECT receipt FROM lease WHERE id=?', (lease,)).fetchone()[0], before)
 
-    def research_grant(self):
+    def research_grant(self, *, stale=False):
         pin = self.import_repo()
         gap = 'L-fixture-research-42'
         lease = str(UUID(int=42))
@@ -244,6 +244,11 @@ class DispatchSweep(unittest.TestCase):
         posted_at = '2023-11-14T00:00:00+00:00'
         imports = ['Mathlib', 'PEqualNP.Defs']
         source = f'import Mathlib\nimport PEqualNP.Defs\n\ntheorem {module} : True := by trivial\n'.encode()
+        if stale:
+            target = self.base / path
+            target.parent.mkdir()
+            target.write_bytes(source)
+            pin = self.import_commit()
         row = dict(schema=research_signal.SCHEMA, unit=gap, generation='000001', source_pin=pin,
                    proof_pin=pin, kind='prove', path=path, module=module, posted_at=posted_at, imports=imports,
                    statement_sha256=sha256(b'True').hexdigest(), source_sha256=sha256(source).hexdigest(),
@@ -319,6 +324,155 @@ class DispatchSweep(unittest.TestCase):
                 desk._queue_release(db, ready['gap'], 'other', None, NOW)
             self.assertEqual(lifecycle.jobs(self.work, now=NOW), [])
             self.assertFalse(lifecycle.transition(self.work, ready, 'push_pending', now=NOW, commit_sha=BASE))
+
+    def test_research_metadata_checks_do_not_hold_the_desk_writer(self):
+        signal, lease, _, _ = self.research_grant()
+        other = self.grant(43)
+        artifact = research_signal.artifact
+        git = research_signal._local_git
+        loading, loaded, checking, checked = (Event() for _ in range(4))
+
+        def load(work, identity):
+            loading.set()
+            self.assertTrue(loaded.wait(5))
+            return artifact(work, identity)
+
+        def local_git(*args, **kwargs):
+            checking.set()
+            self.assertTrue(checked.wait(5))
+            return git(*args, **kwargs)
+
+        def touch_other():
+            with desk._local_writer(self.work) as db:
+                db.execute('UPDATE lease SET expiry=expiry+1 WHERE id=?', (other,))
+
+        with (patch.object(desk.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', return_value=None),
+              patch.object(research_signal, 'artifact', side_effect=load),
+              patch.object(research_signal, '_local_git', side_effect=local_git),
+              ThreadPoolExecutor(max_workers=2) as executor):
+            future = executor.submit(prepare_grant.prepare_research, signal['unit'],
+                                     expected_lease=lease, work=self.work, clock=lambda: NOW)
+            try:
+                self.assertTrue(loading.wait(5))
+                executor.submit(touch_other).result(timeout=2)
+                loaded.set()
+                self.assertTrue(checking.wait(5))
+                executor.submit(touch_other).result(timeout=2)
+                with (self.work / 'upstream-fetch.lock').open() as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                loaded.set()
+                checked.set()
+            self.assertEqual(future.result(timeout=5), {'state': 'research-queued'})
+
+    def test_landed_research_queues_only_one_exact_other_release(self):
+        signal, lease, _, source = self.research_grant()
+        other = self.grant(43)
+        target = self.base / signal['path']
+        target.parent.mkdir()
+        target.write_bytes(source)
+        self.import_commit()
+        with (patch.object(desk.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', return_value=None)):
+            result = prepare_grant.prepare_research(
+                signal['unit'], expected_lease=lease, work=self.work, clock=lambda: NOW)
+            self.assertEqual(result, {'state': 'research-landed-release'})
+            with self.assertRaises(prepare_grant.Ineligible):
+                prepare_grant.prepare_research(
+                    signal['unit'], expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk.writer(self.work) as db:
+            queued, = db.execute('SELECT lease,reason,program FROM release_queue').fetchall()
+            self.assertEqual(tuple(queued), (lease, 'other', None))
+            self.assertIsNone(db.execute('SELECT closed FROM lease WHERE id=?', (other,)).fetchone()[0])
+            self.assertFalse(desk._has_lead_jobs(db))
+        self.assertFalse((self.work / 'runs').exists())
+
+    def test_research_unconfirmed_landing_keeps_custody(self):
+        signal, lease, _, source = self.research_grant()
+        target = self.base / signal['path']
+        target.parent.mkdir()
+        target.symlink_to('../Meta/Sibling.lean')
+        self.import_commit()
+
+        def prepare():
+            return prepare_grant.prepare_research(
+                signal['unit'], expected_lease=lease, work=self.work, clock=lambda: NOW)
+
+        with (patch.object(desk.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', return_value=None) as publication):
+            with self.assertRaises(prepare_grant.Ineligible):
+                prepare()  # Exact name, but only a link to an unrelated file.
+            target.unlink()
+            target.write_bytes(source)
+            pin = self.import_commit()
+            local_git = research_signal._local_git
+
+            def unavailable(base, *args, **kwargs):
+                if args[0] == 'ls-tree' and args[3] == pin:
+                    raise subprocess.TimeoutExpired('ls-tree', 2)
+                return local_git(base, *args, **kwargs)
+
+            with (patch.object(research_signal, '_local_git', side_effect=unavailable),
+                  self.assertRaises(prepare_grant.Ineligible)):
+                prepare()
+            with (patch.object(research_signal, '_pin_accepted', return_value=False),
+                  self.assertRaises(prepare_grant.Ineligible)):
+                prepare()
+            publication.side_effect = prepare_grant.own_publication.Unverified('unavailable')
+            with self.assertRaisesRegex(prepare_grant.Ineligible, 'unverified publication'):
+                prepare()
+
+            def disarm(*_):
+                with desk._local_writer(self.work) as db:
+                    db.execute('UPDATE intake SET armed=0')
+
+            publication.side_effect = disarm
+            with self.assertRaisesRegex(prepare_grant.Ineligible, 'disarmed'):
+                prepare()
+        with desk.writer(self.work) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM release_queue').fetchone())
+            self.assertIsNone(db.execute('SELECT closed FROM lease WHERE id=?', (lease,)).fetchone()[0])
+            self.assertFalse(desk._has_lead_jobs(db))
+        self.assertFalse((self.work / 'runs').exists())
+
+    def test_research_target_present_at_proof_pin_is_stale_not_landed(self):
+        signal, lease, _, _ = self.research_grant(stale=True)
+        (self.modules / 'Sibling.lean').write_text('def sibling := 2\n')
+        self.import_commit()
+        with (patch.object(desk.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', return_value=None),
+              self.assertRaises(prepare_grant.Ineligible)):
+            prepare_grant.prepare_research(
+                signal['unit'], expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk.writer(self.work) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM release_queue').fetchone())
+            self.assertFalse(desk._has_lead_jobs(db))
+        self.assertFalse((self.work / 'runs').exists())
+
+    def test_research_landing_with_new_upstream_stop_keeps_custody(self):
+        signal, lease, _, source = self.research_grant()
+        target = self.base / signal['path']
+        target.parent.mkdir()
+        target.write_bytes(source)
+        self.import_commit()
+
+        def publish_stop(*_):
+            (self.base / 'STOP').write_text('offline fixture\n')
+            self.git('add', 'STOP')
+            self.import_commit()
+
+        with (patch.object(desk.upstream, 'terminal_step', return_value=False),
+              patch.object(prepare_grant.own_publication, 'find_open', side_effect=publish_stop),
+              self.assertRaisesRegex(prepare_grant.Ineligible, 'STOP')):
+            prepare_grant.prepare_research(
+                signal['unit'], expected_lease=lease, work=self.work, clock=lambda: NOW)
+        with desk.writer(self.work) as db:
+            self.assertEqual(desk._latched_stop(db), self.git('rev-parse', 'HEAD'))
+            self.assertIsNone(db.execute('SELECT 1 FROM release_queue').fetchone())
+            self.assertFalse(desk._has_lead_jobs(db))
+        self.assertFalse((self.work / 'runs').exists())
 
     def test_invalid_research_does_not_fall_back_or_change_lease_fences(self):
         signal, lease, receipt, source = self.research_grant()

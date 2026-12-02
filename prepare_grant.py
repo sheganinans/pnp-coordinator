@@ -229,6 +229,52 @@ def _prepare_files(work, run, ref, receipt, evidence, frontier_notes, *, batch_p
     return ref, preflight
 
 
+def _research_pin_state(work, current, row):
+    """Classify only an exact canonical target at a trusted accepted commit."""
+    pin = row['proof_pin']
+    path, _ = research_signal.target_names(row['unit'])
+    try:
+        base = desk.upstream._base(work)
+        if base is None or not research_signal._pin_accepted(base, current, pin):
+            return None
+        if pin != current and not research_signal._unlanded(base, pin, path):
+            return None
+        entry = research_signal._local_git(base, 'ls-tree', '-z', '--full-tree', current, '--', path)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if not entry:
+        return 'unlanded'
+    metadata, _, name = entry.partition(b'\t')
+    fields = metadata.split(b' ')
+    if (name == path.encode('ascii') + b'\0' and len(fields) == 3
+            and fields[0] in (b'100644', b'100755') and fields[1] == b'blob'
+            and desk.upstream.SHA.fullmatch(fields[2] + b'\n')):
+        # If it was already present at the proof pin, this receipt was stale.
+        return 'landed' if pin != current else None
+    return None
+
+
+def _commit_research(work, gap, lease, receipt, expected, clock, job=None):
+    with desk._local_writer(work) as db:
+        now = clock()
+        _, current = _eligible_receipt(work, db, gap, lease, now, research=True)
+        authority = desk.require_unfenced_publication(work, gap)
+        binding = lifecycle._research_binding(db, lease)
+        if (current != receipt or tuple(binding) != expected or lease in authority['retired']
+                or desk._native_phase(db, lease) is not None
+                or db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND gap=? AND lease IS NULL",
+                              (gap,)).fetchone()):
+            raise Ineligible('Research grant binding changed or is fenced')
+        if job is None:
+            desk._queue_release(db, gap, 'other', None, now)
+        else:
+            run, pin, marker, source, source_sha = job
+            db.execute(lifecycle.SCHEMA)
+            db.execute("""INSERT INTO lead_job(lease,cap_hash,run,base,phase,revision,submitted_at,source,source_sha)
+                          VALUES(?,?,?,?,'queued',1,?,?,?)""",
+                       (lease, marker, str(run), pin, now, source, source_sha))
+
+
 def prepare_research(gap, *, expected_lease, work=WORK, clock=time.time):
     """Install the exact admitted Research bytes directly into Main's checker queue."""
     _guard_stop(work)
@@ -243,56 +289,66 @@ def prepare_research(gap, *, expected_lease, work=WORK, clock=time.time):
             raise Ineligible('Research grant binding does not match the posted receipt')
         expected = tuple(binding)
         signal = binding['signal']
+    posted = lifecycle._posted({'gap': gap, 'lease': lease, 'receipt': receipt})
+    desk._selected_take(posted, None, desk.HANDLE, empty=False)
+    artifact = research_signal.artifact(work, signal)
+    if artifact is None:
+        raise Ineligible('exact Research artifact is missing or invalid')
+    row, source = artifact
+    header = research_signal.canonical(row)
+    if header != binding['header'] or not research_signal.matches_grant(row, posted):
+        raise Ineligible('exact Research artifact no longer matches the grant')
+
+    publication_verified = True
     try:
         prior = own_publication.find_open(work, receipt)
     except own_publication.Unverified:
         prior = None  # As for ordinary candidates, recheck before any fork effect.
-    _guard_stop(work)
-    run = None
-    try:
-        with desk._local_writer(work) as db:
-            _, current = _eligible_receipt(work, db, gap, lease, clock(), research=True)
-            authority = desk.require_unfenced_publication(work, gap)
-            binding = lifecycle._research_binding(db, lease)
-            if (current != receipt or tuple(binding) != expected or lease in authority['retired']
-                    or desk._native_phase(db, lease) is not None
-                    or db.execute("SELECT 1 FROM request WHERE outcome IS NULL AND gap=? AND lease IS NULL",
-                                  (gap,)).fetchone()):
-                raise Ineligible('Research grant binding changed or is fenced')
-            posted = lifecycle._posted({'gap': gap, 'lease': lease, 'receipt': current})
-            desk._selected_take(posted, None, authority['handle'], empty=False)
-            artifact = research_signal.artifact(work, signal)
-            if artifact is None:
-                raise Ineligible('exact Research artifact is missing or invalid')
-            row, source = artifact
-            header = research_signal.canonical(row)
-            if (header != binding['header'] or not research_signal.matches_grant(row, posted)
-                    or not research_signal.eligible(work, row)):
-                raise Ineligible('exact Research artifact no longer matches an eligible grant and pin')
-            now = clock()
-            _eligible_receipt(work, db, gap, lease, now, research=True)
-            if desk._observed_stop(work):
-                raise Ineligible(desk._STOPPED)
-            if prior is not None:
-                desk._queue_release(db, gap, 'other', None, now)
-                return {'state': 'research-pr-release'}
-            runs = work.resolve(strict=True) / 'runs'
-            runs.mkdir(parents=True, exist_ok=True)
-            with lifecycle._directory(runs):
-                run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(now)}-research-', dir=runs))
-            db.execute(lifecycle.SCHEMA)
-            db.execute("""INSERT INTO lead_job(lease,cap_hash,run,base,phase,revision,submitted_at,source,source_sha)
-                          VALUES(?,?,?,?,'queued',1,?,?,?)""",
-                       (lease, lifecycle._research_marker(lease, header, row['proof_pin'], row['source_sha256'],
-                                                          current),
-                        str(run), row['proof_pin'], now, source, row['source_sha256']))
-    except (OSError, sqlite3.Error):
-        if run is not None:
+        publication_verified = False
+
+    # The accepted ref and its STOP entry are checked under the same local
+    # fence used by proof.sh and upstream refresh, but not the desk writer.
+    with os.fdopen(os.open(work / 'upstream-fetch.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                           0o600), 'ab') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Ineligible('accepted pin is being refreshed; re-evaluate Research preparation') from None
+        current = desk.upstream.accepted(work)
+        if current is None:
+            raise Ineligible('current accepted pin unavailable')
+        if current.stopped:
+            desk._observe_stop(work, current)
+            raise Ineligible(desk._STOPPED)
+        pin_state = _research_pin_state(work, current.sha, row)
+        if pin_state is None:
+            raise Ineligible('exact Research artifact no longer matches an eligible pin')
+        release = None
+        if pin_state == 'landed':
+            if not publication_verified:
+                raise Ineligible('cannot release landed Research target with unverified publication')
+            release = 'research-landed-release'
+        elif prior is not None:
+            release = 'research-pr-release'
+        if release is not None:
+            _commit_research(work, gap, lease, receipt, expected, clock)
+            return {'state': release}
+
+        pin, source_sha = row['proof_pin'], row['source_sha256']
+        marker = lifecycle._research_marker(lease, header, pin, source_sha, receipt)
+        runs = work.resolve(strict=True) / 'runs'
+        runs.mkdir(parents=True, exist_ok=True)
+        with lifecycle._directory(runs):
+            run = Path(tempfile.mkdtemp(prefix=f'{gap}-{int(clock())}-research-', dir=runs))
+        try:
+            _commit_research(work, gap, lease, receipt, expected, clock,
+                             job=(run, pin, marker, source, source_sha))
+        except BaseException:
             try:
                 run.rmdir()
             except OSError:
                 pass
-        raise
+            raise
     return {'state': 'research-queued'}
 
 
