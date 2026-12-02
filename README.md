@@ -299,6 +299,12 @@ To replace the broad receiver after the harness disables `notify`, use the one-s
 
 `python3 -B -m unittest -v test_ops_journal_wait` uses disposable binary journals written by `systemd-journal-remote`; it does not write to the host journal or exercise a resident Main.
 
+The broad systemd receiver does not read `.workdir/native-dispatch-events.jsonl`. To handle native `fault` and `blocked` records, replace any temporary reader of that source with the finite `ops/ops-native-fault-wait.py` job. It is read-only with respect to Main, its proof jobs and the desk.
+
+1. In an existing private Ops directory, initialize a new state with `python3 -B ops/ops-native-fault-wait.py --state "$state" init --source "$events" --offset "$overlap_byte_offset"`. Use a reviewed complete-line overlap boundary in the exact source, or `0` to replay it. Refuse reset of an existing state.
+2. In the designated Ops Main start one async `python3 -B ops/ops-native-fault-wait.py --state "$state" wait`, with no `notify` and no shell deadline. Its completion reports an ID and count, not handled events. Review `pending` against the exact source and claim, handle it, then `ack ID` and rearm. A restart before ACK retains the same pending page; check `pending` before replacing a missing waiter. Leave the broad systemd reader and narrow desk parser unchanged.
+3. Keep the source append-only. To rotate, quiesce the old writer, rename within the same directory, and retain the old file until the receiver has switched inodes; serialize rotations. Do not copy-truncate. If continuity or an event row cannot be established, leave the checkpoint and pending page intact and reconcile. Do not bootstrap at the replacement head to silence the fault.
+
 The runner and desk scheduler are separate; checking or pushing does not take the desk transport lock. New automated fork pushes and PR writes require owner authorization and armed intake. Disarming closes this separate write guard but does not stop scheduled releases or renewals. Follow the [full owner pause procedure](#resume-after-compaction) to stop the supervised work and reconcile interrupted operations. Restarting the lifecycle runner does not arm intake.
 
 The runner uses two independent check slots by default and reserves a separate slot for serialized publication and recovery. `run --check-slots 1` is the resource-constrained mode. Each slot checks a different generation; changing the bound requires restarting only the runner after reconciling active checks and pending remote writes.
