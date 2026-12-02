@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import time
 
+import archive_storage
 import desk
 
 
@@ -108,14 +109,36 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
         return count
 
 
+def _sample_storage(work, path, uuid, extra):
+    work = work.resolve(strict=True)
+    with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
+        mount = archive_storage.archive_mount(path, uuid)
+        archive_storage.record_storage(work, mount, now=time.time(), extra_mounts=extra)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('plan', 'apply', 'watch'))
     parser.add_argument('--limit', type=int, default=BATCH, choices=range(1, 101), metavar='1..100')
+    parser.add_argument('--storage-mount', type=Path, help='additional monitored filesystem mountpoint')
+    parser.add_argument('--storage-uuid', help='exact expected UUID for --storage-mount')
+    parser.add_argument('--sample-mount', type=Path, action='append', default=[])
     args = parser.parse_args()
+    if (args.storage_mount is None) != (args.storage_uuid is None) or args.sample_mount and args.storage_mount is None:
+        parser.error('storage history requires both --storage-mount and --storage-uuid')
     if args.mode == 'watch':
         print('prune ready', flush=True)
+    last_storage_fault = None
     while True:
+        if args.storage_mount is not None and args.mode != 'plan':
+            try:
+                _sample_storage(desk.WORK, args.storage_mount, args.storage_uuid, args.sample_mount)
+                last_storage_fault = None
+            except (desk.DeskError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                fault = f'prune fault: storage sample unavailable ({type(exc).__name__})'
+                if last_storage_fault != fault:
+                    print(fault, flush=True)
+                last_storage_fault = fault
         try:
             sweep(desk.WORK, apply=args.mode != 'plan', limit=args.limit)
         except (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
@@ -123,8 +146,11 @@ def main():
                 parser.exit(1, f'prune stopped: {type(exc).__name__}\n')
             print(f'prune fault: {type(exc).__name__}', flush=True)
         if args.mode != 'watch':
+            if last_storage_fault is not None:
+                parser.exit(1, 'storage history was not recorded; ordinary prune pass completed\n')
             return
         time.sleep(INTERVAL)
+
 
 
 if __name__ == '__main__':

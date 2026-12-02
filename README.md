@@ -291,6 +291,10 @@ Remove only the `tree/` checkout after an exact recorded release or a desk `gone
 
 Treat an unbound, unpublished or modified older tree as an audit candidate, not proof that it can be deleted. Resolve its exact run, disposition and unique contents before deciding what is rebuildable. The run pruner does not own the frontier catalog or reviewed replay artifacts. Main monitors their growth independently; preserve referenced pins, historical cursors and linked replays until a replacement is verified at the same pins.
 
+To record storage history without enabling automatic archival, add `--storage-mount ABS_MOUNT --storage-uuid UUID` to the existing prune `watch` invocation, plus repeated `--sample-mount ABS_MOUNT` for additional exact mounts. The private `.workdir/archive-storage.jsonl` records timestamped free, available and total byte/inode counts by UUID, bounded by age, rows and bytes. A mount mismatch writes no sample, never falls back to root, and pages through the existing prune fault route without stopping ordinary tree pruning. No additional timer or listener.
+
+On Main, the additional 250 GiB archive is `/mnt/pnp-ops-volumes/vol-0fe9571d88988d36b`, filesystem UUID `33904399-2c61-4037-a287-1fc671d9e8b8`; sample `/mnt/pnp-data` and `/mnt/pnp-workspace-archive` too. Automatic evidence movement remains disabled pending verified process visibility, task-subtree completion, crash recovery and historical-reader compatibility. Preserve the old archive and its links. Telemetry rollback removes only the storage flags from the existing pruner; retain the history.
+
 ## Lead-owned completion
 
 Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2; with Omp supervision elsewhere, start one `pnp-lifecycle` service:

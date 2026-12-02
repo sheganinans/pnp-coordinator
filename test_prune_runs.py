@@ -1,8 +1,11 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import desk
 import lifecycle
@@ -62,7 +65,16 @@ class PruneRuns(unittest.TestCase):
             try:
                 self.assertEqual(prune_runs.sweep(work, now=now), 1)
                 self.assertTrue((runs['eligible'] / 'tree').is_dir())
-                self.assertEqual(prune_runs.sweep(work, apply=True, now=now), 1)
+                argv = ['prune_runs.py', 'apply', '--storage-mount', str(base), '--storage-uuid', 'not-a-mount']
+                with (patch.object(desk, 'WORK', work), patch.object(sys, 'argv', argv),
+                      patch.object(prune_runs.time, 'time', return_value=now),
+                      redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
+                      self.assertRaises(SystemExit) as exit):
+                    prune_runs.main()
+                self.assertEqual(exit.exception.code, 1)
+                self.assertIn('prune fault: storage sample unavailable', out.getvalue())
+                self.assertIn('ordinary prune pass completed', err.getvalue())
+                self.assertFalse((work / 'archive-storage.jsonl').exists())
                 self.assertFalse((runs['eligible'] / 'tree').exists())
                 for name, run in runs.items():
                     self.assertEqual((run / 'scratch/replay.log').read_text(), 'evidence\n')
