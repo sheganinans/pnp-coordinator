@@ -92,7 +92,7 @@ class DispatchSweep(unittest.TestCase):
         return BASE, False
 
     @contextmanager
-    def sweep(self, workers=desk.CAPACITY):
+    def sweep(self, workers=dispatch_sweep.PREPARE_WORKERS):
         with prepare_grant.ownership(self.work), ThreadPoolExecutor(max_workers=workers) as executor:
             yield dispatch_sweep.Sweep(self.work, executor, clock=lambda: NOW, emit=self.messages.append)
 

@@ -18,6 +18,7 @@ import prepare_grant
 
 RUN_NAME = re.compile(r'[A-Za-z0-9_.-]+')
 DECISIONS = ('release', 'submitted')
+PREPARE_WORKERS = 5
 
 
 def _snapshot(work):
@@ -238,7 +239,7 @@ class Sweep:
                 if state != 'ready':
                     alerts[lease, event] = _alert(event, gap, fields)
             elif (armed and state in ('unprepared', 'research-staged') and lease not in self.in_flight
-                  and len(self.in_flight) + len(batch) < desk.CAPACITY):
+                  and len(self.in_flight) + len(batch) < PREPARE_WORKERS):
                 batch.append((lease, gap, row['research']))
         batch_pin = _BatchPin(self.work) if sum(not research for _, _, research in batch) > 1 else None
         for lease, gap, research in batch:
@@ -269,7 +270,7 @@ def main(argv=None, *, work=desk.WORK, clock=time.time):
         if args.command == 'wait-ready':
             print(json.dumps(_wait_ready(work, clock)))
             return 0
-        with prepare_grant.ownership(work), ThreadPoolExecutor(max_workers=desk.CAPACITY) as executor:
+        with prepare_grant.ownership(work), ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as executor:
             print('dispatch sweep ready', flush=True)
             sweep = Sweep(work, executor, clock=clock, emit=lambda line: print(line, flush=True))
             while True:

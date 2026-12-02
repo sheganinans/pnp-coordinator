@@ -20,6 +20,7 @@ CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
 TERMINAL_INTERVAL = 30
 CHECK_SLOTS = 2
+MAX_CHECK_SLOTS = 5
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
 PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
 UNCERTAIN = ('push_pending', 'pr_pending')
@@ -425,7 +426,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     run = sub.add_parser('run', help='process queued completions under current authority')
-    run.add_argument('--check-slots', type=int, choices=range(1, desk.CAPACITY + 1), default=CHECK_SLOTS,
+    run.add_argument('--check-slots', type=int, choices=range(1, MAX_CHECK_SLOTS + 1), default=CHECK_SLOTS,
                      help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
     sub.add_parser('status', help='inspect recent redacted runs and phase timings')
     sub.add_parser('check-runtime', help='check pinned runtime layout and trusted tool PATH without opening the desk')

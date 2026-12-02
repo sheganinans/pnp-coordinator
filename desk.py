@@ -65,7 +65,6 @@ WORK = Path(__file__).resolve().parent / ".workdir"
 SPACING = 5
 REQUEST_TIMEOUT = 30
 INTAKE_TIMEOUT = 15
-CAPACITY = 5
 BEAT_INTERVAL = 600
 POLL_INTERVAL = 15
 SLOW_SIGNAL = 600
@@ -337,10 +336,10 @@ def _isolated_requests(db, fences):
     return set(_quarantine_rows(db)) | {r["id"] for r in fences.values()}
 
 
-def _slots_used(active, pending, *, resolving=None):
-    # A beat or release belongs to its existing hold; only an unresolved take
-    # can represent an additional lease. Exclude the take being resolved.
-    return len(active) + sum(r["action"] == "next" and r["id"] != resolving for r in pending)
+def _slots_used(active, pending):
+    # A beat or release belongs to an existing hold; an unresolved take can
+    # represent an additional lease until there is exact no-effect evidence.
+    return len(active) + sum(r["action"] == "next" for r in pending)
 
 
 def _pending_takes(db):
@@ -400,6 +399,30 @@ def _next_observation(row):
     return received, response_object(row["body"])
 
 
+def _intake_capacity(db, authority_state):
+    worker = authority_state.get("worker_slots")
+    if type(worker) is not int or worker < 1:
+        worker = None
+    upstream_slots = observed = None
+    if db is not None:
+        # Use an original, settled next receipt, never a quarantined body or
+        # a reconstruction of an unknown request. Missing capacity is not zero.
+        for row in db.execute("""
+            SELECT received,body FROM request
+            WHERE action='next' AND status=200 AND received IS NOT NULL
+                  AND outcome IS NOT NULL AND evidence IS NULL AND body IS NOT NULL
+            ORDER BY rowid DESC
+        """):
+            body = response_object(row["body"])
+            slots = body.get("capacity") if body is not None else None
+            if type(slots) is int and slots >= 0:
+                upstream_slots, observed = slots, row["received"]
+                break
+    effective = min(worker, upstream_slots) if worker is not None and upstream_slots is not None else worker
+    return {"worker_slots": worker, "upstream_slots": upstream_slots,
+            "observed_at": observed, "effective": effective}
+
+
 def _poll_at(db):
     row = _latest_next(db)
     if row is None:
@@ -429,8 +452,10 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
         mode, floor = "authorized", a["not_before"]
     except DeskError as exc:
         mode, floor = str(exc), 0
+        a = {}
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
            "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None}
+    out["capacity"] = _intake_capacity(None, a)
     if _intake_detail:
         out["last_intake"] = None
     path = work / "desk" / "state.sqlite3"
@@ -441,6 +466,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
                 out["turn_at"] = _turn_at(db, floor)
+                out["capacity"] = _intake_capacity(db, a)
                 latest = _latest_next(db)
                 observed, body = _next_observation(latest)
                 if latest is not None:
@@ -719,7 +745,6 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
             "duplicate or retired lease identity")
         fences = _lease_fences(db)
         active = held(db)
-        replaced = 0
         for old in active:
             if old["gap"].replace("-", "_") != gap.replace("-", "_"):
                 continue
@@ -730,10 +755,8 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
                     and (fence["action"] == "release" or fence["expiry"] <= now) and expiry > now
                     and requested is None and "sent" in req.keys() and req["sent"] > fence["sent"], "duplicate gap")
             db.execute("UPDATE lease SET closed='superseded' WHERE id=? AND closed IS NULL", (old["id"],))
-            replaced += 1
-        resolving = req["id"] if "id" in req.keys() else None
-        require(_slots_used(active, _pending_takes(db), resolving=resolving) - replaced < CAPACITY,
-                "lease capacity exceeded")
+        # Admission limits decide whether to send next, not whether to own an
+        # already returned grant. Keep its receipt even if a limit just fell.
         db.execute("INSERT INTO lease(id,gap,expiry,receipt) VALUES(?,?,?,?)", (token, gap, expiry, reply.body))
         if research is not None:
             changed = db.execute("UPDATE research_intake SET lease=? WHERE request=? AND signal=? AND lease IS NULL",
@@ -833,7 +856,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     if action == "next":
         fences = _lease_fences(db) if scheduled else {}
         isolated = _isolated_requests(db, fences) if scheduled else set()
-        require(_slots_used(active, _pending_takes(db)) < CAPACITY, "five occupied or uncertain lease slots")
+        if not scheduled:
+            limit = _intake_capacity(db, a)["effective"]
+            require(limit is not None, "runnable worker capacity unavailable")
+            require(_slots_used(active, _pending_takes(db)) < limit, "intake capacity occupied or uncertain")
         require(not _blocking_pending(db, isolated), "reconcile other pending requests first")
         carried = a.get("legacy_fences", {}).get("another", False)
         require(not (isolated or carried) or not args.hard,
@@ -1176,7 +1202,10 @@ def _schedule_plan(state, now):
         return _SchedulePlan(blocker="disarmed")
     if state.get("intake_draining"):
         return _SchedulePlan(blocker="draining")
-    if _slots_used(active, state["pending"]) >= CAPACITY:
+    limit = state["capacity"]["effective"]
+    if limit is None:
+        return _SchedulePlan(blocker="worker_capacity_unavailable")
+    if _slots_used(active, state["pending"]) >= limit:
         return _SchedulePlan(blocker="at_capacity")
     if now < state["not_before"]:
         return _SchedulePlan(blocker="retry_floor", reconsider_at=state["not_before"])
@@ -1276,9 +1305,10 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 except _ScheduleChanged:
                     continue
                 if args.command == "next":
-                    filled = (message.startswith("grant ")
-                              and _slots_used(state["active"], state["pending"]) == CAPACITY - 1)
-                    hard_next = with_hard and not args.hard and not filled and not args.ordinary_only
+                    hard_next = with_hard and not args.hard and not args.ordinary_only
+                    if hard_next:
+                        limit = _intake_capacity(db, a)["effective"]
+                        hard_next = limit is not None and _slots_used(held(db), _pending_takes(db)) < limit
             if args.command == "release":
                 message = f"release {message} {args.gap}"
             elif message in ("gone", "renewal_expired"):
