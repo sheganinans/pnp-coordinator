@@ -20,6 +20,7 @@ REMOTE = shutil.which("systemd-journal-remote") or (
 )
 UNIT = "pnp-ec2-lifecycle.service"
 PERFORMANCE = "pnp-gleam-leader-discussions.service"
+GAP_ALERTS = "pnp-ec2-github-gap-alerts.service"
 
 
 @unittest.skipUnless(JOURNALCTL and REMOTE and os.access(REMOTE, os.X_OK),
@@ -78,6 +79,7 @@ class JournalWakeTest(unittest.TestCase):
     def test_restart_overlap_and_order_beyond_notification_cap(self):
         selected = [(UNIT, "fixture", f"lifecycle blocked fixture {i}") for i in range(257)]
         selected[1:1] = [(PERFORMANCE, "contains-error", "ordinary"),
+                         (GAP_ALERTS, "fixture", "alert exact fixture gap reference"),
                          (UNIT, "fixture", None),
                          (UNIT, "fixture", "warmup\nrenewal at risk fixture\nfailed fixture")]
         self.ingest([(UNIT, "fixture", "routine at replay boundary"),
@@ -90,8 +92,9 @@ class JournalWakeTest(unittest.TestCase):
         self.assertEqual(self.cli("wait"), first_wake)  # Restart adopts, not skips or re-ingests.
         self.assertIn("not the pending page", self.cli("ack", "wrong", ok=False))
         self.assertIn("no automatic reset", self.cli("init", "--since", self.since, ok=False))
-        expected = self.native_matches((UNIT, PERFORMANCE))
+        expected = self.native_matches((UNIT, PERFORMANCE, GAP_ALERTS))
         self.assertIn(" contains-error: ordinary", "\n".join(expected))
+        self.assertIn(" alert exact fixture gap reference", "\n".join(expected))
         self.assertTrue(any(line.startswith(" ") and "failed fixture" in line for line in expected))
         seen = []
         cursor = None

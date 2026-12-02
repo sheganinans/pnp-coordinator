@@ -20,6 +20,7 @@ UNITS = (
     "pnp-ec2-lifecycle.service",
     "pnp-ec2-github-alerts.service",
     "pnp-ec2-github-discussions.service",
+    "pnp-ec2-github-gap-alerts.service",
     "pnp-ec2-policy.service",
     "pnp-ec2-high-point-proofs.service",
     "pnp-gleam-leader-discussions.service",
