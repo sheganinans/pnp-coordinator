@@ -56,6 +56,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import _upstream_controls as upstream
+from brief import BriefError, _receipt_fields
 
 
 HANDLE = "sheganinans"
@@ -187,6 +188,8 @@ CREATE TABLE IF NOT EXISTS request_intake (
 CREATE TABLE IF NOT EXISTS request_ordinary_level (
     request TEXT PRIMARY KEY REFERENCES request(id),
     level TEXT NOT NULL CHECK(level IN ('solid','warmup')));
+CREATE TABLE IF NOT EXISTS request_proof_default (
+    request TEXT PRIMARY KEY REFERENCES request(id));
 CREATE TABLE IF NOT EXISTS intake_quarantine (
     request TEXT PRIMARY KEY REFERENCES request(id), recorded REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS unresolved ON request(sent) WHERE outcome IS NULL;
@@ -616,31 +619,60 @@ def _selected_take(body, level, handle, *, empty, throttled=False):
     gap, lease = body.get("gap"), body.get("lease")
     require(isinstance(gap, dict) and isinstance(lease, dict), "selected take is missing its grant")
     terms = lease.get("terms")
-    require(isinstance(terms, dict) and terms.get("level") == level and terms.get("kind") == "prove",
-            "selected take did not grant its exact prove level")
-    for data in (body, gap, lease, terms):
-        require(owner(data) and marked(data, True) and matches(data, kind="prove", level=level)
+    actual_level = terms.get("level") if isinstance(terms, dict) else None
+    require(isinstance(terms, dict) and terms.get("kind") == "prove"
+            and (actual_level == level if level is not None else actual_level in ("warmup", "solid", "hard", "open")),
+            "take did not grant a supported prove level")
+    bound = lease.get("gap")
+    fields = (body, gap, lease, terms)
+    if level is None and isinstance(bound, dict):
+        fields += (bound,)
+    for data in fields:
+        require(owner(data) and marked(data, True) and matches(data, kind="prove", level=actual_level)
                 and data.get("sharded", False) is False
                 and (data.get("shards") is None or type(data["shards"]) is int and data["shards"] == 1)
                 and all(data.get(key) is None for key in
                         ("shard", "shard_id", "shard_index", "shard_count", "shard_total")),
                 "selected take has contradictory or sharded grant details")
+        if level is None:
+            require(data.get("shards") is None and not data.get("shard_spec")
+                    and matches(data, gap_id=gap.get("id"), lease_id=lease.get("id")),
+                    "default prove take returned a conflicting or sharded assignment")
     require(matches(body, gap_id=gap.get("id"), lease_id=lease.get("id"))
             and matches(lease, gap_id=gap.get("id"), lease_id=lease.get("id")),
             "selected take has conflicting lease or gap identity")
     if "gap" in lease:
-        bound = lease["gap"]
         require(bound == gap.get("id") or isinstance(bound, dict) and bound.get("id") == gap.get("id")
                 and owner(bound), "selected take has a conflicting nested gap")
+    if level is None:
+        try:
+            _receipt_fields(body)
+        except BriefError:
+            raise DeskError("default prove receipt cannot be prepared") from None
 
 
-def apply_reply(db, req, reply, received, a, now, *, level=None):
+def _captured_proof_identity(original, known_token, known_gap):
+    lease = original.get("lease")
+    fields = (original, original.get("gap"), lease)
+    if isinstance(lease, dict):
+        bound = lease.get("gap")
+        fields += (lease.get("terms"), bound)
+        bound_id = bound.get("id") if isinstance(bound, dict) else bound
+    else:
+        bound_id = None
+    tokens = {k for k in (known_token, *(d.get("lease_id") for d in fields if isinstance(d, dict))) if uuid_ok(k)}
+    gaps = {k for k in (known_gap, bound_id, *(d.get("gap_id") for d in fields if isinstance(d, dict))) if valid_gap(k)}
+    require(len(tokens) <= 1 and len(gaps) <= 1, "conflicting captured proof identities require reconciliation")
+    return next(iter(tokens), None), next(iter(gaps), None)
+
+
+def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=False):
     """Apply one correlated response in the caller's transaction. Return result and CLI code."""
     action = req["action"]
     if reply.status == 429:
         body = response_object(reply.body)
         require(not body or not (body.get("lease") or body.get("gap")), "throttle response carries possible grant")
-        if level is not None:
+        if level is not None or proof_default:
             _selected_take(body, level, a["handle"], empty=True, throttled=True)
         return "rate_limited", 1
     if reply.status == 410 and action in ("beat", "release"):
@@ -650,7 +682,7 @@ def apply_reply(db, req, reply, received, a, now, *, level=None):
     body = response_object(reply.body)
     require(isinstance(body, dict), "missing or invalid reply body")
     if action == "next":
-        if level is not None:
+        if level is not None or proof_default:
             require(reply.status == 200, "selected take did not return HTTP 200")
             _selected_take(body, level, a["handle"], empty="gap" in body and body["gap"] is None)
         if "gap" in body and body["gap"] is None and body.get("lease") is None:
@@ -663,6 +695,10 @@ def apply_reply(db, req, reply, received, a, now, *, level=None):
                               (token, gap)).fetchone()
         if existing:
             old = json.loads(existing[0])
+            if proof_default:
+                old_terms, terms = old["lease"].get("terms"), body["lease"]["terms"]
+                require(isinstance(old_terms, dict) and (old_terms.get("kind"), old_terms.get("level"))
+                        == (terms["kind"], terms["level"]), "held proof returned with different immutable terms")
             assigned = ("file", "module", "statement", "imports", "kind", "shard_spec")
             if (all(old["gap"].get(k) == body["gap"].get(k) for k in assigned)
                     and all(old.get(k) == body.get(k) for k in ("shard", "shards"))):
@@ -713,9 +749,13 @@ def apply_reply(db, req, reply, received, a, now, *, level=None):
 
 def finish(db, req, reply, received, a, now, evidence=None):
     with db:
-        selector = (db.execute("SELECT level FROM request_ordinary_level WHERE request=?", (req["id"],)).fetchone()
-                    if req["action"] == "next" else None)
-        outcome, code = apply_reply(db, req, reply, received, a, now, level=selector[0] if selector else None)
+        policy = (db.execute("""SELECT l.level,p.request FROM request r
+                    LEFT JOIN request_ordinary_level l ON l.request=r.id
+                    LEFT JOIN request_proof_default p ON p.request=r.id WHERE r.id=?""",
+                    (req["id"],)).fetchone() if req["action"] == "next" else None)
+        outcome, code = apply_reply(db, req, reply, received, a, now,
+                                    level=policy[0] if policy else None,
+                                    proof_default=bool(policy and policy[1]))
         delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
         floor = received + delay
         message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
@@ -730,6 +770,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     active = held(db)
     require(all(r["id"] not in a["retired"] for r in active), "handoff conflicts with locally held lease")
     target = reason = gap = selector = None
+    proof_default = False
     isolated = set()
     if action == "next":
         fences = _lease_fences(db) if scheduled else {}
@@ -743,9 +784,10 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
         params = {"handle": HANDLE}
         if active or isolated or carried:
             params["another"] = "1"
+        proof_default = not args.hard and getattr(args, "proof_default", False)
         if args.hard:
             params["hard"] = "1"
-        else:
+        elif not proof_default:
             selector = getattr(args, "level", None) or "solid"
             require(selector in ("solid", "warmup"), "invalid ordinary take level")
             params.update(kind="prove", level=selector)
@@ -795,6 +837,8 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             db.execute("INSERT INTO request_intake VALUES (?,?)", (rid, intake_mode))
             if selector is not None:
                 db.execute("INSERT INTO request_ordinary_level VALUES (?,?)", (rid, selector))
+            elif proof_default:
+                db.execute("INSERT INTO request_proof_default VALUES (?)", (rid,))
         # Transfer release intent to the pending request atomically.
         if action == "release":
             db.execute("DELETE FROM release_queue WHERE lease=?", (target,))
@@ -926,6 +970,10 @@ def recover(db, args, a, now):
     original_gap = original.get("gap")
     known_token = original_lease.get("id") if isinstance(original_lease, dict) else None
     known_gap = original_gap.get("id") if isinstance(original_gap, dict) else None
+    proof_default = req["action"] == "next" and db.execute(
+        "SELECT 1 FROM request_proof_default WHERE request=?", (req["id"],)).fetchone() is not None
+    if proof_default:
+        known_token, known_gap = _captured_proof_identity(original, known_token, known_gap)
 
     def match_original(token, gap):
         if req["action"] == "next":
@@ -946,8 +994,8 @@ def recover(db, args, a, now):
     require(disposition in ("not_applied", "inactive"), "unrecognized evidence disposition")
     named = req["action"] == "next" and req["gap"] is not None
     captured_identity = uuid_ok(known_token) or valid_gap(known_gap)
-    require(not (named and captured_identity and disposition == "not_applied"),
-            "captured named grant requires exact inactivity evidence")
+    require(not ((named or proof_default) and captured_identity and disposition == "not_applied"),
+            "captured named or default prove grant requires exact inactivity evidence")
     with db:
         if disposition == "inactive":
             token, gap = data.get("affected_lease"), data.get("affected_gap")
@@ -1058,7 +1106,7 @@ def _schedule_plan(state, now):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
 
 
-def _schedule(work, clock, transport, sleep, *, with_hard, level):
+def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default):
     a = authority(work)
     require(not with_hard or not a.get("legacy_fences", {}).get("another", False),
             "legacy handoff fences require an ordinary-only scheduler")
@@ -1068,7 +1116,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level):
             db.execute("DROP INDEX IF EXISTS retry_floor")
             draining = _draining(db)
             armed = bool(db.execute("SELECT armed FROM intake").fetchone()[0])
-        mode = "ordinary then hard" if with_hard else "ordinary only"
+        mode = "default prove" if proof_default else "ordinary then hard" if with_hard else "ordinary only"
         gate = "new grants draining" if draining else "intake armed" if armed else "intake disarmed"
         print(f"scheduler ready ({gate}; {mode})", flush=True)
         hard_next = False
@@ -1130,6 +1178,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level):
                 if args.command == "next":
                     args.hard = hard_next and not args.ordinary_only
                     args.level = level
+                    args.proof_default = proof_default
                 try:
                     code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
                 except _UncertainRequest as exc:
@@ -1163,8 +1212,11 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
     schedule = sub.add_parser("schedule", help="supervise renewals and continuously fill armed intake")
     schedule.add_argument("--ordinary-only", action="store_true",
                           help="skip the usual hard request after each eligible ordinary request")
-    schedule.add_argument("--level", choices=("solid", "warmup"), default="solid",
-                          help="level for the ordinary take (default: solid)")
+    selection = schedule.add_mutually_exclusive_group()
+    selection.add_argument("--level", choices=("solid", "warmup"),
+                           help="level for the selected ordinary take (default: solid)")
+    selection.add_argument("--proof-default", action="store_true",
+                           help="omit kind and level using the desk's default prove lane; no hard fallback")
     sub.add_parser("arm", help="enable scheduled intake; rearm a removed upstream STOP after a fresh check")
     sub.add_parser("disarm", help="pause intake; queued releases and renewals continue")
     sub.add_parser("drain", help="pause only new grants; keep existing work and publication running")
@@ -1223,7 +1275,8 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
                 return 3
             return 0
         if args.command == "schedule":
-            _schedule(work, clock, transport, sleep, with_hard=not args.ordinary_only, level=args.level)
+            _schedule(work, clock, transport, sleep, with_hard=not (args.ordinary_only or args.proof_default),
+                      level=args.level or "solid", proof_default=args.proof_default)
             return 0
         if args.command == "next":
             authority(work)

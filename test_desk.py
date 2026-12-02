@@ -106,7 +106,8 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         return beats
 
-    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True, level="solid"):
+    def run_schedule(self, *, jumps, requests, before_arm=None, ordinary_only=True, arm=True, level="solid",
+                     proof_default=False):
         jumps, requests = iter(jumps), iter(requests)
         starting = not self.status()["intake_armed"]
 
@@ -136,7 +137,7 @@ class DeskCommands(unittest.TestCase):
             expected = next(requests, None)
             self.assertIsNotNone(expected, f"unexpected scheduler request: {observed}")
             when, wanted, wanted_params, *_ = expected
-            if wanted == "next" and "hard" not in wanted_params:
+            if wanted == "next" and "hard" not in wanted_params and not proof_default:
                 wanted_params = wanted_params | {"kind": "prove", "level": level}
             self.assertEqual(observed, (when, wanted, wanted_params))
             response = expected[3]
@@ -147,7 +148,8 @@ class DeskCommands(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err), self.assertRaises(StopSchedule):
-            desk.main(["schedule", "--level", level, *(["--ordinary-only"] if ordinary_only else [])],
+            selection = ["--proof-default"] if proof_default else ["--level", level]
+            desk.main(["schedule", *selection, *(["--ordinary-only"] if ordinary_only else [])],
                       work=self.work, clock=lambda: self.now, transport=transport, sleep=sleep)
         self.assertIsNone(next(requests, None), "scheduler skipped an expected request")
         log = out.getvalue() + err.getvalue()
@@ -156,6 +158,58 @@ class DeskCommands(unittest.TestCase):
             if "lease" in params:
                 self.assertNotIn(params["lease"], log)
         return log
+
+    def test_default_prove_accepts_all_levels_without_adding_selectors_or_hard_fallback(self):
+        start = self.now
+        params = {"handle": desk.HANDLE}
+        another = params | {"another": "1"}
+        levels = ("warmup", "solid", "hard", "open")
+        self.run_schedule(proof_default=True, ordinary_only=False, jumps=[start + 15 * n for n in range(1, 5)],
+                          requests=[(start + 15 * i, "next", params if not i else another,
+                                     reply(receipt(i + 1, level))) for i, level in enumerate(levels)]
+                                   + [(start + 60, "next", another, reply({"gap": None}))])
+        self.assertEqual({row["gap"] for row in self.status()["active"]},
+                         {f"L-meta-{i}" for i in range(1, 5)})
+
+    def test_default_prove_rejects_unsupported_reply_and_recovery_uses_same_contract(self):
+        body = receipt(1, "open")
+        body["lease"]["terms"]["kind"] = "value"
+        self.run_schedule(proof_default=True, jumps=[],
+                          requests=[(self.now, "next", {"handle": desk.HANDLE}, reply(body))])
+        [pending] = self.status()["pending"]
+        self.cmd("recover", pending["id"], code=2)
+        self.cmd("recover", pending["id"], "--evidence", self.evidence(pending, outcome="not_applied"), code=2)
+        self.assertEqual(self.status()["active"], [])
+        with desk.writer(self.work) as db:
+            row = db.execute("SELECT status,body,outcome FROM request WHERE id=?", (pending["id"],)).fetchone()
+            self.assertEqual((row[0], json.loads(row[1]), row[2]), (200, body, None))
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+
+    def test_default_prove_requires_exact_inactivity_for_a_captured_alias(self):
+        body = {"gap": None, "gap_id": "L-meta-1", "lease_id": str(UUID(int=1))}
+        self.run_schedule(proof_default=True, jumps=[],
+                          requests=[(self.now, "next", {"handle": desk.HANDLE}, reply(body))])
+        [pending] = self.status()["pending"]
+        wrong = self.evidence(pending, outcome="inactive", affected_lease=str(UUID(int=2)), affected_gap="L-meta-1")
+        self.cmd("recover", pending["id"], "--evidence", wrong, code=2)
+        self.assertEqual(self.status()["pending"], [pending])
+        exact = self.evidence(pending, outcome="inactive", affected_lease=body["lease_id"], affected_gap=body["gap_id"])
+        self.cmd("recover", pending["id"], "--evidence", exact)
+        self.assertEqual((self.status()["pending"], self.status()["active"]), ([], []))
+        self.assertEqual(self.calls, [("next", {"handle": desk.HANDLE})])
+
+    def test_default_prove_does_not_accept_a_same_token_different_level(self):
+        gap = self.acquire(1)
+        self.advance()
+        expected = {"handle": desk.HANDLE, "another": "1"}
+        self.run_schedule(proof_default=True, jumps=[],
+                          requests=[(self.now, "next", expected, reply(receipt(1, "hard")))])
+        self.assertEqual([row["gap"] for row in self.status()["active"]], [gap])
+        [pending] = self.status()["pending"]
+        self.cmd("recover", pending["id"], code=2)
+        with desk.writer(self.work) as db:
+            saved = db.execute("SELECT receipt FROM lease WHERE gap=?", (gap,)).fetchone()[0]
+        self.assertEqual(json.loads(saved), receipt(1))
 
     def test_selected_schedule_admits_exact_warmup_and_another_is_only_capacity(self):
         start = self.now

@@ -518,6 +518,8 @@ def brief(args):
     gap, secret = _receipt_fields(receipt)
     terms = receipt["lease"].get("terms")
     points = terms.get("points") if isinstance(terms, dict) else None
+    if "level" not in gap and isinstance(terms, dict) and terms.get("level") in ("warmup", "solid", "hard", "open"):
+        gap = {**gap, "level": terms["level"]}
     points_display = str(points) if type(points) is int and points > 0 else "not posted"
     statement = gap["statement"]
     note_ids = tuple(dict.fromkeys(args.frontier_note))
