@@ -177,10 +177,10 @@ class ResearchSignal(unittest.TestCase):
             self.assertEqual(self.receive(transport).returncode, 0)
             row = json.loads(transport.partition(b'\n')[0])
             if pin != pinned:
-                self.assertIsNone(ready(self.root, excluded=set()))
-        self.assertEqual(ready(self.root, excluded=set()), (row, SOURCE))
+                self.assertIsNone(ready(self.root, row['id'], excluded=set()))
+        self.assertEqual(ready(self.root, row['id'], excluded=set()), (row, SOURCE))
         for excluded in (row['id'], row['unit'], row['unit'].replace('-', '_')):
-            self.assertIsNone(ready(self.root, excluded={excluded}))
+            self.assertIsNone(ready(self.root, row['id'], excluded={excluded}))
         git('checkout', '--detach', accepted)
         dest = proofs / self.entry['path']
         dest.parent.mkdir(parents=True)
@@ -188,7 +188,7 @@ class ResearchSignal(unittest.TestCase):
         git('add', '--', self.entry['path'])
         git('commit', '-m', 'land unrelated fixture')
         git('update-ref', 'refs/remotes/upstream/main', 'HEAD')
-        self.assertIsNone(ready(self.root, excluded=set()))
+        self.assertIsNone(ready(self.root, row['id'], excluded=set()))
         self.assertEqual(artifact(self.root, row['id']), (row, SOURCE))
         landed = git('rev-parse', 'HEAD')
         self.export.update(local_pin=landed, upstream_pin=landed)
@@ -199,7 +199,7 @@ class ResearchSignal(unittest.TestCase):
         git('commit', '-m', 'delete unrelated fixture')
         git('update-ref', 'refs/remotes/upstream/main', 'HEAD')
         self.assertFalse(eligible(self.root, landed_row))
-        self.assertIsNone(ready(self.root, excluded={row['id']}))
+        self.assertIsNone(ready(self.root, landed_row['id'], excluded={row['id']}))
 
     def test_grant_matches_exact_posting_and_ordered_imports(self):
         row = json.loads(self.pack().partition(b'\n')[0])

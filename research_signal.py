@@ -25,7 +25,7 @@ MAX_SOURCE = 512 * 1024
 MAX_HEADER = 64 * 1024
 MAX_MANIFEST = 64 * 1024 * 1024
 MAX_RECEIPTS = 1024
-READY_SCAN_SECONDS = 0.5
+READY_LOOKUP_SECONDS = 0.5
 SHARD_FIELDS = ('shard', 'shards', 'shard_spec', 'search_assignment',
                 'shard_id', 'shard_index', 'shard_count', 'shard_total')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+', re.ASCII)
@@ -178,21 +178,26 @@ def _private_ledger(directory, *, create=False):
         raise
 
 
-def enabled(work):
-    """Owner-controlled switch for future Research takes, not receipt custody."""
+def activation_signal(work):
+    """Return the single signal authorized for a future pilot take."""
     try:
         folder, _ = _private_ledger((work / 'research-receipts').absolute())
         try:
             with os.fdopen(os.open('enabled', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                    dir_fd=folder), 'rb') as stream:
                 info = os.fstat(stream.fileno())
-                expected = COMMAND.encode('ascii') + b'\n'
-                return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-                        and not info.st_mode & 0o077 and stream.read(len(expected) + 1) == expected)
+                if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                        and not info.st_mode & 0o077):
+                    return None
+                data = stream.read(66)
+                if len(data) != 65 or not data.endswith(b'\n'):
+                    return None
+                identity = data[:-1].decode('ascii')
+                return identity if hex_id(identity, 64) else None
         finally:
             os.close(folder)
     except (OSError, ValueError, RuntimeError):
-        return False
+        return None
 
 
 def _read_ledger(work):
@@ -269,7 +274,7 @@ def _unlanded(base, current, path, *, deadline=None):
         return False
 
 
-def eligible(work, row):
+def eligible(work, row, *, lookup_budget=None):
     """Check a validated artifact against the current local accepted ref."""
     from _upstream_controls import _base, accepted
 
@@ -277,63 +282,24 @@ def eligible(work, row):
     try:
         base = _base(work) if current is not None and not current.stopped else None
         pin, path = row['proof_pin'], row['path']
-        return (base is not None and _pin_accepted(base, current.sha, pin)
-                and _unlanded(base, current.sha, path)
-                and (pin == current.sha or _unlanded(base, pin, path)))
+        deadline = None if lookup_budget is None else time.monotonic() + lookup_budget
+        return (base is not None and _pin_accepted(base, current.sha, pin, deadline=deadline)
+                and _unlanded(base, current.sha, path, deadline=deadline)
+                and (pin == current.sha or _unlanded(base, pin, path, deadline=deadline)))
     except (OSError, RuntimeError):
         return False
 
 
-def ready(work, *, excluded):
-    """Find the first eligible receipt without fetching or running Lean."""
-    from _upstream_controls import _base, accepted
-
-    skip = {item.replace('-', '_') for item in excluded}
-    current = accepted(work)
-    if current is None or current.stopped:
+def ready(work, signal, *, excluded):
+    """Check the scoped receipt only. Other ready bytes are not a fallback."""
+    if signal in excluded or (found := artifact(work, signal)) is None:
         return None
-    try:
-        base = _base(work)
-    except (OSError, RuntimeError):
+    row, _ = found
+    unit = row['unit'].replace('-', '_')
+    if (any(item.replace('-', '_') == unit for item in excluded)
+            or not eligible(work, row, lookup_budget=READY_LOOKUP_SECONDS)):
         return None
-    deadline = time.monotonic() + READY_SCAN_SECONDS
-    if base is None:
-        return None
-    pins, paths = {}, {}
-    try:
-        with closing(_read_ledger(work)) as db:
-            # Close the row-ID cursor before Git work; otherwise its SQLite
-            # read transaction would block concurrent detached receipts.
-            identities = db.execute("SELECT CASE WHEN typeof(id)='text' AND length(id)=64 "
-                                    'THEN id END FROM received ORDER BY rowid LIMIT ?',
-                                    (MAX_RECEIPTS,)).fetchall()
-            for identity, in identities:
-                if time.monotonic() >= deadline:
-                    return None
-                if identity in skip or not hex_id(identity, 64):
-                    continue
-                found = _load(db, identity)
-                if found is None:
-                    continue
-                row, _ = found
-                pin, path = row['proof_pin'], row['path']
-                if row['unit'].replace('-', '_') in skip:
-                    continue
-                if pin not in pins:
-                    pins[pin] = _pin_accepted(base, current.sha, pin, deadline=deadline)
-                if not pins[pin]:
-                    continue
-                for commit in (current.sha,) if pin == current.sha else (current.sha, pin):
-                    key = (commit, path)
-                    if key not in paths:
-                        paths[key] = _unlanded(base, commit, path, deadline=deadline)
-                    if not paths[key]:
-                        break
-                else:
-                    return found
-    except (OSError, ValueError, RuntimeError, sqlite3.Error):
-        pass
-    return None
+    return found
 
 
 def matches_grant(row, body):

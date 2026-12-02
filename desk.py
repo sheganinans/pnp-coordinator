@@ -803,17 +803,19 @@ def finish(db, req, reply, received, a, now, evidence=None, *, work=None):
 
 
 def _ready_research(work, active, a):
-    if not research_signal.enabled(work):
+    signal = research_signal.activation_signal(work)
+    if signal is None:
         return None
     path = (work / "desk" / "state.sqlite3").absolute().as_uri()
     try:
         with closing(sqlite3.connect(path + "?mode=ro", uri=True, timeout=0.05)) as db:
-            excluded = {row[0] for row in db.execute("SELECT signal FROM research_intake")}
+            if db.execute("SELECT 1 FROM research_intake LIMIT 1").fetchone():
+                return None
     except sqlite3.Error:
         return None
-    excluded.update(row["gap"] for row in active)
+    excluded = {row["gap"] for row in active}
     excluded.update(a.get("legacy_fences", {}).get("publication_gaps", ()))
-    selected = research_signal.ready(work, excluded=excluded)
+    selected = research_signal.ready(work, signal, excluded=excluded)
     if selected is None:
         return None
     row, _ = selected
@@ -892,9 +894,9 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
                 chosen = getattr(args, "research_offer", None)
                 if chosen is not None:
                     signal, unit, header = chosen
-                    if (research_signal.enabled(schedule_work) and not _publication_fenced(a, unit)
+                    if (research_signal.activation_signal(schedule_work) == signal and not _publication_fenced(a, unit)
                             and all(r["gap"].replace("-", "_") != unit.replace("-", "_") for r in active)
-                            and not db.execute("SELECT 1 FROM research_intake WHERE signal=?", (signal,)).fetchone()):
+                            and not db.execute("SELECT 1 FROM research_intake LIMIT 1").fetchone()):
                         research, gap = signal, unit
                         params.update(gap=gap, have="proof")
         db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",

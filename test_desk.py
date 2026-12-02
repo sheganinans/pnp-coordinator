@@ -173,10 +173,12 @@ class DeskCommands(unittest.TestCase):
         git("update-ref", desk.upstream.UPSTREAM_REF, "HEAD")
         self.research_receipts = self.work / "research-receipts"
         self.research_receipts.mkdir(mode=0o700)
-        path = self.research_receipts / "enabled"
-        path.write_text(research_signal.COMMAND + "\n", encoding="ascii")
-        path.chmod(0o600)
         return git
+
+    def select_research(self, signal):
+        path = self.research_receipts / "enabled"
+        path.write_text(signal + "\n", encoding="ascii")
+        path.chmod(0o600)
 
     def research_offer(self, n, git):
         source = b"-- Synthetic scheduler fixture; not a proof.\n"
@@ -193,6 +195,7 @@ class DeskCommands(unittest.TestCase):
         row["id"] = research_signal.signal_id(row)
         research_signal.receive(self.research_receipts, 1024 * 1024,
                                 io.BytesIO(research_signal.canonical(row) + b"\n" + source))
+        self.select_research(row["id"])
         return row, body
 
     def rewrite_research_header(self, signal, row):
@@ -240,7 +243,7 @@ class DeskCommands(unittest.TestCase):
     def test_research_skips_held_fenced_and_corrupt_targets_and_never_changes_other_modes(self):
         git = self.research_repo()
         self.acquire(1)
-        self.research_offer(1, git)
+        held, _ = self.research_offer(1, git)
         fenced, _ = self.research_offer(2, git)
         corrupt, _ = self.research_offer(3, git)
         ready, _ = self.research_offer(4, git)
@@ -254,6 +257,11 @@ class DeskCommands(unittest.TestCase):
         self.run_schedule(jumps=[], requests=[(self.now, "next", params, reply({"gap": None}))])
         self.advance()
         params |= {"kind": "prove"}
+        for unavailable in (held, fenced, corrupt):
+            self.select_research(unavailable["id"])
+            self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", params, reply({"gap": None}))])
+            self.advance()
+        self.select_research(ready["id"])
         self.run_schedule(proof_default=True, jumps=[], requests=[
             (self.now, "next", params | {"gap": ready["unit"], "have": "proof"}, reply({"gap": None})),
         ])
@@ -263,12 +271,34 @@ class DeskCommands(unittest.TestCase):
             self.assertEqual([tuple(r) for r in db.execute("SELECT signal,lease FROM research_intake")],
                              [(ready["id"], None)])
 
+    def test_research_pilot_uses_one_exact_signal_and_never_falls_back_to_another(self):
+        git = self.research_repo()
+        other, _ = self.research_offer(3, git)
+        selected, _ = self.research_offer(5, git)
+        ordinary = {"handle": desk.HANDLE, "kind": "prove"}
+        empty = reply({"gap": None})
+        for invalid in (research_signal.COMMAND, selected["id"].upper(), selected["id"] + "\n" + other["id"]):
+            self.select_research(invalid)
+            self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", ordinary, empty)])
+            self.advance()
+        self.select_research(selected["id"])
+        exact = ordinary | {"gap": selected["unit"], "have": "proof"}
+        self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", exact, empty)])
+        self.advance()
+        self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", ordinary, empty)])
+        self.advance()
+        self.select_research(other["id"])
+        self.run_schedule(proof_default=True, jumps=[], requests=[(self.now, "next", ordinary, empty)])
+        self.assertIsNotNone(research_signal.artifact(self.work, other["id"]))
+        with desk.writer(self.work) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT signal FROM research_intake")], [selected["id"]])
+
     def test_disabling_research_after_eligibility_checks_does_not_take_the_artifact(self):
         row, _ = self.research_offer(5, self.research_repo())
         ready = research_signal.ready
 
-        def disable(work, *, excluded):
-            result = ready(work, excluded=excluded)
+        def disable(work, signal, *, excluded):
+            result = ready(work, signal, excluded=excluded)
             self.assertIsNotNone(result)
             (self.research_receipts / "enabled").unlink()
             return result
