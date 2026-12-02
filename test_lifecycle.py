@@ -123,6 +123,33 @@ class Lifecycle(unittest.TestCase):
         with desk._journal(self.work / "desk") as db:
             return db.execute(statement, args).fetchall()
 
+    def test_mounted_submit_ignores_evidence_without_ignoring_reason_or_wrong_bytes(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        path = Path(__file__).with_name("lead_tools.py")
+        tools = {}
+        def register(fn, *, name, description):
+            self.assertNotIn(name, tools)
+            tools[name] = fn
+        session = {"tool": register}
+        module = compile(path.read_bytes(), str(path), "exec")
+        exec(module, session)
+        name = session["mount_lead"](run, work=self.work)
+        exec(module, session)
+        self.assertEqual(session["mount_lead"](run, work=self.work), name)
+        complete = tools[name]
+        digest = sha256(SOURCE).hexdigest()
+        args = dict(action="submit", filename="proof.lean", evidence="Narrative is not checked evidence.")
+        with patch.object(lifecycle.time, "time", return_value=self.now):
+            self.assertIn("reason is only for finish", complete(**args, sha256=digest, reason="submitted")["error"])
+            self.assertIn("bytes do not match", complete(**args, sha256="0" * 64)["error"])
+            self.assertEqual(self.inspect(cap)["revision"], 0)
+            status = complete(**args, sha256=digest)
+        self.assertEqual((status["phase"], status["revision"]), ("queued", 1))
+        row, = self.query("SELECT source,source_sha,evidence FROM lead_job WHERE lease=?", lease)
+        self.assertEqual(tuple(row), (SOURCE, digest, None))
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+
     def test_broad_alert_matcher_retains_events_without_taking_narrow_desk_io(self):
         accepted = [
             "host dispatch fault could not reconcile local ledger",

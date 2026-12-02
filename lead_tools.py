@@ -1,4 +1,4 @@
-"""Load once in Main's Python eval: `%load lead_tools.py`. Mount per proof lead only."""
+"""Load in Main's Python eval with `%load lead_tools.py`. Mount per proof lead only."""
 from hashlib import sha256 as _lead_digest
 from pathlib import Path as _LeadPath
 import sqlite3 as _lead_sqlite
@@ -6,7 +6,9 @@ import sqlite3 as _lead_sqlite
 import desk as _lead_desk
 import lifecycle as _lead_jobs
 
-_mounted_leads = {}
+# An explicit reload updates future mounts without replacing registered closures.
+if '_mounted_leads' not in globals():
+    _mounted_leads = {}
 
 
 def mount_lead(run, *, work=_lead_desk.WORK):
@@ -21,6 +23,7 @@ def mount_lead(run, *, work=_lead_desk.WORK):
     def complete(action: str, reason: str = '', evidence: str = '', filename: str = '', sha256: str = '') -> dict:
         """One dispatched grant only. status: no arguments. finish: reason + evidence.
         submit: scratch basename + SHA-256 of an ordinary one-file Lean candidate.
+        Leave reason empty for submit; optional evidence is ignored, not a verdict.
         Work/repair and then call again with corrected bytes. Queued is not confirmed.
         Never include credentials or private receipt content in evidence.
         """
@@ -29,7 +32,9 @@ def mount_lead(run, *, work=_lead_desk.WORK):
                 return _lead_jobs.inspect(work, token)
             if action == 'finish' and not (filename or sha256):
                 return _lead_jobs.finish(work, token, reason, evidence)
-            if action == 'submit' and not (reason or evidence):
+            if action == 'submit':
+                if reason:
+                    return {'error': 'Submit takes filename and sha256; reason is only for finish.'}
                 return _lead_jobs.submit(work, token, filename, sha256)
             return {'error': 'Use one of the actions in this exact-run tool description.'}
         except (_lead_desk.DeskError, ValueError) as exc:
