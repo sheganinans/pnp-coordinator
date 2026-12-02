@@ -1,10 +1,13 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parent / 'ops' / 'ops-native-fault-wait.py'
@@ -152,6 +155,31 @@ class NativeFaultWaitTest(unittest.TestCase):
         self.append(wire(FAULT))
         self.assertEqual(self.cli('wait')['count'], 1)
         self.assertEqual(self.cli('pending')['events'], [row(FAULT)])
+
+    def test_retired_archive_unlinked_after_open_does_not_block_new_head(self):
+        self.append(wire(ATTACHED))
+        self.initialize()
+        self.source.rename(self.archive)
+        self.append(wire(FAULT))
+        self.cli('ack', self.cli('wait')['pending'])
+        self.append(wire(BLOCKED))
+        state = json.loads(self.state.read_bytes())
+        self.assertEqual(state['retired']['name'], self.archive.name)
+        examine = runpy.run_path(str(SCRIPT))['examine']
+        open_regular = examine.__globals__['open_regular']
+
+        @contextmanager
+        def unlink_after_open(path, **kwargs):
+            with open_regular(path, **kwargs) as fd:
+                if path == self.archive:
+                    self.assertIsNotNone(fd)
+                    self.archive.unlink()
+                yield fd
+
+        with patch.dict(examine.__globals__, {'open_regular': unlink_after_open}):
+            _, successor, events = examine(state)
+        self.assertIsNone(successor)
+        self.assertEqual(events, [row(BLOCKED)])
 
     def test_rotated_inode_late_write_blocks_further_delivery(self):
         self.append(wire(ATTACHED))

@@ -231,9 +231,10 @@ def anchors(fd, offset, size):
             for end in anchor_ends(offset, size)]
 
 
-def verify(fd, cursor):
+def verify(fd, cursor, *, retired=False):
     status = os.fstat(fd)
-    if (not is_inode(status, cursor) or status.st_nlink != 1 or status.st_size < cursor['size'] or
+    linked = status.st_nlink == 1 or (retired and status.st_nlink == 0)
+    if (not is_inode(status, cursor) or not linked or status.st_size < cursor['size'] or
             (status.st_size == cursor['size'] and status.st_mtime_ns != cursor['mtime']) or
             anchors(fd, cursor['offset'], cursor['size']) != cursor['anchors']):
         raise Refused(CONTINUITY)
@@ -304,7 +305,7 @@ def check_retired(source, retired):
         archive = source.with_name(retired['name'])
         with open_regular(archive, missing=True) as fd:
             if fd is not None and is_inode(os.fstat(fd), retired['cursor']):
-                if verify(fd, retired['cursor']).st_size != retired['cursor']['size']:
+                if verify(fd, retired['cursor'], retired=True).st_size != retired['cursor']['size']:
                     raise Refused('retired source received a late write; retain state and reconcile')
 
 
