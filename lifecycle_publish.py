@@ -35,6 +35,8 @@ NOREPLY = '2146203+sheganinans@users.noreply.github.com'
 SHA = re.compile(r'[a-f0-9]{40}')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
 GIT_LOCAL = 45
+# A fresh stage can materialize a large pinned tree from a cold local cache.
+GIT_CANDIDATE_CHECKOUT = 180
 GIT_FETCH = 90
 GIT_COLD_CACHE_FETCH = 1800
 GH_TIMEOUT = 15
@@ -396,7 +398,7 @@ def _prepare(work, attempt, job, gap, runtime):
     if only_core_imports(gap['imports']):
         _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
              data=b'/*\n!/lean/PEqualNP/Outside/*\n', label='candidate sparse checkout setup')
-    _git(tree, 'checkout', '--quiet', '--detach', pin, label='candidate checkout')
+    _git(tree, 'checkout', '--quiet', '--detach', pin, deadline=GIT_CANDIDATE_CHECKOUT, label='candidate checkout')
     _require(not _git(tree, 'ls-tree', '-z', pin, '--', gap['file'], label='frozen candidate path check'),
              'assigned path already exists at the frozen base')
     source = tree / gap['file']
