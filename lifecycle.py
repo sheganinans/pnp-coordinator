@@ -183,13 +183,9 @@ def _research_marker(lease, header, base, source_sha, receipt):
         (lease.encode("ascii"), base.encode("ascii"), source_sha.encode("ascii"), header, receipt))).digest()
 
 
-def _operational_lease(db, row, now, retired):
-    """A Research revision has a posted-grant binding, not a dispatch acknowledgement."""
-    if row["dispatched"] is not None:
-        return _live_worker(row, now, retired)
-    return (row["revision"] == 1 and row["closed"] is None and row["expiry"] > now
-            and not row["retired"] and retired is not None and row["lease"] not in retired
-            and row["queued_reason"] is None and not row["pending_release"]
+def _bound_research(db, row):
+    """Match the exact posted Research grant and frozen revision, even after the hold ends."""
+    return (row["dispatched"] is None and row["revision"] == 1
             and (binding := _research_binding(db, row["lease"])) is not None
             and _research_receipt(binding, row["gap"], row["receipt"])
             and isinstance(binding["header"], bytes) and isinstance(row["receipt"], bytes)
@@ -197,6 +193,15 @@ def _operational_lease(db, row, now, retired):
             and isinstance(row["source_sha"], str) and SOURCE_SHA.fullmatch(row["source_sha"])
             and row["cap_hash"] == _research_marker(row["lease"], binding["header"], row["base"],
                                                     row["source_sha"], row["receipt"]))
+
+
+def _operational_lease(db, row, now, retired):
+    if row["dispatched"] is not None:
+        return _live_worker(row, now, retired)
+    return (row["closed"] is None and row["expiry"] > now
+            and not row["retired"] and retired is not None and row["lease"] not in retired
+            and row["queued_reason"] is None and not row["pending_release"]
+            and _bound_research(db, row))
 
 
 def _posted(row):
@@ -614,7 +619,7 @@ def _terminal_eligible(db, row, authority, now):
 
 
 def terminal_targets(work, now=None):
-    """Snapshot exact dispatched generations before the public read, never their receipts."""
+    """Snapshot exact held job generations before the public read, never their receipts."""
     now = _now(now)
     with _reader(work) as db:
         if db is None or not _has_table(db) or desk._latched_stop(db):
@@ -675,19 +680,55 @@ def ended_dispatches(work, now=None):
             """, (now,))
         events = []
         for row in rows:
-            closed = row["closed"]
-            if closed in desk.REASONS:
-                state, source = "released", "desk release acknowledgment: " + closed
-            elif closed == "gone":
-                state, source = "lost", "correlated desk HTTP 410 for original lease"
-            elif closed in ("inactive", "superseded"):
-                state, source = closed, "desk journal: " + closed
-            elif closed is None:
-                state, source = "expired", "last confirmed lease expiry elapsed; not a release acknowledgment"
-            else:
-                continue
-            events.append((row, state, source))
+            if end := _grant_end(row, now):
+                events.append((row, *end))
         return events
+
+
+def _grant_end(row, now):
+    closed = row["closed"]
+    if closed in desk.REASONS:
+        return "released", "desk release acknowledgment: " + closed
+    if closed == "gone":
+        return "lost", "correlated desk HTTP 410 for original lease"
+    if closed in ("inactive", "superseded"):
+        return closed, "desk journal: " + closed
+    if closed is None and row["expiry"] <= now:
+        return "expired", "last confirmed lease expiry elapsed; not a release acknowledgment"
+    return None
+
+
+def _ended_research_check(db, row, now):
+    if (row["phase"] in ("checking", CHECK_CANCELLING)
+            and row["ready"] is None and row["commit_sha"] is None and row["pr"] is None
+            and (end := _grant_end(row, now)) is not None and _bound_research(db, row)):
+        return end
+    return None
+
+
+def ended_research_checks(work, now=None):
+    """Read proven ends for exact Research checks, not release intents or unknown results."""
+    now = _now(now)
+    with _reader(work) as db:
+        if db is None or not _has_table(db):
+            return []
+        rows = db.execute(SELECT_JOB + " WHERE d.lease IS NULL AND j.phase IN (?,?)"
+                          " AND (l.closed IS NOT NULL OR l.expiry<=?)", ("checking", CHECK_CANCELLING, now))
+        return [(row, *end) for row in rows if (end := _ended_research_check(db, row, now)) is not None]
+
+
+def finish_ended_research_check(work, job, now=None):
+    """Record a reaped exact Research check without creating or confirming a release."""
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = db.execute(SELECT_JOB + " WHERE j.lease=? AND l.gap=? AND j.run=? AND j.revision=? AND j.source_sha=?",
+                         (job["lease"], job["gap"], job["run"], job["revision"], job["source_sha"])).fetchone()
+        if row is None or (end := _ended_research_check(db, row, now)) is None:
+            return False
+        _archive_cancelled_check(db, row, now)
+        message = _diagnostic(row, f"Research check stopped with no checker verdict: {end[1]}.")
+        db.execute("UPDATE lead_job SET phase='blocked',message=? WHERE lease=?", (message, row["lease"]))
+        return True
 
 
 def _check_cancellable(db, work, row, now):
@@ -733,16 +774,20 @@ def finish_check_cancel(work, job, now=None):
         if terminal and not _terminal_eligible(db, row, desk.authority(work), now):
             return False
         message = _diagnostic(row, f"Operator stopped this check; no checker verdict. {row['message']}")
-        db.execute(CANCELLED_CHECK_SCHEMA)
-        db.execute("""INSERT INTO lead_cancelled_check
-            SELECT lease,revision,source,source_sha,? FROM lead_job WHERE lease=?""", (now, row["lease"]))
+        _archive_cancelled_check(db, row, now)
         if terminal:
             _queue_terminal(db, row, now)
         else:
             phase = "blocked" if row["dispatched"] is None else "repair"
             db.execute("UPDATE lead_job SET phase=?,message=? WHERE lease=?", (phase, message, row["lease"]))
-        _mark_timing(db, row, "check_finished_at", now)
         return True
+
+
+def _archive_cancelled_check(db, row, now):
+    db.execute(CANCELLED_CHECK_SCHEMA)
+    db.execute("""INSERT INTO lead_cancelled_check
+        SELECT lease,revision,source,source_sha,? FROM lead_job WHERE lease=?""", (now, row["lease"]))
+    _mark_timing(db, row, "check_finished_at", now)
 
 
 def transition(work, job, next_phase, *, now=None, **fields):

@@ -290,17 +290,27 @@ class Runner:
     def _generation(job):
         return sha256(job['lease'].encode('ascii')).hexdigest()
 
-    def _notice_ended_dispatches(self, seen, checking):
+    def _cancel_ended_checks(self, seen, checking, reaped, now):
         current = set()
-        for job, state, evidence in lifecycle.ended_dispatches(self.work, now=self.clock()):
-            identity = job['lease'], state
-            current.add(identity)
-            if identity not in seen:
-                self._notice(job, 'grant-ended', state=state, evidence=evidence,
-                             expiry=job['expiry'], generation=self._generation(job))
-                owned = checking.get(job['lease'])
-                if owned is not None and owned[0] == self._check_identity(job):
-                    owned[1].requested.set()
+        events = [(lifecycle.ended_dispatches(self.work, now=now), False)]
+        if checking or reaped:
+            events.append((lifecycle.ended_research_checks(self.work, now=now), True))
+        for grants, research in events:
+            for job, state, evidence in grants:
+                lease = job['lease']
+                check = self._check_identity(job)
+                owned = checking.get(lease)
+                if research and not ((owned is not None and owned[0] == check) or reaped.get(lease) == check):
+                    continue
+                identity = lease, state
+                current.add(identity)
+                if identity not in seen:
+                    self._notice(job, 'grant-ended', state=state, evidence=evidence,
+                                 expiry=job['expiry'], generation=self._generation(job))
+                    if owned is not None and owned[0] == check:
+                        owned[1].requested.set()
+                if research and owned is None and reaped.get(lease) == check:
+                    lifecycle.finish_ended_research_check(self.work, job, now=now)
         return current
 
     def _cancel_requested_checks(self, jobs, checking, reaped):
@@ -347,7 +357,7 @@ class Runner:
                     if publication is not None and publication.done():
                         publication.result()
                         publication = None
-                    ended = self._notice_ended_dispatches(ended, checking)
+                    ended = self._cancel_ended_checks(ended, checking, reaped, self.clock())
                     # Consume each positive reply before the next lookup. No desk
                     # transport, checker or publication slot is used for these GETs.
                     if probe is not None and probe[1].done():

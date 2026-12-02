@@ -161,6 +161,8 @@ At normal free capacity, the sole scheduler considers this exact `kind=prove&gap
 
 Preparation checks the receipt and local accepted Git state outside the desk write transaction, then revalidates the exact active lease before changing local state. If the exact target is already present at the trusted accepted ref, queue a normal `other` release for that grant instead of checking the redundant artifact. An unavailable or conflicting check does not establish landing or release the lease.
 
+An exact terminal target or ended grant cancels only its own Research check. Terminal release waits for checker reap. Expiry is not a desk release acknowledgment; unresolved desk and publication effects remain in custody.
+
 ## Proof environment
 
 - `.workdir/proofs` is the trusted upstream snapshot. `bash proof.sh prepare` seeds a missing checkout from public upstream or a specified local source and ref. The one-time migration commands are `python3 runtime.py plan DONOR` and `python3 runtime.py import DONOR`. Once installed, the donor is not consulted. Preserve both `.workdir/runtime` and its `runtime-install.*` target, including the registered Nix GC roots. Re-register Nix roots if restoring to a different path/machine.

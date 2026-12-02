@@ -24,6 +24,8 @@ import desk
 import lifecycle
 import lifecycle_runner
 from lifecycle_runner import Runner, publisher
+import prepare_grant
+import test_desk
 
 
 BASE = "a" * 40
@@ -467,6 +469,132 @@ class Lifecycle(unittest.TestCase):
 
     def test_desk_loss_reaps_only_the_original_checker_without_a_release(self):
         self._assert_scoped_check_cancel("lost")
+
+    def _research_and_ordinary_checks(self):
+        # Reuse the scheduler's exact accepted checkout, receiver and named take.
+        fixture = test_desk.DeskCommands()
+        fixture.work, fixture.now, fixture.calls = self.work, self.now, []
+        self.addCleanup(fixture.doCleanups)
+        row, body = fixture.research_offer(42, fixture.research_repo())
+        body["lease"]["expires_at"] = datetime.fromtimestamp(self.now + 60, timezone.utc).isoformat()
+        fixture.run_schedule(proof_default=True, jumps=[], requests=[
+            (self.now, "next", {"handle": desk.HANDLE, "kind": "prove", "gap": GAP, "have": "proof"},
+             test_desk.reply(body)),
+        ])
+        lease = body["lease"]["id"]
+        with patch.object(prepare_grant.own_publication, "find_open", return_value=None) as prior:
+            result = prepare_grant.prepare_research(GAP, expected_lease=lease, work=self.work,
+                                                    clock=lambda: self.now)
+        prior.assert_called_once()
+        self.assertEqual(result, {"state": "research-queued"})
+
+        other_gap = "L-meta-43"
+        other_lease, _ = self.grant(43, gap=other_gap)
+        other_run = self.run_dir("ordinary")
+        other_cap = lifecycle.issue(self.work, other_gap, other_lease, other_run, BASE, now=self.now)
+        self.ack(other_run, gap=other_gap)
+        self.write_candidate(other_run)
+        self.submit(other_cap)
+        for job in self.jobs():
+            self.assertTrue(self.transition(job, "checking"))
+        jobs = {job["lease"]: job for job in self.jobs()}
+        research = jobs[lease]
+        self.assertEqual((research["provenance"], research["revision"], research["source_sha"]),
+                         ("research", 1, row["source_sha256"]))
+        self.assertEqual([r["lease"] for r in self.query("SELECT lease FROM dispatched")], [other_lease])
+        return research, jobs[other_lease]
+
+    def test_terminal_research_check_waits_for_exact_reap_before_release(self):
+        research, other = self._research_and_ordinary_checks()
+        lease = research["lease"]
+        runner = Runner(self.work, clock=lambda: self.now, transport=Mock())
+        controls = {job["lease"]: (runner._check_identity(job), publisher.CheckControl(), None)
+                    for job in (research, other)}
+        target = next(t for t in lifecycle.terminal_targets(self.work, now=self.now) if t["lease"] == lease)
+        self.assertFalse(lifecycle.apply_terminal(self.work, target | {"source_sha": "0" * 64},
+                                                   owned_check=True, now=self.now))
+        self.assertEqual(self.query("SELECT phase FROM lead_job WHERE lease=?", lease)[0][0], "checking")
+        # A positive exact desk result fences the slot but does not queue a release yet.
+        self.step_status.side_effect = lambda gap: gap == GAP
+        self.assertTrue(desk.upstream.terminal_step(target["gap"]))
+        self.assertFalse(lifecycle.apply_terminal(self.work, target, owned_check=True, now=self.now))
+        runner._cancel_requested_checks(self.jobs(), controls, {})
+        self.assertTrue(controls[lease][1].requested.is_set())
+        self.assertFalse(controls[other["lease"]][1].requested.is_set())
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        runner._cancel_requested_checks(self.jobs(), {other["lease"]: controls[other["lease"]]}, {})
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        runner._cancel_requested_checks(self.jobs(), {other["lease"]: controls[other["lease"]]},
+                                        {lease: controls[lease][0]})
+        self.assertEqual([tuple(r) for r in self.query("SELECT lease,reason FROM release_queue")],
+                         [(lease, "other")])
+        self._assert_research_check_archive(research, "release")
+        self.assertEqual(self.job()["lease"], other["lease"])
+        self.assertEqual(self.job()["phase"], "checking")
+        runner.transport.assert_not_called()
+
+    def test_expired_research_check_reaps_without_recording_release(self):
+        self._assert_ended_research_check("expired")
+
+    def test_released_research_check_reaps_only_after_desk_acknowledgment(self):
+        self._assert_ended_research_check("released")
+
+    def _assert_ended_research_check(self, state):
+        research, other = self._research_and_ordinary_checks()
+        lease = research["lease"]
+        runner = Runner(self.work, clock=lambda: self.now, transport=Mock())
+        other_owned = (runner._check_identity(other), publisher.CheckControl(), None)
+        identity = runner._check_identity(research)
+        control = publisher.CheckControl()
+        checking = {lease: (identity, control, None), other["lease"]: other_owned}
+        reason = "other" if state == "released" else None
+        if reason:
+            with desk._local_writer(self.work) as db:
+                desk._queue_release(db, GAP, reason, None, self.now)
+            self.assertEqual(runner._cancel_ended_checks(set(), checking, {}, self.now), set())
+            self.assertFalse(control.requested.is_set())
+        with desk._local_writer(self.work) as db:
+            db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor) VALUES(?,?,?,?,?,?,?)",
+                       ("unknown-effect", "release" if reason else "beat",
+                        GAP, lease, reason, self.now, self.now))
+        self.assertEqual(lease in {job["lease"] for job in self.jobs()}, reason is None)
+        self.assertEqual(runner._cancel_ended_checks(set(), checking, {}, self.now), set())
+        self.assertFalse(control.requested.is_set())
+        self.assertFalse(other_owned[1].requested.is_set())
+
+        if state == "expired":
+            self.now += 60
+        else:
+            with desk._local_writer(self.work) as db:
+                request = db.execute("SELECT * FROM request WHERE id='unknown-effect'").fetchone()
+                desk.finish(db, request,
+                            test_desk.reply({"released": GAP, "reason": "other"}),
+                            self.now, self.auth, self.now)
+        self.assertNotIn(lease, {job["lease"] for job in self.jobs()})
+        wrong_identity = (identity[0], identity[1], "0" * 64)
+        self.assertEqual(runner._cancel_ended_checks(set(), checking | {lease: (wrong_identity, control, None)},
+                                                     {}, self.now), set())
+        self.assertFalse(control.requested.is_set())
+        seen = runner._cancel_ended_checks(set(), checking, {}, self.now)
+        self.assertEqual(seen, {(lease, state)})
+        self.assertTrue(control.requested.is_set())
+        self.assertFalse(other_owned[1].requested.is_set())
+        del checking[lease]
+        runner._cancel_ended_checks(seen, checking, {lease: wrong_identity}, self.now)
+        self.assertEqual(self.query("SELECT phase FROM lead_job WHERE lease=?", lease)[0][0], "checking")
+        runner._cancel_ended_checks(seen, checking, {lease: identity}, self.now)
+        self._assert_research_check_archive(research, "blocked")
+        self.assertEqual(self.query("SELECT closed FROM lease WHERE id=?", lease)[0][0],
+                         "other" if state == "released" else None)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual((self.job()["lease"], self.job()["phase"]), (other["lease"], "checking"))
+        runner.transport.assert_not_called()
+
+    def _assert_research_check_archive(self, research, phase):
+        lease = research["lease"]
+        archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
+        self.assertEqual(tuple(archived), (lease, 1, research["source"], research["source_sha"]))
+        self.assertEqual(self.query("SELECT phase FROM lead_job WHERE lease=?", lease)[0][0], phase)
 
     def _assert_scoped_check_cancel(self, route):
         lease, _, run, cap = self.issue()
