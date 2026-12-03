@@ -389,13 +389,32 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertTrue(scope.tree.exists())
         self.assertIn('inspect host proc visibility and retry', (state / 'faults.json').read_text())
 
-    def test_floor_and_shared_flock_prevent_upload(self):
+    def test_first_write_floor_prevents_upload(self):
         self.destination = archive.Destination('archive-bucket', 'work/main', '743702012387', Path('/usr/bin/aws'),
                                                self.now + 30)
         self.assertFalse(self.sweep())
-        with desk._desk_lock(self.work, 'run-prune.lock', 'busy'):
-            with self.assertRaises(desk.DeskError):
-                self.sweep()
+        self.assertFalse(self.published)
+
+    def test_shared_pruner_lock_defers_without_opening_ledger_or_advancing(self):
+        scope, _ = self.attempt_fixture()
+        cursor = (self.old - 1, str(self.work / 'runs/earlier'))
+        log = io.StringIO()
+        with desk._desk_lock(self.work, 'run-prune.lock', 'busy'), contextlib.redirect_stdout(log):
+            with patch.object(archive, '_rows', side_effect=AssertionError('opened ledger while pruner owned lock')):
+                self.assertEqual(archive.sweep(self.work, destination=self.destination, after=cursor,
+                                               clock=lambda: self.now), (cursor, False))
+        self.assertIn('deferred: shared run-prune.lock busy', log.getvalue())
+        self.assertNotIn('prune fault', log.getvalue())
+        self.assertFalse((self.work / archive.STATE).exists())
+        self.assertTrue(scope.tree.is_dir())
+        _, done = archive.sweep(self.work, destination=self.destination, after=cursor, clock=lambda: self.now)
+        self.assertTrue(done)
+        self.assertFalse(scope.tree.exists())
+
+    def test_unsafe_desk_directory_is_not_a_busy_deferral(self):
+        (self.work / 'desk').chmod(0o755)
+        with self.assertRaisesRegex(desk.DeskError, 'unsafe desk directory permissions'):
+            self.sweep()
         self.assertFalse(self.published)
 
     def test_private_or_symlinked_notes_and_unknown_lake_content_fail_closed(self):

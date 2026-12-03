@@ -1,6 +1,6 @@
 """Archive explicit closed-run evidence; evict only independently rebuildable trees."""
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
@@ -977,9 +977,18 @@ def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, c
     _owned_dir(work)
     state = None
     cursor = after
-    lock = (desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active')
-            if destination is not None else nullcontext())
-    with lock:
+    with ExitStack() as held:
+        # Only a conflict entering the shared filesystem lock is routine.
+        # It happens before opening the SQLite snapshot or any archive state.
+        busy = 'another run cleanup is active'
+        if destination is not None:
+            try:
+                held.enter_context(desk._desk_lock(work, 'run-prune.lock', busy))
+            except desk.DeskError as exc:
+                if exc.args != (busy,):
+                    raise
+                print('workspace archive deferred: shared run-prune.lock busy', flush=True)
+                return after, False
         if destination is not None:
             state = _private_state(work / STATE)
         try:

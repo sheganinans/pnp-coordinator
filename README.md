@@ -351,6 +351,8 @@ Checker trees may have the base sparse layout plus the verifier's sorted literal
 
 Archive reads rank qualifying releases in one request pass without a desk schema migration. Their SQLite lock wait is 50 ms and VM budget is one second; busy or over-budget snapshots defer archival without advancing past unseen work. Close snapshots before hashing, process inspection or network calls. Benchmark query changes on a private consistent backup, not through broad live scans; an SSH client timeout does not prove its remote reader exited.
 
+`workspace archive deferred: shared run-prune.lock busy` means the local filesystem cleanup lock was held before any SQLite read. The watcher retries from the same cursor on its next pass. This is separate from a desk journal timeout or an archive fault; all custody and eviction checks still apply.
+
 The persistent low-priority service recipe is `ops/pnp-ec2-workspace-archive.service`; enable that absolute unit path with `systemctl --user enable --now`. On this host only, an otherwise uninspectable process set can be checked afresh through the root-owned `/run/pnp-archive-visibility.sock`. The client requires the exact canonical run/stage pair and a root peer, and accepts only a fresh exact `clear` response; busy, unavailable or malformed responses retain the tree. The broker grants no mutation or sudo authority.
 
 Historical run symlinks and missing directories are retained and skipped, never followed; they must not starve a later eligible local checker tree.
