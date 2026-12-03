@@ -1,9 +1,17 @@
-"""Load in Main's Python eval with `%load lead_tools.py`. Mount per proof lead only."""
+"""Load in Main's Python eval with `%load lead_tools.py`.
+
+Mount per proof lead at dispatch. After a cold revive, the same name in
+Main's kernel does not restore the original child's tool. If it is missing,
+Main can mediate with `LeadRecovery(run=RUN, session=SESSION, job=JOB,
+agent=AGENT)` using the original verified native receipt. Never mount or send
+the recovery helper or its credentials to a worker.
+"""
 from hashlib import sha256 as _lead_digest
 from pathlib import Path as _LeadPath
 import sqlite3 as _lead_sqlite
 
 import desk as _lead_desk
+from lead_recovery import LeadRecovery as LeadRecovery
 import lifecycle as _lead_jobs
 
 # An explicit reload updates future mounts without replacing registered closures.
