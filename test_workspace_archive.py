@@ -173,6 +173,24 @@ class WorkspaceArchive(unittest.TestCase):
                              exact_attempt=None if attempt is None else str(attempt.relative_to(attempt.parent.parent)),
                              clock=lambda: self.now)[1]
 
+    def test_redirected_history_does_not_starve_local_tree_reclamation(self):
+        scope, _ = self.attempt_fixture()
+        history = self.work / 'historical'
+        history.mkdir()
+        evidence = history / 'work.md'
+        evidence.write_text('retained historical bytes')
+        redirected = self.work / 'runs/older'
+        redirected.symlink_to(history, target_is_directory=True)
+        rows = archive._rows(self.work, self.now)
+        earlier = {'run': str(redirected), 'received': self.old - 1}
+        with patch.object(archive, '_rows', return_value=[earlier, *rows]):
+            _, completed = archive.sweep(self.work, destination=self.destination, clock=lambda: self.now)
+        self.assertTrue(completed)
+        self.assertFalse(scope.tree.exists())
+        self.assertTrue(redirected.is_symlink())
+        self.assertEqual(evidence.read_text(), 'retained historical bytes')
+        self.assertEqual(self.published[0]['frozen/candidate.lean'], self.source)
+
     def test_closed_attempt_restores_every_member_then_removes_only_tree(self):
         scope, _ = self.attempt_fixture()
         (self.run_dir / 'tree').mkdir()

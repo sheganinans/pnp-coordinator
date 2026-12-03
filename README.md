@@ -321,6 +321,8 @@ Sparse S3 archives contain allowlisted frozen candidates, operator notes, verifi
 
 The persistent low-priority service recipe is `ops/pnp-ec2-workspace-archive.service`; enable that absolute unit path with `systemctl --user enable --now`. On this host only, an otherwise uninspectable process set can be checked afresh through the root-owned `/run/pnp-archive-visibility.sock`. The client requires the exact canonical run/stage pair and a root peer, and accepts only a fresh exact `clear` response; busy, unavailable or malformed responses retain the tree. The broker grants no mutation or sudo authority.
 
+Historical run symlinks and missing directories are retained and skipped, never followed; they must not starve a later eligible local checker tree.
+
 ## Lead-owned completion
 
 Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2; with Omp supervision elsewhere, start one `pnp-lifecycle` service:

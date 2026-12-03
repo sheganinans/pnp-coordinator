@@ -106,10 +106,13 @@ def _signature(info):
 
 
 def _owned_dir(path):
-    with archive_storage._directory(path) as fd:
-        info = os.fstat(fd)
-        _require(info.st_uid == os.getuid() and not info.st_mode & 0o022, 'unsafe directory owner or mode')
-        return info
+    try:
+        with archive_storage._directory(path) as fd:
+            info = os.fstat(fd)
+            _require(info.st_uid == os.getuid() and not info.st_mode & 0o022, 'unsafe directory owner or mode')
+            return info
+    except (FileNotFoundError, NotADirectoryError):
+        raise Retain('scope directory is missing or redirected') from None
 
 
 def _plain(path, *, optional=False, limit=FILE_LIMIT):
