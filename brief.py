@@ -632,6 +632,14 @@ def brief(args):
         if not (pysat.is_absolute() and pysat.is_file() and os.access(pysat, os.X_OK)):
             pysat = None
         proof_bin = search_tools / "nix-21a67dc47014" / "bin"
+        native_bin = search_tools / "nix-21a67dc47014-native-v1" / "bin"
+        # The operator publishes bin atomically after qualification and can disable selection
+        # for new briefs without changing paths in briefs already handed to workers.
+        if (not (native_bin.parent / "disable-briefs").exists()
+                and native_bin.is_dir() and os.access(native_bin, os.X_OK)
+                and all(tool.is_file() and os.access(tool, os.X_OK)
+                        for tool in (native_bin / name for name in ("cc", "c++", "circuit-replay")))):
+            proof_bin = native_bin
         if replay is not None and all(note_blobs.get(path) == blob for path, blob in pair_promise.ANCHORS.items()):
             script = Path(pair_promise.__file__).resolve()
             command = 'timeout 15s prlimit --as=536870912: -- ' + shlex.join(
@@ -677,6 +685,22 @@ def brief(args):
                 "or arithmetic constraints, nauty `labelg`/`bliss` for graph canonicalization, "
                 "and `drat-trim`/`lrat-check` for CNF certificates.",
             ])
+            sections.append(
+                "Use the advertised absolute executable path and simple scratch filenames for Yosys/ABC. "
+                "For ABC `resub -K`, use 5–15; `-K 16` can assert. "
+                "For incremental cvc5 SMT-LIB input, pass `--incremental`."
+            )
+            if proof_bin == native_bin:
+                sections.extend([
+                    'The pinned GCC 15.2 wrappers are `"$PROOF_TOOLS_BIN/cc"` and `"$PROOF_TOOLS_BIN/c++"`; '
+                    'for example `"$PROOF_TOOLS_BIN/c++" -std=c++20 -O2 search.cpp -o search`.',
+                    'Replay a supported BENCH candidate with `"$PROOF_TOOLS_BIN/circuit-replay" monotone '
+                    'EXPECTED_HEX FILE` (binary AND/OR only), or use `and-or-not` to allow explicit NOT. '
+                    'Limit: 6 inputs, 16,384 gates, 1 MiB. The first declared input is the row index LSB; '
+                    'truth bit i is row i. Each explicit gate counts once, even if unused; NOT also counts '
+                    'toward the reported NOT total. A complemented input is not free; declarations are not gates. '
+                    'Exit 0 means exact replay only; it is not trusted Lean acceptance.',
+                ])
             solver_python = proof_bin / "solver-python"
             if solver_python.is_file() and os.access(solver_python, os.X_OK):
                 sections.append(
@@ -693,6 +717,9 @@ def brief(args):
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
+            "For a real tool blocker or repeated workaround, add one `Tool finding:` to the lead's existing "
+            "`work.md`: exact command and version, path/option/resource/missing-capability issue, result, "
+            "and verified workaround and limits, if any. Omit credentials and routine tool use.",
         ])
     sections.extend(["## Return condition",
                      "Keep the posted statement unchanged and follow pinned `CONTRIBUTING.md`. Use the completion "
