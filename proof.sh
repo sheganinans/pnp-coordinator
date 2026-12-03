@@ -69,12 +69,35 @@ case ${1:-help} in
     printf 'Local proof checkout prepared at %s (%s)\n' "$base" "$sha";;
   fetch)
     [[ $# == 1 ]] || fail 'fetch takes no arguments'
+    # Retain the entry receipt's inode, so even an unchanged SHA has a distinct
+    # completion and overlapping callers cannot mistake an older fetch for it.
+    receipt=$work/upstream-fetch.success
+    { exec 7<"$receipt"; } 2>/dev/null || :
     # Preparation and publication share the same accepted ref. Serialize only fetch/ref updates.
     exec 8>>"$work/upstream-fetch.lock"
     flock -x 8
+    if [[ $receipt -ef /dev/fd/7 ]]; then
+      completed=
+    elif ! read -r completed 2>/dev/null <"$receipt"; then
+      completed=
+    fi
+    exec 7<&-
+    ref=refs/remotes/upstream/main
+    if [[ $completed =~ ^[0-9a-f]{40}$ ]] &&
+       current=$(git -C "$base" rev-parse --verify "$ref" 8>&-) &&
+       [[ $completed == "$current" ]]; then
+      printf '%s\n' "$current"
+      exit
+    fi
     # Keep the lock in this shell, never in Git helpers that can outlive it.
-    git -C "$base" fetch --no-auto-maintenance --no-write-fetch-head --no-tags upstream refs/heads/main:refs/remotes/upstream/main 8>&-
-    git -C "$base" rev-parse --verify refs/remotes/upstream/main 8>&-
+    git -C "$base" fetch --no-auto-maintenance --no-write-fetch-head --no-tags upstream "refs/heads/main:$ref" 8>&-
+    current=$(git -C "$base" rev-parse --verify "$ref" 8>&-)
+    [[ $current =~ ^[0-9a-f]{40}$ ]] || fail 'fetch did not return an exact accepted SHA'
+    # Only successful fetch/readback can publish; the staging path is private
+    # to the lock holder and can be overwritten after an interrupted write.
+    printf '%s\n' "$current" >"$receipt.next"
+    mv -T -- "$receipt.next" "$receipt"
+    printf '%s\n' "$current"
     exec 8>&-;;
   compatible)
     [[ $# == 3 ]] || fail 'compatible needs two exact accepted commits'

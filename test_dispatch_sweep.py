@@ -8,6 +8,8 @@ import json
 from hashlib import sha256
 import os
 from pathlib import Path
+import select
+import signal
 import shutil
 import sqlite3
 import subprocess
@@ -1187,6 +1189,84 @@ class PreparedWorkspace(unittest.TestCase):
                              accepted)
         finally:
             os.write(gate, b'stop\n')
+
+    def test_overlapping_fetches_share_only_successful_readback(self):
+        self.git('symbolic-ref', 'HEAD', 'refs/heads/main')
+        accepted = self.commit_example('2 = 2')
+        work = self.root / '.workdir'
+        cache = work / 'proofs'
+        cache.mkdir(parents=True)
+        self.git('init', '-q', '--object-format=sha1', tree=cache)
+        self.git('remote', 'add', 'upstream', self.base, tree=cache)
+        proof = self.root / 'proof.sh'
+        shutil.copyfile(prepare_grant.ROOT / 'proof.sh', proof)
+
+        ready = self.root / 'ready'
+        attempts = self.root / 'attempts'
+        fail_next = self.root / 'fail-next'
+        os.mkfifo(ready)
+        gate = os.open(ready, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        for tool in ('git', 'flock'):
+            proxy = self.root / tool
+            proxy.write_text(f'#!{sys.executable}\n'
+                             'import os, sys\n'
+                             'from pathlib import Path\n'
+                             + (f'with open({str(ready)!r}, "wb", buffering=0) as gate:\n'
+                                '    gate.write(b"x")\n' if tool == 'flock' else
+                                "if 'fetch' in sys.argv[1:]:\n"
+                                f'    with open({str(attempts)!r}, "a") as attempts:\n'
+                                '        attempts.write("fetch\\n")\n'
+                                f'    if (fault := Path({str(fail_next)!r})).exists():\n'
+                                '        fault.unlink()\n'
+                                '        sys.exit(17)\n')
+                             + f'os.execv({shutil.which(tool)!r}, [sys.argv[0], *sys.argv[1:]])\n')
+            proxy.chmod(0o700)
+        env = {**os.environ, 'PATH': f'{self.root}:{os.environ["PATH"]}', 'GIT_ALLOW_PROTOCOL': 'file'}
+
+        def fetches(count):
+            children = []
+            try:
+                with (work / 'upstream-fetch.lock').open('ab') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    for _ in range(count):
+                        child = subprocess.Popen(['bash', proof, 'fetch'], env=env,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                 text=True, start_new_session=True)
+                        children.append(child)
+                        # Every caller took its entry snapshot before any fetch can run.
+                        readable, _, _ = select.select([gate], [], [], 10)
+                        self.assertTrue(readable, 'fetch did not reach the lock')
+                        self.assertEqual(os.read(gate, 1), b'x')
+                results = []
+                for child in children:
+                    stdout, stderr = child.communicate(timeout=10)
+                    self.assertIn(child.returncode, (0, 17), stderr)
+                    results.append((child.returncode, stdout.strip()))
+                return results
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    child.communicate()
+
+        self.assertEqual(fetches(1), [(0, accepted)])
+        self.assertEqual(fetches(5), [(0, accepted)] * 5)
+        self.assertEqual(attempts.read_text().splitlines(), ['fetch'] * 2)
+
+        newer = self.commit_example('3 = 3')
+        fail_next.touch()
+        self.assertCountEqual(fetches(2), [(17, ''), (0, newer)])
+        self.assertEqual(attempts.read_text().splitlines(), ['fetch'] * 4)
+
+        latest = self.commit_example('4 = 4')
+        self.assertEqual(fetches(1), [(0, latest)])
+        self.assertEqual(attempts.read_text().splitlines(), ['fetch'] * 5)
+        self.assertEqual(self.git('rev-parse', 'refs/remotes/upstream/main', tree=cache).decode().strip(),
+                         latest)
 
     def test_fetch_deadline_reaps_owned_lock_holder_but_preserves_child_exit(self):
         fifo = self.root / 'fetch-child-stop'
