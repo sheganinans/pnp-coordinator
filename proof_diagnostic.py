@@ -112,6 +112,7 @@ def _run(argv):
             return 128 + cancelled
         # Only the control endpoint (not the request or its environment) goes
         # through the manager. --pipe passes the original stdio descriptors.
+        print(f'proof diagnostic unit: {unit}', file=sys.stderr, flush=True)
         client = subprocess.Popen([
             SYSTEMD_RUN, '--user', '--quiet', '--pipe', '--wait', '--collect',
             '--no-ask-password', '--service-type=exec', '--expand-environment=no',
@@ -151,7 +152,10 @@ def _run(argv):
             # owns that endpoint, never the systemd client or a build child.
             listener.close()
             status = client.wait()
-        return 128 + cancelled if cancelled else status if status >= 0 else 128 - status
+        result = 128 + cancelled if cancelled else status if status >= 0 else 128 - status
+        if result:
+            print(f'proof diagnostic exited: unit={unit} status={result}', file=sys.stderr, flush=True)
+        return result
 
 
 if __name__ == '__main__':
