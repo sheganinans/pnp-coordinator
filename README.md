@@ -182,7 +182,7 @@ The detached Research sender, one-shot checked-artifact intake and its activatio
 
 ### Shared search tools
 
-Leads and their specialists may use optional local tools from assigned scratch without asking Main. Briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` when the local suite directory is accessible. They advertise solver Python only when its launcher is executable. Pass the available paths and bounds to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
+Leads and their specialists may use optional local tools from assigned scratch without asking Main. Briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` for the selected accessible suite. They advertise solver Python only when its launcher is executable. Pass only the available paths and the relevant input, bounds and stop condition to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
 
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 
@@ -219,18 +219,38 @@ Set `PNP_PYSAT_PYTHON` to the exact approved absolute venv `bin/python` path in 
 
 On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` after the SAT setup above. It GC-roots the pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after running solver, canonicalization, synthesis and certificate smoke checks. No executable is copied into a proof worktree.
 
-**Optional solver Python:** After provisioning `PROOF_TOOLS_BIN`, the Main owner can run `CC=/path/to/pinned/cc bash ops/provision-solver-python.sh .workdir/search-tools` on the pinned Linux x86-64 CPython 3.12 runtime. The script hash-checks the shared package set, builds only `pycosat` from source, and exercises the actual backends before exposing `"$PROOF_TOOLS_BIN/solver-python"`. The lock is generated with `uv pip compile --generate-hashes --python-platform x86_64-manylinux_2_28 --no-header --no-annotate ops/solver-python.in`. The published interpreter uses a separate versioned workspace and leaves default Python, `PYSAT_PYTHON`, and the trusted checker unchanged.
+**Native add-on (Main only):** From the coordinator root, with the qualified base bundle, the same Nixpkgs selected in `NIX_PATH`, and the complete pinned GCC wrapper already installed in the store, run:
+
+```sh
+GCC_WRAPPER=/nix/store/hbsz2ngi9ixbhd9na1xagh2yc8qnmj7y-gcc-wrapper-15.2.0
+bash ops/provision-native-solver-tools.sh "$GCC_WRAPPER"
+```
+
+Use `/run/current-system/sw/bin/bash` on NixOS if the noninteractive caller cannot find Bash. The script checks the base tool links and frozen Nix pins, GC-roots the wrapper at `.workdir/search-tools/nix-21a67dc47014-native-v1/roots/gcc-wrapper`, and reuses the exact base tool outputs. It compiles the local replay source and tests real C and C++ linking and a BENCH truth-table replay in a clean environment before atomically publishing `nix-21a67dc47014-native-v1/bin`. It does not install a compiler or replace either published bundle. Keep the base bundle and its roots as well as the add-on roots.
+
+New briefs prefer native-v1 when its compiler and replay entries are runnable; otherwise they keep the legacy `PROOF_TOOLS_BIN`, with no compiler or native replay advertised. To roll back **selection only**, create `.workdir/search-tools/nix-21a67dc47014-native-v1/disable-briefs`; remove that file to reselect the qualified bundle. This takes effect on the next brief, does not require a worker restart, and does not change existing briefs or their executable paths.
+
+**Optional solver Python:** After provisioning the base suite, the Main owner can run `CC=/path/to/pinned/cc bash ops/provision-solver-python.sh .workdir/search-tools` on the pinned Linux x86-64 CPython 3.12 runtime. The script hash-checks the shared package set, builds only `pycosat` from source, and exercises the actual backends before exposing the launcher in the base `nix-21a67dc47014/bin`. Native-v1's relative symlink follows that entry, including later installation or withdrawal; do not publish a second Python environment or independently change the native symlink. The lock is generated with `uv pip compile --generate-hashes --python-platform x86_64-manylinux_2_28 --no-header --no-annotate ops/solver-python.in`. The published interpreter uses a separate versioned workspace and leaves default Python, `PYSAT_PYTHON`, and the trusted checker unchanged.
 
 On NixOS, provisioned extension RPATHs include the pinned interpreter closure's zlib as well as libstdc++/libgcc. Qualification imports and solves with HiGHS in a fresh subprocess before loading other extensions; an earlier import can preload `libz` and conceal a missing runtime dependency.
 
-Use `"$PROOF_TOOLS_BIN/solver-python" search.py` from assigned scratch for SymPy/FLINT, NetworkX, NumPy/SciPy, HiGHS, PySAT, pycosat, Z3/cvc5 bindings, and OR-Tools. The launcher sets BLAS/OpenMP threads to one; set solver-specific thread counts explicitly and still bound wall time, memory and output. Do not install packages from proof workspaces. Store scripts and results in the run's scratch, not the shared environment. To withdraw the tool, remove only the `solver-python` symlink; keep the exact environment while any process or retained replay references it.
+Use `"$PROOF_TOOLS_BIN/solver-python" search.py` from assigned scratch for SymPy/FLINT, NetworkX, NumPy/SciPy, HiGHS, PySAT, pycosat, Z3/cvc5 bindings, and OR-Tools. The launcher sets BLAS/OpenMP threads to one; set solver-specific thread counts explicitly and still bound wall time, memory and output. Do not install packages from proof workspaces. Store scripts and results in the run's scratch, not the shared environment. To withdraw the tool, remove only the base bundle's `solver-python` entry; keep the exact environment while any process or retained replay references it.
 
 | In `PROOF_TOOLS_BIN` | Use when |
 |---|---|
-| `yosys`, `yosys-abc` | A mapped Boolean circuit might improve an upper bound. Re-evaluate it under the posted gate basis, semantics and counting rule. |
-| `z3`, `cvc5` | Bit-vectors or arithmetic express the exact constraints more directly than CNF. Replay models against the original hypotheses. |
+| `yosys`, `yosys-abc` | A mapped Boolean circuit might improve an upper bound. Use absolute paths for Yosys file inputs and outputs; for ABC `resub -K`, use 5–15 (`-K 16` can assert). Re-evaluate the result under the posted basis, semantics and counting rule. A complemented input is not free in a monotone circuit. |
+| `z3`, `cvc5` | Bit-vectors or arithmetic express the exact constraints more directly than CNF. For incremental cvc5 SMT-LIB input, pass `--incremental`; replay models against the original hypotheses. |
 | nauty `labelg`, `bliss` | Isomorphic graph cases recur. Preserve colors, pinned vertices and input roles; do not collapse distinct hypotheses. |
 | `drat-trim`, `lrat-check` | Verify a concrete UNSAT trace, or convert DRAT to LRAT with `drat-trim INPUT.cnf TRACE.drat -L TRACE.lrat` and independently check it with `lrat-check INPUT.cnf TRACE.lrat`. This proves only the CNF result; a Lean proof must also justify the encoding and use an accepted certificate proof path. |
+| `cc`, `c++` (native-v1) | Compile a bounded search from scratch with the pinned GCC 15.2.0 wrappers, e.g. `"$PROOF_TOOLS_BIN/c++" -std=c++20 -O2 search.cpp -o search`. Do not use the raw unwrapped GCC executable. |
+| `circuit-replay` (native-v1) | Validate a small combinational BENCH candidate against its independently obtained truth mask and declared gate basis before formalizing. |
+
+```sh
+"$PROOF_TOOLS_BIN/circuit-replay" monotone EXPECTED_HEX FILE
+"$PROOF_TOOLS_BIN/circuit-replay" and-or-not EXPECTED_HEX FILE
+```
+
+Replay takes a regular file up to 1 MiB, six primary inputs and 16,384 gates. The case-sensitive BENCH subset is `INPUT(name)`, one `OUTPUT(name)`, and ordered `name = AND(a,b)` / `OR(a,b)` definitions (plus `NOT(a)` in `and-or-not`). Operands must already be defined; no constants, implicit complements or other gate kinds. The first declared input is the row index's least-significant bit; bit i of `EXPECTED_HEX` is the output on row i. Compute the mask in that order, not from the candidate. Each explicit gate counts once, including unused gates; `not` is the subset of those gates that are NOT. Declarations do not count. Output has the form `rows=4 gates=1 not=0 truth=8`; exit 0 is an exact match, 1 is a mismatch, and 2 is an input, format or basis error. Use the counts and replay to diagnose a candidate; they do not establish an accepted Lean proof or a lower bound.
 
 Example from assigned scratch, using `PYSAT_PYTHON` from the brief:
 
@@ -241,6 +261,8 @@ timeout 60s prlimit --as=268435456: --fsize=67108864: -- env -u LD_LIBRARY_PATH 
 Set search limits on the command (`prlimit`) or in a subshell (`(ulimit -v …; exec command)`). A bare `ulimit` in a persistent tool shell also caps later Lean builds and can make Lake fail to create threads.
 
 Apply the same bounds when running a PySAT script. Choose limits within the inherited hard limits (`ulimit -Hv` for virtual memory in KiB); the example allows 256 MiB of memory and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
+
+For a real tool blocker or a repeated workaround, the lead adds one short finding to the existing `work.md`: exact command and version, error or result, a reproducible input or scratch reference, and the verified workaround and its limits when available. Do not log routine tool use or attach tool notes to unrelated handoffs.
 
 ## Launching the scheduler
 
