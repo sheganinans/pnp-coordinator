@@ -2,6 +2,8 @@
 
 `pnp/` is the operator repository. Omp runs here. The public proof repository is a **separate checkout** at `.workdir/proofs/`; a public PR must never contain coordinator code, receipts, notes or setup files. No external daemon, Linear integration, Pi installation or global configuration is needed. Start with `python3 desk.py status`. A fresh install is **standby**, not permission to join or start the supervised scheduler.
 
+**Current authority:** the restored Omp Main in `/home/ace/src/pnp/.workdir/omp-live-rollback`, private branch `ops/omp-live-rollback`. The [active operating contract](.omp/AGENTS.md) governs authority, priorities and coordination; this README supplies procedures, not a second authority policy. Proof Ops owns the desk, workers, checks and publication. Laptop owns authorized host/root and console work. Project Lead and Research are retired. A transport sender named `lead` is only a retained mailbox label, not an active role or transfer of desk authority.
+
 ## Resume after compaction
 
 1. Read `python3 desk.py status` (private ledger, no network) and `proc://` (actual omp jobs and services). Check `intake_armed`, identify the actual scheduler and proof leads, and read the scheduler's recent output. A same-owner scheduler restart retains the ledger's arm state; neither a saved job ID nor that flag proves the process is alive.
@@ -34,6 +36,8 @@
 
 ## Handoff before live use
 
+**Historical, non-operational:** this predecessor migration is retained for evidence only. Do not execute it on the current production owner. A future authority transfer requires a new exact owner-authorized plan; Git history preserves the original protocol.
+
 Do not operate through both coordinators. The outgoing session owns its work until it parks; this repo does not stop it, renew for it, or discard its reductions. Before anyone removes the old folders, get a written handoff confirming that the outgoing intake, lease renewals, proof leads, grandchildren and PR operations have stopped, outstanding requests and leases are reconciled, and all five checkouts are quiescent. Keep prior source trees intact until their **verified local archive** and this folder's independent Lean runtime are both in place. A plain Git clone does not back up ignored `.workdir/` data.
 
 **Outgoing operator:** reconcile and stop first. Only then set the old `.workdir/coordinator/owner` to `parked`, leave no pending request, registered active lease, `current_leases` or `live_jobs`, and give the successor a private written handoff. Keep all five folders, including ignored files. Check the archive exclusions in `handoff.py`: any unique result kept in a build/cache/toolchain directory must be preserved as evidence outside those exclusions before confirming quiescence.
@@ -51,6 +55,8 @@ The second `inspect` must say `archive: verified`. `.workdir/retirement/` contai
 Activation does not declare a proof worker budget. Before arming new intake, Proof Ops sets and verifies [`worker_slots`](#intake-cadence) in the new private authority file.
 
 ### EC2 standby terminal
+
+**Isolated standby only:** this section does not confer production authority and is not an instruction to reactivate Gleam or replace the running Omp Main.
 
 The EC2 standby has no desk or publication authority. Keep NixOS host configuration separate. Install trusted, pinned Nix closures for Omp 19.1.0, tmux, Git and Bubblewrap, linked as `omp`, `tmux`, `git` and `bubblewrap` under a dedicated runtime directory. Use a non-admin account with a lingering systemd user manager. Fetch committed coordinator code only from the [private coordinator repository](https://github.com/sheganinans/pnp-coordinator). Keep the Omp fallback in its own clean checkout; current `main` is the Gleam implementation. Never copy a live `.workdir`, credentials, profiles or transcripts into standby.
 
@@ -77,7 +83,7 @@ Omit `-r` only when taking the keyboard; detach with `Ctrl-b d`. If Omp has pers
 
 Prepare the exact Omp 19.1.0 SDK on the standby host with `bash ops/native-main.sh prepare`. This installs a frozen private runtime without starting Omp or acquiring desk authority. Only after the one-owner handoff, stop the standby, select the exact Main JSONL under `~/.local/state/pnp/sessions-live/`, and run `bash ops/native-main.sh run "$SESSION_FILE"` in the owner's persistent tmux terminal. Attach to that pane, not a second Omp process. Verify the resumed transcript, model and thinking, native tools, and absence of external MCP. Start or adopt the existing services separately; the wrapper starts no services and does not arm intake.
 
-If the fallback cannot qualify, leave it disabled; keep Gleam as the sole writer. After a handoff, rollback also requires stopping and reconciling the outgoing writer before restoring the other one. A code checkout, a standby pane or an idle slot is not authority.
+Omp is the current sole production writer. If a proposed replacement cannot qualify, leave that replacement disabled and retain the current owner. Any future authority handoff or rollback requires exact owner authorization and reconciliation of the outgoing writer; a checkout, standby pane or idle slot is not authority.
 
 The native host observes the sweep's local status, mounts the exact completion tool (and optional frontier lookup), and starts one native background task in that Main without a model turn or a second desk caller. `.workdir/native-dispatch-events.jsonl` shows `attached`, `blocked`, faults and exact receipts. `dispatch_sweep.py status` projects `dispatch-reserved` (before invocation), `dispatch-invoking` (may already own an actual child) and `dispatch-stale` (actual receipt could not acknowledge that generation). Compare the exact run and session with native jobs and retained transcripts. A pre-invocation `reserved` claim can resume in the same transcript; an `invoking` claim never automatically retries after a restart. An actual native receipt can be recorded idempotently using `python3 native_dispatch.py record RUN ATTEMPT SESSION JOB AGENT` after Main verifies that child against the exact attempt. Without evidence, preserve the fence and resolve the exact lease through the normal operator path; absence from the job list does not justify replay.
 
@@ -161,17 +167,9 @@ For all four prove levels, run the sole scheduler with `schedule --proof-default
 
 **Maintenance-only Ops paging:** `ops/ops-journal-wait.py` pages desk, dispatch, lifecycle, repair, prune/resource, upstream policy and GitHub PR feedback/auth faults. General discussion, gap-method, leaderboard, high-point and Frontier feeds remain collect-only; participating discussion notifications do not page Ops. Keep the native-fault waiter, durable maintenance mailbox and existing five-minute safety check. Do not recreate the disabled hourly improvement timer. Retain original journals/cursors when changing paging policy; no proof-service restart or worker drain is required.
 
-### One ordinary checked-artifact trial
+### Retired checked-artifact Research trial
 
-The detached Research sender uses its dedicated restricted SSH key and a pinned existing Main host key. The server's fixed forced command runs trusted absolute `python3 -I` with the deployed `research_signal.py receive` and the absolute private `.workdir/research-receipts` path and approved byte quota under the receipt-owning UID. Prohibit shell access, TTY, forwarding, caller-supplied environment and extra commands. The expected original command `pnp-research-receive-v1` is not authentication. Keep the inert receiver separate from production.
-
-Receive the genuine completed ready packet for the one authorized normal proof. An exact retry after lost ACK returns the same receipt; changing the bytes under that signal ID is refused. After verifying the compatible scheduler, preparation sweep and lifecycle runner are resident, Proof Ops may atomically install the owner-only `.workdir/research-receipts/enabled` file, containing only the authorized lowercase SHA-256 signal ID and a newline. A bare command token, malformed marker, or absent marker enables no candidate. No other stored signal substitutes for an ineligible or unavailable selection. A durable Research attempt consumes this pilot even if the marker later names a different signal; do not clear intake history to rearm it. Remove only the marker to disable a future take; keep the receipt and exact pending request/lease readable by the compatible services.
-
-At normal free capacity, the sole scheduler considers this exact `kind=prove&gap=…&have=proof` take after releases and due renewals and before ordinary intake. It verifies canonical target, accepted pin and exact bytes without another model, human or Lean check. It records the intent before one attempt. Do not repeat a bare no-offer or replay an unknown effect. Only the matching ordinary unsharded proof lease can queue immutable bytes through the existing post-grant trusted check and publication gates, without a Worker dispatch. Retain all original evidence and finish or reconcile bound work before downgrading.
-
-Preparation checks the receipt and local accepted Git state outside the desk write transaction, then revalidates the exact active lease before changing local state. If the exact target is already present at the trusted accepted ref, queue a normal `other` release for that grant instead of checking the redundant artifact. An unavailable or conflicting check does not establish landing or release the lease.
-
-An exact terminal target or ended grant cancels only its own Research check. Terminal release waits for checker reap. Expiry is not a desk release acknowledgment; unresolved desk and publication effects remain in custody.
+The detached Research sender, one-shot checked-artifact intake and its activation-marker protocol are retired and must not be armed or restarted. Retain existing receipts, journals, candidates, fences and pending effects; reconcile them through the sole current owner. The complete historical procedure remains in Git at `02916a21fdc8da5d20c5a444e96b4a5ab7570833:README.md` under this section. It is evidence, not a production runbook or permission to resume the trial.
 
 ## Proof environment
 
