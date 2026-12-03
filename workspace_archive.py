@@ -61,6 +61,10 @@ class VisibilityUnknown(Retain):
     """Read-only evidence is eligible, but process custody does not permit eviction."""
 
 
+class _IntakePending(Exception):
+    """An unassigned take fences the whole scan; this is not an empty page."""
+
+
 def _require(condition, reason):
     if not condition:
         raise Retain(reason)
@@ -194,13 +198,16 @@ def _has(db, table):
     return db.execute('SELECT 1 FROM sqlite_schema WHERE type=? AND name=?', ('table', table)).fetchone()
 
 
+_UNBOUND_TAKE = "SELECT 1 FROM request WHERE outcome IS NULL AND action='next' AND gap IS NULL"
+
+
 _CLOSE_SQL = '''
     SELECT j.lease,j.run,j.base,j.phase,j.revision,j.reason,j.source_sha,j.ready,j.commit_sha,j.pr,
            l.gap,l.closed,r.id AS ack,r.outcome,r.status,r.received
       FROM {candidate_source}
      WHERE j.phase IN ('release','submitted') AND r.received<=?
        AND NOT EXISTS(SELECT 1 FROM release_queue q WHERE q.lease=l.id)
-       AND NOT EXISTS(SELECT 1 FROM request q WHERE q.outcome IS NULL AND q.action='next' AND q.gap IS NULL)
+       AND NOT EXISTS({_unbound_take})
        AND l.id NOT IN (SELECT q.lease FROM request q WHERE q.outcome IS NULL AND q.lease IS NOT NULL)
        AND l.gap NOT IN (SELECT q.gap FROM request q WHERE q.outcome IS NULL AND q.gap IS NOT NULL)
        AND NOT EXISTS(SELECT 1 FROM lease a WHERE a.gap=l.gap AND a.closed IS NULL)
@@ -236,7 +243,7 @@ def _close_query(db, *, page=False):
         source = f'''lead_job j JOIN lease l ON l.id=j.lease
                    JOIN request r ON r.id=(SELECT a.id FROM request a WHERE a.lease=l.id AND {ack}
                        ORDER BY a.received DESC,a.id DESC LIMIT 1)'''
-    query = prefix + _CLOSE_SQL.format(candidate_source=source)
+    query = prefix + _CLOSE_SQL.format(candidate_source=source, _unbound_take=_UNBOUND_TAKE)
     if _has(db, 'native_dispatch'):
         mismatch = "d.phase NOT IN ('dispatched','stale') OR d.ref!=j.base"
         if page:
@@ -259,6 +266,9 @@ def _rows(work, now, run=None, after=None):
         query = _close_query(db, page=run is None)
         if query is None:
             return []
+        # Check in the same snapshot as the page, so a fenced empty result never rewinds the cursor.
+        if run is None and db.execute(_UNBOUND_TAKE + ' LIMIT 1').fetchone() is not None:
+            raise _IntakePending
         where, args = '', [now - RETENTION]
         if run is not None:
             where, args = ' AND j.run=?', [*args, str(work / 'runs' / run)]
@@ -1039,7 +1049,11 @@ def _pass(work, destination, run, exact_attempt, cursors, order, clock):
                 return None
         state = None if destination is None else _private_state(work / STATE)
         for kind in order:
-            cursors[kind], done = _scan_page(work, state, destination, run, exact_attempt, kind, cursors[kind], clock)
+            try:
+                cursors[kind], done = _scan_page(work, state, destination, run, exact_attempt, kind, cursors[kind], clock)
+            except _IntakePending:
+                print('workspace archive deferred: unassigned intake unresolved', flush=True)
+                return None
             if done is not None:
                 return done
     return False
@@ -1052,7 +1066,7 @@ def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, c
     return cursors[None], bool(done)
 
 
-def _watch(work, destination, run, exact_attempt, *, clock=time.time):
+def _watch(work, destination, run, exact_attempt, *, clock=time.time, sleep=time.sleep):
     order = ('attempt', 'lead') if run is None else (None,)
     cursors = dict.fromkeys(order)
     while True:
@@ -1061,7 +1075,7 @@ def _watch(work, destination, run, exact_attempt, *, clock=time.time):
                 order = order[::-1]
         except _FAULTS as exc:
             _fault(None, exc)
-        time.sleep(WATCH_INTERVAL)
+        sleep(WATCH_INTERVAL)
 
 
 def main():

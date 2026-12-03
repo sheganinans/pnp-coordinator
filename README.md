@@ -357,6 +357,8 @@ Archive reads rank qualifying releases in one request pass without a desk schema
 
 A busy shared `run-prune.lock` is a named archive admission deferral before SQLite or archive-state access; it preserves the cursor and retries only on the existing watch cadence. Unsafe desk-directory permissions and other desk errors remain faults. This does not change custody, S3 writes or eviction gates.
 
+An unresolved unassigned `next` fences every candidate. The page reader detects that condition in its own ledger snapshot and defers the pass without rewinding progress or rotating priority. The existing exact-scope fence still applies before publication and eviction.
+
 The persistent low-priority service recipe is `ops/pnp-ec2-workspace-archive.service`; enable that absolute unit path with `systemctl --user enable --now`. On this host only, an otherwise uninspectable process set can be checked afresh through the root-owned `/run/pnp-archive-visibility.sock`. The client requires the exact canonical run/stage pair and a root peer, and accepts only a fresh exact `clear` response; busy, unavailable or malformed responses retain the tree. The broker grants no mutation or sudo authority.
 
 Historical run symlinks and missing directories are retained and skipped, never followed; they must not starve a later eligible local checker tree.

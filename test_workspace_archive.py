@@ -199,7 +199,7 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertIn('run/work.md', self.published[1])
         self.assertNotIn('attempt/check-unit.json', self.published[1])
 
-    def test_watcher_reclaims_checker_beyond_pages_of_unarchived_leads(self):
+    def test_watcher_reclaims_checker_beyond_older_leads_after_transient_intake_fence(self):
         scope, _ = self.attempt_fixture()
         older = []
         with desk.writer(self.work) as db, db:
@@ -224,14 +224,20 @@ class WorkspaceArchive(unittest.TestCase):
 
         def sleep(_seconds):
             ticks.append(len(self.published))
-            if len(ticks) == 7:
+            if len(ticks) in (2, 3):
+                with desk.writer(self.work) as db, db:
+                    if len(ticks) == 2:
+                        db.execute("INSERT INTO request(id,action,sent,floor) VALUES('unbound','next',?,?)",
+                                   (self.now, self.now))
+                    else:
+                        db.execute("UPDATE request SET outcome='empty',received=? WHERE id='unbound'", (self.now,))
+            if len(ticks) == 8:
                 raise StopIteration
 
-        with patch.object(archive, 'SCAN_LIMIT', 3), patch.object(archive.time, 'sleep', sleep):
-            with self.assertRaises(StopIteration):
-                archive._watch(self.work, self.destination, None, None, clock=lambda: self.now)
-        # Six lead uploads continued while the checker cursor independently crossed three pages.
-        self.assertEqual(ticks, [1, 2, 3, 4, 5, 6, 7])
+        with patch.object(archive, 'SCAN_LIMIT', 3), self.assertRaises(StopIteration):
+            archive._watch(self.work, self.destination, None, None, clock=lambda: self.now, sleep=sleep)
+        # Tick three is fenced, then the checker continues from its prior page.
+        self.assertEqual(ticks, [1, 2, 2, 3, 4, 5, 6, 7])
         self.assertFalse(scope.tree.exists())
         self.assertIn('attempt/check-unit.json', self.published[-1])
         self.assertTrue((scope.attempt / 'check.log').is_file())
@@ -240,9 +246,12 @@ class WorkspaceArchive(unittest.TestCase):
     def test_watcher_does_not_fall_back_after_uncertain_archive_effect(self):
         scope, _ = self.attempt_fixture()
         self.proof_state = 'unverified'
-        with patch.object(archive.time, 'sleep', side_effect=StopIteration):
-            with self.assertRaises(StopIteration):
-                archive._watch(self.work, self.destination, None, None, clock=lambda: self.now)
+
+        def stop(_seconds):
+            raise StopIteration
+
+        with self.assertRaises(StopIteration):
+            archive._watch(self.work, self.destination, None, None, clock=lambda: self.now, sleep=stop)
         self.assertEqual(len(self.published), 1)
         self.assertIn('attempt/check-unit.json', self.published[0])
         self.assertTrue(scope.tree.is_dir())
@@ -368,11 +377,15 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertEqual(unique.read_text(), 'unique untracked work')
 
     def test_release_candidates_choose_newest_closed_match_before_age_and_unsettled_fences(self):
-        def expect(ack):
+        def expect(ack, *, unassigned_take=False):
             for run in (None, self.run_dir.name):
                 with self.subTest(run=run, ack=ack):
-                    self.assertEqual([row['ack'] for row in archive._rows(self.work, self.now, run)],
-                                     [] if ack is None else [ack])
+                    if run is None and unassigned_take:
+                        with self.assertRaises(archive._IntakePending):
+                            archive._rows(self.work, self.now)
+                    else:
+                        self.assertEqual([row['ack'] for row in archive._rows(self.work, self.now, run)],
+                                         [] if ack is None else [ack])
             if ack is None:
                 with self.assertRaisesRegex(archive.Retain, 'release ACK no longer eligible'):
                     archive._ledger(self.work, archive.Scope(self.run_dir), self.now)
@@ -405,7 +418,7 @@ class WorkspaceArchive(unittest.TestCase):
                     db.execute("DELETE FROM request WHERE id='unsettled'")
                     db.execute('''INSERT INTO request(id,action,gap,lease,sent,floor)
                         VALUES('unsettled',?,?,?,?,?)''', (action, gap, lease, self.now, self.now))
-                expect(expected)
+                expect(expected, unassigned_take=(action, gap, lease) == ('next', None, None))
 
     def test_recent_ack_or_unknown_unit_or_visible_reference_refuses(self):
         scope, custody = self.attempt_fixture()
