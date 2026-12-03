@@ -13,6 +13,9 @@ lifecycle (checker-started|candidate-ready|converting|fork-confirmed|publication
 alert
 failed
 error
+invalid private file or state I/O failure
+schedule state failure:
+pnp-ec2-(desk|dispatch|lifecycle)\.service: (Main process exited|Failed with result)
 upstream STOP
 renewal at risk
 lease expired

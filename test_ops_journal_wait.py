@@ -124,6 +124,26 @@ class JournalWakeTest(unittest.TestCase):
         self.assertIn(proof, lines)
         self.assertIn(fault, lines)
 
+    def test_fatal_scheduler_state_and_service_exit_wake_without_error_keyword(self):
+        desk = "pnp-ec2-desk.service"
+        messages = [
+            "invalid private file or state I/O failure; inspect status before acting",
+            "schedule state failure: OperationalError at desk.py:main:1600; code=5",
+            "pnp-ec2-desk.service: Main process exited, code=exited, status=2/INVALIDARGUMENT",
+        ]
+        self.ingest([(desk, "fixture", message) for message in messages] +
+                    [(PERFORMANCE, "fixture", "invalid private file or state I/O failure; unrelated research"),
+                     (desk, "fixture", "routine scheduler ready")])
+        self.initialize()
+        notice = self.cli("wait")
+        pending = self.cli("pending")
+        self.assertEqual(len(pending["lines"]), len(messages))
+        for line, message in zip(pending["lines"], messages):
+            self.assertTrue(line.endswith(message), line)
+        self.assertEqual(notice["pending"], pending["cursor"])
+        self.cli("ack", pending["cursor"])
+        self.assertIsNone(self.cli("pending"))
+
     def test_idle_wait_exclusive_then_real_append(self):
         self.ingest([(UNIT, "fixture", "routine before idle")])
         self.initialize()
