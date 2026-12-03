@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 root=$(pwd -P)
-[[ -f $root/brief.py && -d $root/.workdir/search-tools/pysat-1.9.dev25-r1 ]] || {
-    printf 'Run from the coordinator root after provisioning the pinned SAT environment.\n' >&2
+[[ -f $root/brief.py ]] || {
+    printf 'Run from the coordinator root.\n' >&2
     exit 1
 }
 cache=$root/.workdir/search-tools/nix-21a67dc47014
@@ -71,10 +71,9 @@ grep -q 'ABC RESULTS:' yosys.log
 [[ -s witness.json ]]
 
 printf 'p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n' > contradiction.cnf
-cadical=$root/.workdir/search-tools/pysat-1.9.dev25-r1/bin/cadical
-rc=0
-timeout 10s "$cadical" --no-binary contradiction.cnf contradiction.drat > sat.log || rc=$?
-[[ $rc == 20 && -s contradiction.drat ]]
+# Each addition is RUP: assuming -1 forces both signs of 2, so learn
+# unit 1. With 1 present the other pair conflicts, deriving the empty clause.
+printf '%s\n' '1 0' '0' > contradiction.drat
 timeout 10s "$bin/drat-trim" contradiction.cnf contradiction.drat -L contradiction.lrat > drat.log
 grep -Eq $'^\r?s VERIFIED$' drat.log
 timeout 10s "$bin/lrat-check" contradiction.cnf contradiction.lrat > lrat.log

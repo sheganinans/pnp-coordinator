@@ -186,7 +186,7 @@ The detached Research sender, one-shot checked-artifact intake and its activatio
 
 Leads and their specialists may use optional local tools from assigned scratch without asking Main. Briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` for the selected accessible suite. They advertise solver Python only when its launcher is executable. Pass only the available paths and the relevant input, bounds and stop condition to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
 
-Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
+Provision the Python environment once from the coordinator root. It pins the PySAT release (including its own CaDiCaL and Glucose backends) and its only required dependency. Do not link the Lean-bundled CaDiCaL CLI into the venv.
 
 ```sh
 SAT_ENV="$PWD/.workdir/search-tools/pysat-1.9.dev25-r1"
@@ -194,7 +194,6 @@ test ! -e "$SAT_ENV"
 uv venv --python "$(command -v python3)" "$SAT_ENV"
 RAYON_NUM_THREADS=1 UV_CONCURRENT_INSTALLS=1 uv pip sync --python "$SAT_ENV/bin/python" \
   --link-mode copy --only-binary :all: <(printf '%s\n' 'python-sat==1.9.dev25' 'six==1.17.0')
-ln -s ../../../runtime/elan/toolchains/leanprover--lean4---v4.36.0/bin/cadical "$SAT_ENV/bin/cadical"
 ```
 
 Use Bash for setup; `uv --offline pip sync` also works if the pinned wheels are cached. Do not sync or replace a published environment while jobs may be using it.
@@ -215,11 +214,11 @@ PY
 done
 ```
 
-Before selecting a PySAT environment, exercise `CardEnc.atmost` and SAT/UNSAT with the `cadical195` and `glucose4` backends with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. These are Python backends, not the Lean-bundled CaDiCaL 2.1.2 CLI. CLI use (including the provisioning smoke below) requires a separately runnable CLI; do not fall back to the raw Lean executable.
+Before selecting a PySAT environment, exercise `CardEnc.atmost` and SAT/UNSAT with `cadical195` and `glucose4` with `LD_LIBRARY_PATH` unset. Importing only `pysat.solvers` does not check the cardinality or formula extensions. These are Python backends, not the Lean-bundled CaDiCaL 2.1.2 CLI. Existing venvs may still have an unqualified `bin/cadical` symlink to that raw executable; select `bin/python` only. Do not add the venv `bin` directory to worker `PATH` or change a published path beneath active jobs.
 
 Set `PNP_PYSAT_PYTHON` to the exact approved absolute venv `bin/python` path in the preparation environment. To print the existing EC2 dispatch recipe with this selection, run `PNP_PYSAT_PYTHON="$SAT_ENV/bin/python" bash ops/ec2-workers.sh plan dispatch`; only the dispatch service receives it. An unset, relative, missing or non-executable path is omitted from new briefs and does not block preparation. Keep the venv entrypoint even if it is a symlink, and preserve older versioned setups while active runs or retained replays use them.
 
-On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` after the SAT setup above. It GC-roots the pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after running solver, canonicalization, synthesis and certificate smoke checks. No executable is copied into a proof worktree.
+On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` from the coordinator root. It GC-roots pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after solver, canonicalization, synthesis and certificate smoke checks. The certificate check uses a fixed DRAT fixture through both verifiers; it needs neither PySAT nor a CaDiCaL executable. No executable is copied into a proof worktree.
 
 **Native add-on (Main only):** From the coordinator root, with the qualified base bundle, the same Nixpkgs selected in `NIX_PATH`, and the complete pinned GCC wrapper already installed in the store, run:
 

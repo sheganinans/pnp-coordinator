@@ -685,7 +685,8 @@ def brief(args):
             sections.extend([
                 fence(f"PYSAT_PYTHON={shlex.quote(str(pysat))}", "sh"),
                 "Use `env -u LD_LIBRARY_PATH \"$PYSAT_PYTHON\"` with `python-sat` 1.9.dev25 and the "
-                "`cadical195` or `glucose4` Python backend. These are not the Lean-bundled CaDiCaL 2.1.2 CLI.",
+                "`cadical195` or `glucose4` Python backend. If the venv's `bin/cadical` sibling exists, "
+                "it is the legacy unqualified Lean CLI alias, not one of these backends. Invoke Python only.",
             ])
         if proof_bin.is_dir() and os.access(proof_bin, os.X_OK):
             sections.extend([
