@@ -555,6 +555,11 @@ def main():
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
+    reconcile = sub.add_parser('reconcile-blocked-push', help='read back one exact blocked fork ref (Main only)')
+    reconcile.add_argument('run', type=Path)
+    reconcile.add_argument('--revision', required=True, type=int)
+    reconcile.add_argument('--sha256', required=True, help='SHA-256 of the frozen candidate')
+    reconcile.add_argument('--commit', required=True, help='full recorded publication commit SHA')
     args = p.parse_args()
     try:
         if args.command == 'check-runtime':
@@ -584,6 +589,10 @@ def main():
         if args.command == 'cancel-check':
             print(json.dumps(lifecycle.request_check_cancel(desk.WORK, args.run, args.revision, args.sha256,
                                                             args.evidence)))
+            return
+        if args.command == 'reconcile-blocked-push':
+            print(json.dumps(lifecycle.reconcile_blocked_push(desk.WORK, args.run, args.revision,
+                                                               args.sha256, args.commit)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

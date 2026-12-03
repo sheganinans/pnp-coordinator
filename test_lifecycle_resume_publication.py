@@ -3,13 +3,16 @@ from argparse import Namespace
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import desk
 import lifecycle
+import lifecycle_publish as publisher
 
 
 NOW = 1_700_000_000.0
@@ -128,6 +131,94 @@ class ResumePublication(unittest.TestCase):
         self.assert_refused("exact blocked run")
         self.transition("blocked", message=MESSAGE)
         self.assert_refused("publication reservation exists")
+
+    def fork_fixture(self):
+        base, fork = self.work / "proofs", self.work / "fork"
+        base.mkdir()
+        fork.mkdir()
+        self.git(base, "init", "-q", "--object-format=sha1")
+        self.git(fork, "init", "-q", "--bare", "--object-format=sha1")
+        identity = {"GIT_AUTHOR_NAME": publisher.OWNER, "GIT_AUTHOR_EMAIL": publisher.NOREPLY,
+                    "GIT_COMMITTER_NAME": publisher.OWNER, "GIT_COMMITTER_EMAIL": publisher.NOREPLY,
+                    "GIT_AUTHOR_DATE": f"@{int(NOW)} +0000", "GIT_COMMITTER_DATE": f"@{int(NOW)} +0000"}
+        root = self.git(base, "write-tree")
+        pin = self.git(base, "commit-tree", root, data=b"accepted fixture\n", env=identity)
+        path = base / PATH
+        path.parent.mkdir(parents=True)
+        path.write_bytes(SOURCE)
+        self.git(base, "add", PATH)
+        tree = self.git(base, "write-tree")
+        commit = self.git(base, "commit-tree", tree, "-p", pin, data=(GAP + "\n").encode(), env=identity)
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE lead_job SET base=?,ready=? WHERE lease=?",
+                       (pin, json.dumps(self.ready | {"base": pin, "verifier": pin}), LEASE))
+        self.transition("push_pending", commit_sha=commit)
+        self.transition("pushed")
+        self.transition("pr_wait")
+        self.transition("blocked", message=publisher.FORK_READBACK_UNAVAILABLE)
+        self.enterContext(patch.object(desk.upstream, "refresh", return_value=desk.upstream.Accepted(pin, False)))
+        return base, fork, pin, commit, f"refs/heads/{GAP}-{DIGEST[:16]}"
+
+    @staticmethod
+    def git(repo, *args, data=None, env=None):
+        return subprocess.check_output(["git", "-C", str(repo), *args], input=data,
+                                       env=os.environ | (env or {})).decode().strip()
+
+    def read_fork(self, fork, work, *args, deadline):
+        self.assertEqual(work, self.work)
+        self.assertEqual(args[:4], ("ls-remote", "--exit-code", "--refs", publisher.FORK_SSH))
+        result = subprocess.run(["git", *args[:3], str(fork), args[4]], capture_output=True)
+        return result.returncode, result.stdout, result.stderr
+
+    def reconcile(self, commit):
+        return lifecycle.reconcile_blocked_push(self.work, self.run_dir, 1, DIGEST, commit, now=NOW + 30)
+
+    def test_exact_fork_ref_resumes_without_replaying_a_push(self):
+        base, fork, _, commit, ref = self.fork_fixture()
+        self.git(base, "push", "-q", str(fork), f"{commit}:{ref}")
+        before = self.row()
+        with patch.object(publisher, "_ssh_git", side_effect=lambda *a, **kw: self.read_fork(fork, *a, **kw)):
+            self.assertEqual(self.reconcile(commit)["phase"], "pushed")
+        self.assertEqual(self.row(), before | {"phase": "pushed", "message": None})
+        self.assertEqual(self.git(fork, "rev-parse", ref), commit)
+
+    def test_missing_foreign_and_unavailable_fork_keep_the_exact_reservation(self):
+        base, fork, pin, commit, ref = self.fork_fixture()
+        before = self.row()
+        with patch.object(publisher, "_ssh_git", side_effect=lambda *a, **kw: self.read_fork(fork, *a, **kw)):
+            with self.assertRaisesRegex(desk.DeskError, "exact fork ref absent"):
+                self.reconcile(commit)
+            self.assertEqual(self.row(), before)
+            self.git(base, "push", "-q", str(fork), f"{pin}:{ref}")
+            with self.assertRaisesRegex(publisher.PublishError, "fork ref differs"):
+                self.reconcile(commit)
+            self.assertEqual(self.row(), before)
+        with patch.object(publisher, "_ssh_git", return_value=(128, b"", b"transport failed")):
+            with self.assertRaisesRegex(publisher.PublishError, "could not reconcile the exact fork ref"):
+                self.reconcile(commit)
+        self.assertEqual(self.row(), before)
+
+    def test_fresh_stop_and_generation_change_after_exact_readback_refuse(self):
+        base, fork, pin, commit, ref = self.fork_fixture()
+        self.git(base, "push", "-q", str(fork), f"{commit}:{ref}")
+        before = self.row()
+        with (patch.object(publisher, "_ssh_git", side_effect=lambda *a, **kw: self.read_fork(fork, *a, **kw)),
+              patch.object(desk.upstream, "refresh", return_value=None)):
+            with self.assertRaisesRegex(desk.DeskError, "could not refresh upstream STOP"):
+                self.reconcile(commit)
+        self.assertEqual(self.row(), before)
+
+        def changing_read(*args, **kwargs):
+            result = self.read_fork(fork, *args, **kwargs)
+            # This writer must not be held back by a read transaction spanning the remote call.
+            with desk._local_writer(self.work) as db:
+                db.execute("UPDATE lead_job SET revision=2 WHERE lease=?", (LEASE,))
+            return result
+
+        with patch.object(publisher, "_ssh_git", side_effect=changing_read):
+            with self.assertRaisesRegex(desk.DeskError, "expected the exact blocked fork readback"):
+                self.reconcile(commit)
+        self.assertEqual(self.row(), before | {"revision": 2})
 
     def test_refuses_legacy_publication_fence(self):
         self.transition("blocked", message=MESSAGE)

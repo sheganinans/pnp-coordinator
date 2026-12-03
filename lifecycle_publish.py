@@ -825,6 +825,9 @@ def _ssh_git(work, *args, deadline):
                   'protocol.ssh.allow=always', *args], 'fixed fork SSH', _network_env(ssh=True), deadline=deadline)
 
 
+FORK_READBACK_UNAVAILABLE = 'could not reconcile the exact fork ref'
+
+
 def find_push(work, job, commit):
     """True only for the exact fork ref; False only for definite ref absence."""
     _assert_commit(work, job, commit)
@@ -832,7 +835,7 @@ def find_push(work, job, commit):
     code, output, _ = _ssh_git(work, 'ls-remote', '--exit-code', '--refs', FORK_SSH, ref, deadline=GH_TIMEOUT)
     if code == 2 and not output:
         return False
-    _require(code == 0, 'could not reconcile the exact fork ref')
+    _require(code == 0, FORK_READBACK_UNAVAILABLE)
     _require(output.splitlines() == [f'{commit}\t{ref}'.encode()], 'fork ref differs from the checked commit; refusing to overwrite')
     return True
 

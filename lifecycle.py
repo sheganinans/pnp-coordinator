@@ -609,6 +609,54 @@ def resume_publication(work, run, revision, sha256, now=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
+def reconcile_blocked_push(work, run, revision, sha256, commit, now=None):
+    """Main only: recover one blocked fork readback without repeating any write."""
+    import lifecycle_publish as publisher
+
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
+    desk.require(isinstance(commit, str) and BASE_SHA.fullmatch(commit), "expected the recorded publication commit")
+
+    def eligible(db, at):
+        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
+                            " AND j.phase='blocked' AND j.pr IS NULL",
+                          (str(run), revision, sha256.lower(), commit)).fetchone() if _has_table(db) else None)
+        desk.require(row is not None and row["message"] == publisher.FORK_READBACK_UNAVAILABLE,
+                     "expected the exact blocked fork readback without a PR reservation")
+        authority = desk.require_unfenced_publication(work, row["gap"])
+        desk.require(_live_worker(row, at, authority["retired"]) and row["reason"] is None,
+                     "expected a live dispatched run without a release decision")
+        if desk._latched_stop(db):
+            raise desk._UpstreamStopped(desk._STOPPED)
+        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
+        return row
+
+    desk._guard_stop(work)
+    with _reader(work) as db:
+        observed = eligible(db, _now(now))
+    try:
+        ready = json.loads(observed["ready"] or "null")
+        publisher._ready(observed, ready)
+    except (ValueError, RecursionError, publisher.PublishError) as exc:
+        raise desk.DeskError("readiness does not match the frozen publication revision") from exc
+    desk.require(ready.get("validation") == "pinned-build", "expected pinned-build readiness")
+    desk.require(publisher.find_push(work, observed, commit), "exact fork ref absent; keep the push fenced")
+    refreshed = desk.upstream.refresh(work)
+    desk.require(refreshed is not None, "could not refresh upstream STOP; keep the push fenced")
+    desk._guard_stop(work, refreshed)
+
+    with desk._local_writer(work) as db:
+        at = _now(now)
+        current = eligible(db, at)
+        desk.require(all(current[key] == observed[key] for key in
+                         ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready")),
+                     "exact blocked generation changed during fork readback")
+        db.execute("UPDATE lead_job SET phase='pushed',message=NULL WHERE lease=?", (current["lease"],))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
+
+
 def jobs(work, now=None):
     """List live operational jobs in candidate acceptance order (Main only)."""
     with _reader(work) as db:
