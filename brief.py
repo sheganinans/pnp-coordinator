@@ -721,6 +721,11 @@ def brief(args):
             "solver/backend version, exact input or generator, and replay result. Replay a SAT witness against "
             "the posted semantics. UNKNOWN is not exhaustion; even checked UNSAT for a CNF is not a Lean proof "
             "of the posted statement.",
+            "Run CPU-bound searches single-threaded with `nice -n 10`, below checker priority. "
+            "When host runnable contention is reported, coordinate lead and specialists to use at most one "
+            "CPU-bound process or thread per proof tree, including pool workers; keep only the deciding search "
+            "active. Remote reasoning may remain parallel. Do not change checker priority, persistent-shell "
+            "limits, or lease/release policy.",
             "For a real tool blocker or repeated workaround, add one `Tool finding:` to the lead's existing "
             "`work.md`: exact command and version, path/option/resource/missing-capability issue, result, "
             "and verified workaround and limits, if any. Omit credentials and routine tool use.",

@@ -262,6 +262,8 @@ timeout 60s prlimit --as=268435456: --fsize=67108864: -- env -u LD_LIBRARY_PATH 
 
 Set search limits on the command (`prlimit`) or in a subshell (`(ulimit -v …; exec command)`). A bare `ulimit` in a persistent tool shell also caps later Lean builds and can make Lake fail to create threads.
 
+CPU-bound searches use one thread and `nice -n 10`, below checker priority. Under reported host runnable contention, coordinate the Worker and its specialists to run at most one CPU-bound process or thread per proof tree, including pool workers; remote reasoning can remain parallel. Prioritize the deciding search without changing checker priority, proof-slot/model concurrency caps, persistent-shell limits, lease deadlines or release rules. Attribute processes to exact live scopes before changing their priority; never signal or reprioritize an unbound process on load alone.
+
 Apply the same bounds when running a PySAT script. Choose limits within the inherited hard limits (`ulimit -Hv` for virtual memory in KiB); the example allows 256 MiB of memory and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
 
 For a real tool blocker or a repeated workaround, the lead adds one short finding to the existing `work.md`: exact command and version, error or result, a reproducible input or scratch reference, and the verified workaround and its limits when available. Do not log routine tool use or attach tool notes to unrelated handoffs.
