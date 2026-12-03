@@ -338,6 +338,38 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
             publish.confirm_actor()
 
     @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git', return_value=(124, b'', b''))
+    @patch.object(publish, '_gh_request')
+    def test_git_timeout_rest_confirms_exact_commit_without_push(self, gh, ssh, _assert_commit):
+        gh.return_value = {'ref': f'refs/heads/{BRANCH}',
+                           'object': {'type': 'commit', 'sha': COMMIT}}
+        publish.push(self.work(), candidate(), COMMIT)
+        self.assertEqual(ssh.call_count, 1)
+        gh.assert_called_once_with('GET', f'repos/{publish.FORK}/git/ref/heads/{BRANCH}')
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git', return_value=(124, b'', b''))
+    @patch.object(publish, '_gh_request')
+    def test_rest_failure_never_establishes_absence_or_repeats_push(self, gh, ssh, _assert_commit):
+        gh.side_effect = publish.ReadUnavailable('HTTP 404 or unreadable response')
+        with self.assertRaises(publish.ReadUnavailable):
+            publish.push(self.work(), candidate(), COMMIT)
+        self.assertEqual(ssh.call_count, 1)
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git', return_value=(124, b'', b''))
+    @patch.object(publish, '_gh_request')
+    def test_rest_wrong_ref_commit_or_object_type_remains_fenced(self, gh, ssh, _assert_commit):
+        for ref, kind, sha in [(f'refs/heads/{BRANCH}', 'commit', MERGE),
+                               ('refs/heads/unrelated', 'commit', COMMIT),
+                               (f'refs/heads/{BRANCH}', 'tag', COMMIT)]:
+            with self.subTest(ref=ref, kind=kind, sha=sha):
+                gh.return_value = {'ref': ref, 'object': {'type': kind, 'sha': sha}}
+                with self.assertRaises(publish.PublishError):
+                    publish.push(self.work(), candidate(), COMMIT)
+        self.assertEqual(ssh.call_count, 3)
+
+    @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
     def test_unconfirmed_push_reads_only_exact_ref_and_never_retries(self, ssh, _assert_commit):
         work = self.work()
@@ -345,12 +377,13 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
         ref = f'refs/heads/{BRANCH}'
         absent = (2, b'', b'')
         ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
+        trace = publish.ForkPushTrace()
         with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
-            publish.push(work, candidate(), COMMIT)
+            publish.push(work, candidate(), COMMIT, trace=trace)
         self.assertNotIn('private transport diagnostic', str(exc.exception))
         read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
-        write = call(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
-                     f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH)
+        write = call(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
+                     f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH, fork_trace=trace)
         self.assertEqual(ssh.call_args_list, [read, write, read])
 
     @patch.object(publish, '_assert_commit')

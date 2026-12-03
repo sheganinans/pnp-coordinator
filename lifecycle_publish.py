@@ -884,7 +884,19 @@ def find_push(work, job, commit):
     if code == 2 and not output:
         return False
     if code != 0:
-        raise ReadUnavailable(FORK_READBACK_UNAVAILABLE)
+        # Git transport can stall while REST remains healthy. Only a positive,
+        # exact commit observation can discharge uncertainty through this route;
+        # a REST 404 or failure never establishes that a push was not sent.
+        try:
+            observed = _gh_request('GET', f'repos/{FORK}/git/ref/heads/{_branch(job)}')
+        except ReadUnavailable:
+            raise ReadUnavailable(FORK_READBACK_UNAVAILABLE) from None
+        _require(isinstance(observed, dict) and observed.get('ref') == ref,
+                 'fork REST readback did not identify the exact ref')
+        obj = observed.get('object')
+        _require(isinstance(obj, dict) and obj.get('type') == 'commit' and obj.get('sha') == commit,
+                 'fork ref differs from the checked commit; refusing to overwrite')
+        return True
     _require(output.splitlines() == [f'{commit}\t{ref}'.encode()], 'fork ref differs from the checked commit; refusing to overwrite')
     return True
 
