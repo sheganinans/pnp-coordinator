@@ -18,9 +18,9 @@ DESK_UNIT = 'pnp-ec2-desk.service'
 INTAKE_POLL = 15
 INTAKE_STALL = 90
 CHECKS = {
-    5: 'Sanity: actual workers, leases/STOP, intake, queues, resources, receivers; follow pending rollouts.',
-    15: 'Flow: preparation/checker/publication/release ages, growing queues and recurring failures.',
-    30: 'Improvement: comparable throughput, rollout outcomes, recurrence and next priorities.',
+    5: 'Sanity: workers/leases/STOP/intake/resources/receivers; fetch waits, diagnostic contention, stranded repairs, slow publication/readback and replay-alert backlog; follow rollouts.',
+    15: 'Flow: preparation/checker/publication/reconciliation/release ages; read-only retry delays, cross-candidate starvation, fetch coalescing, diagnostic bypass and repair custody; fix recurring blockers.',
+    30: 'Improvement: compare stage/throughput metrics and rollout outcomes; review all timeliness fronts, lost-alert risk and next evidence-backed fixes; preserve proof and uncertainty gates.',
 }
 
 
