@@ -494,6 +494,63 @@ class Lifecycle(unittest.TestCase):
         calls.create_pr.assert_not_called()
         calls.beat.assert_not_called()
 
+    def test_ready_preflight_read_failure_defers_only_exact_unreserved_push(self):
+        runner, calls, _, cap = self.ready_runner(ready_only=True)
+        gap = "L-meta-43"
+        lease, _ = self.grant(2, gap)
+        run = self.run_dir("other")
+        other = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
+        self.ack(run, gap)
+        self.write_candidate(run)
+        self.submit(other)
+        queued = next(job for job in self.jobs() if job["gap"] == gap)
+        self.assertTrue(self.transition(queued, "checking"))
+        self.assertTrue(self.transition(dict(queued, phase="checking"), "ready", ready={"git_blob": "f" * 40}))
+        calls.preflight.side_effect = [publisher.ReadUnavailable("Exact accepted fetch temporarily unavailable"),
+                                       None, None]
+
+        def push(_work, job, _commit, **_):
+            if job["gap"] == GAP:
+                raise publisher.ReadUnavailable("Failure after reserving the fork write")
+
+        calls.push.side_effect = push
+        ticks = 0
+
+        def tick(_):
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                status = self.inspect(cap)
+                self.assertEqual(status["phase"], "ready")
+                self.assertIn("temporarily unavailable", status["message"])
+                untouched = next(job for job in self.jobs() if job["gap"] == GAP)
+                self.assertIsNone(untouched["commit_sha"])
+                calls.make_commit.assert_not_called()
+                calls.push.assert_not_called()
+            elif ticks == 2:
+                self.assertEqual(self.inspect(other)["phase"], "pushed")
+                self.now += lifecycle_runner.RECOVERY_INTERVAL - 1
+            elif ticks == 3:
+                self.assertEqual(calls.push.call_count, 1)
+                self.now += 1
+            elif ticks == 4:
+                raise InterruptedError
+
+        with (patch.object(lifecycle_runner, "ThreadPoolExecutor", ImmediatePool),
+              patch.object(lifecycle_runner.time, "sleep", side_effect=tick),
+              self.assertRaises(InterruptedError)):
+            runner.run()
+        self.assertEqual([call.args[1]["gap"] for call in calls.push.call_args_list], [gap, GAP])
+        pending = next(job for job in self.jobs() if job["gap"] == GAP)
+        self.assertEqual(pending["phase"], "push_pending")
+        self.assertIn("outcome uncertain", pending["message"])
+        calls.find_push.return_value = False
+        runner.advance(pending)
+        calls.find_push.assert_called_once_with(self.work, pending, pending["commit_sha"])
+        self.assertEqual(calls.push.call_count, 2)
+        self.assertEqual(self.inspect(cap)["phase"], "push_pending")
+        calls.create_pr.assert_not_called()
+
     def test_runner_never_creates_after_the_exact_grant_is_lost(self):
         runner, calls, _, cap = self.ready_runner()
         calls.beat.return_value = desk.Reply(410, None, b"{}")

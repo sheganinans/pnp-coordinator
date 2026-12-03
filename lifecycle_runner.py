@@ -396,7 +396,8 @@ class Runner:
         except LOCAL_FAILURE as exc:
             if phase in UNCERTAIN:
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
-            elif phase == 'pr_wait' and isinstance(exc, publisher.ReadUnavailable):
+            elif phase in ('ready', 'pr_wait') and isinstance(exc, publisher.ReadUnavailable):
+                # Post-reservation failures are handled inside _push and _create.
                 self._mark_pending(job, str(exc))
                 return True  # Defer this exact read without holding the publication slot.
             elif phase != 'blocked':
