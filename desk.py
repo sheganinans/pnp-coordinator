@@ -3,6 +3,8 @@
 Recovery is LOCAL ONLY. A request ID in status means the original call may have
 changed desk state. Never clear the DB, resend the request, or infer loss from
 an expired clock. `recover REQUEST` consumes the saved HTTP reply, if complete.
+The scheduler also applies complete saved successful replies locally before
+planning another call. Failed, incomplete, or ambiguous replies still need review.
 For a lost/invalid reply, obtain an original correlated response or an explicit
 desk-side confirmation. Supply it via `recover REQUEST --evidence PRIVATE.json`:
 
@@ -827,8 +829,23 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
     return "released", 0
 
 
+@contextmanager
+def _reply_savepoint(db):
+    # SQLite resolves duplicate names to the innermost active savepoint.
+    db.execute("SAVEPOINT apply_desk_reply")
+    try:
+        yield
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK TO apply_desk_reply")
+            db.execute("RELEASE apply_desk_reply")
+        raise
+    else:
+        db.execute("RELEASE apply_desk_reply")
+
+
 def finish(db, req, reply, received, a, now, evidence=None, *, work=None):
-    with db:
+    with _reply_savepoint(db):
         policy = (db.execute("""SELECT l.level,p.request,s.signal,s.header,i.mode,s.lease FROM request r
                     LEFT JOIN request_ordinary_level l ON l.request=r.id
                     LEFT JOIN request_proof_default p ON p.request=r.id
@@ -1088,12 +1105,50 @@ def _recover_expired_release_and_quarantine(db, args, now):
     return 0, "reconciled both requests: empty_holding"
 
 
+def _finish_saved_reply(db, req, a, now, *, work):
+    return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now, work=work)
+
+
+def _resume_saved_replies(db, a, now, work, attempted):
+    if _latched_stop(db) or _observed_stop(work):
+        return
+    # Non-success responses stay on the operator recovery path. In particular,
+    # no throttle, failure, or missing response can trigger automatic replay.
+    rows = db.execute("""
+        SELECT * FROM request WHERE outcome IS NULL AND status BETWEEN 200 AND 299
+        ORDER BY sent,id
+    """).fetchall()
+    for req in rows:
+        rid = req["id"]
+        if rid in attempted:
+            continue
+        attempted.add(rid)
+        # A rejected reply stays fenced. Don't retry it on every scheduler tick.
+        try:
+            require(number(req["received"]) and req["sent"] <= req["received"] <= now
+                    and isinstance(req["body"], bytes), "incomplete saved reply")
+            require(req["lease"] not in a["retired"], "saved reply targets a retired lease")
+            # Do not auto-apply an object with duplicate keys or other ambiguous syntax.
+            try:
+                research_signal.read_object(req["body"])
+            except (ValueError, RecursionError):
+                raise DeskError("invalid or ambiguous saved reply") from None
+            # Keep the recovery attempt atomic even though rejection is
+            # handled here and the scheduler continues using the writer.
+            with db, _reply_savepoint(db):
+                _, message = _finish_saved_reply(db, req, a, now, work=work)
+        except DeskError:
+            print(f"saved reply for request {rid} still pending; reconcile first", file=sys.stderr, flush=True)
+        else:
+            print(f"recovered saved reply for request {rid}: {message}", file=sys.stderr, flush=True)
+
+
 def recover(db, args, a, now, *, work=None):
     req = db.execute("SELECT * FROM request WHERE id=? AND outcome IS NULL", (args.request,)).fetchone()
     require(req is not None, "unknown or already reconciled request")
     if req["status"] is not None:
         try:
-            return finish(db, req, Reply(req["status"], None, req["body"]), req["received"], a, now, work=work)
+            return _finish_saved_reply(db, req, a, now, work=work)
         except DeskError:
             if args.evidence is None and args.board is None:
                 raise
@@ -1297,6 +1352,7 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
         stop_reported = None
         refresh_at = -math.inf
         refreshing = None
+        attempted_recovery = set()
         while True:
             if refreshing is not None and refreshing.done():
                 _observe_stop(work, refreshing.result())
@@ -1311,6 +1367,15 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
                 hard_next = False
             stop_reported = stopped
+            if not stopped and any(
+                type(req["status"]) is int and 200 <= req["status"] < 300 and req["id"] not in attempted_recovery
+                for req in state["pending"]
+            ):
+                # Take the transport lock, then re-read the journal: a manual
+                # recovery or a live call may have finished since status().
+                with writer(work, blocking=True) as db:
+                    _resume_saved_replies(db, authority(work), clock(), work, attempted_recovery)
+                continue
             alerts = {}
             for lease in state["active"]:
                 gap, expiry = lease["gap"], lease["expiry"]

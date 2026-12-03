@@ -573,6 +573,42 @@ def retry_check(work, run, revision, now=None, *, pin=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
+def resume_publication(work, run, revision, sha256, now=None):
+    """Main only: resume one checked revision without replaying a remote write or check."""
+    # Keep the publication adapter out of the mounted completion tools' import path.
+    import lifecycle_publish as publisher
+
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
+    desk._guard_stop(work)
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.phase='blocked'",
+                          (str(run), revision, sha256.lower())).fetchone() if _has_table(db) else None)
+        desk.require(row is not None, "expected the exact blocked run, revision and candidate SHA-256")
+        authority = desk.require_unfenced_publication(work, row["gap"])
+        desk.require(_live_worker(row, now, authority["retired"]) and row["reason"] is None,
+                     "expected a live dispatched run without a release decision")
+        if desk._latched_stop(db):
+            raise desk._UpstreamStopped(desk._STOPPED)
+        desk.require(row["commit_sha"] is None and row["pr"] is None,
+                     "publication reservation exists; reconcile it without resuming")
+        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
+        desk.require(row["ready"] is not None, "expected locally checked readiness")
+        try:
+            ready = json.loads(row["ready"])
+            publisher._ready(row, ready)
+        except (ValueError, RecursionError, publisher.PublishError) as exc:
+            raise desk.DeskError("readiness does not match the frozen publication revision") from exc
+        desk.require(ready.get("validation") == "pinned-build", "expected pinned-build readiness")
+        # Leave all readiness and effect fields untouched. The normal runner
+        # revalidates the selected checkout and upstream before reserving a write.
+        db.execute("UPDATE lead_job SET phase='ready',message=NULL WHERE lease=?", (row["lease"],))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
+
+
 def jobs(work, now=None):
     """List live operational jobs in candidate acceptance order (Main only)."""
     with _reader(work) as db:
@@ -611,14 +647,18 @@ def _current_job(db, work, job, now):
     return row
 
 
+def _pending_job_request(db, row):
+    return db.execute("SELECT 1 FROM request WHERE outcome IS NULL"
+                      " AND (lease=? OR (lease IS NULL AND gap=?))",
+                      (row["lease"], row["gap"])).fetchone() is not None
+
+
 def _terminal_eligible(db, row, authority, now):
     return (_operational_lease(db, row, now, authority["retired"])
             and row["commit_sha"] is None and row["pr"] is None
             and not (row["phase"] == "blocked" and row["evidence"] == _CHECK_FAULT_EVIDENCE)
             and not desk._publication_fenced(authority, row["gap"])
-            and not db.execute("SELECT 1 FROM request WHERE outcome IS NULL"
-                               " AND (lease=? OR (lease IS NULL AND gap=?))",
-                               (row["lease"], row["gap"])).fetchone())
+            and not _pending_job_request(db, row))
 
 
 def terminal_targets(work, now=None):
