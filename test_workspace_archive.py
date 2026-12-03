@@ -199,6 +199,55 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertIn('run/work.md', self.published[1])
         self.assertNotIn('attempt/check-unit.json', self.published[1])
 
+    def test_watcher_reclaims_checker_beyond_pages_of_unarchived_leads(self):
+        scope, _ = self.attempt_fixture()
+        older = []
+        with desk.writer(self.work) as db, db:
+            for i in range(9):
+                run = self.work / f'runs/older-{i}'
+                run.mkdir()
+                (run / 'work.md').write_text(f'Older work {i}')
+                (run / 'brief.md').write_text(f'Older assignment {i}')
+                lease, gap, ack = f'older-lease-{i}', f'L-meta-{500 + i}', f'older-ack-{i}'
+                received = self.old - 9 + i
+                db.execute('INSERT INTO lease(id,gap,receipt,expiry,closed) VALUES(?,?,?,?,?)',
+                           (lease, gap, b'raw receipt', self.now + 100, 'missing_lemma'))
+                db.execute('''INSERT INTO lead_job(lease,cap_hash,run,base,phase,reason)
+                    VALUES(?,?,?,?,'release','missing_lemma')''',
+                           (lease, lease.encode(), str(run), self.pin))
+                db.execute('''INSERT INTO request(id,action,gap,lease,reason,sent,floor,received,status,outcome)
+                    VALUES(?,'release',?,?,'missing_lemma',?,?,?,200,'released')''',
+                           (ack, gap, lease, received, received, received))
+                older.append(archive.Scope(run).index_name)
+
+        ticks = []
+
+        def sleep(_seconds):
+            ticks.append(len(self.published))
+            if len(ticks) == 7:
+                raise StopIteration
+
+        with patch.object(archive, 'SCAN_LIMIT', 3), patch.object(archive.time, 'sleep', sleep):
+            with self.assertRaises(StopIteration):
+                archive._watch(self.work, self.destination, None, None, clock=lambda: self.now)
+        # Six lead uploads continued while the checker cursor independently crossed three pages.
+        self.assertEqual(ticks, [1, 2, 3, 4, 5, 6, 7])
+        self.assertFalse(scope.tree.exists())
+        self.assertIn('attempt/check-unit.json', self.published[-1])
+        self.assertTrue((scope.attempt / 'check.log').is_file())
+        self.assertEqual(sum((self.work / archive.STATE / name).is_file() for name in older), 6)
+
+    def test_watcher_does_not_fall_back_after_uncertain_archive_effect(self):
+        scope, _ = self.attempt_fixture()
+        self.proof_state = 'unverified'
+        with patch.object(archive.time, 'sleep', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                archive._watch(self.work, self.destination, None, None, clock=lambda: self.now)
+        self.assertEqual(len(self.published), 1)
+        self.assertIn('attempt/check-unit.json', self.published[0])
+        self.assertTrue(scope.tree.is_dir())
+        self.assertFalse((self.work / archive.STATE / archive.Scope(self.run_dir).index_name).exists())
+
     def test_sparse_import_projection_reclaims_only_literal_pinned_paths(self):
         scope, _ = self.attempt_fixture()
         config = scope.tree / '.git/info/sparse-checkout'

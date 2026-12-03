@@ -953,7 +953,7 @@ def _fault(state, exc, scope=None):
         print(f'prune fault: workspace archive: {reason}', flush=True)
 
 
-def _scopes(work, row, exact_attempt):
+def _scopes(work, row, exact_attempt, kind):
     run = Path(row['run'])
     _require(run.parent == work / 'runs' and _matches(NAME, run.name), 'invalid ledger run path')
     if exact_attempt is not None:
@@ -961,25 +961,73 @@ def _scopes(work, row, exact_attempt):
                  'invalid exact attempt path')
         yield Scope(run, work / 'verify/lifecycle' / run.name / exact_attempt)
         return
-    for attempt in _attempts(work / 'verify/lifecycle' / run.name):
-        if os.path.lexists(attempt / 'tree'):
-            yield Scope(run, attempt)
-    yield Scope(run)
+    if kind != 'lead':
+        for attempt in _attempts(work / 'verify/lifecycle' / run.name):
+            if os.path.lexists(attempt / 'tree'):
+                yield Scope(run, attempt)
+    if kind != 'attempt':
+        yield Scope(run)
 
 
 _FAULTS = (ArchiveError, OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error,
            subprocess.SubprocessError, tarfile.TarError, desk.DeskError, checker_unit.UnitFault, ImportError)
 
 
-def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, clock=time.time):
-    """Inspect a bounded ledger page; publish at most one qualified scope."""
+def _scan_page(work, state, destination, run, exact_attempt, kind, cursor, clock):
+    # None means this page made no publish attempt; only then may the other lane run.
+    try:
+        rows = _rows(work, clock(), run, cursor)
+        retained = None
+        for row in rows:
+            before_row = cursor
+            cursor = row['received'], row['run']
+            try:
+                if run is None:
+                    lead = Path(row['run'])
+                    if lead.is_symlink() or not os.path.lexists(lead):
+                        retained = retained or (Scope(lead), Retain(
+                            'lead run missing or redirected; retained pending custody reconciliation'))
+                        continue
+                for scope in _scopes(work, row, exact_attempt, kind):
+                    if scope.attempt is None and os.path.lexists(work / STATE / scope.index_name):
+                        continue
+                    try:
+                        snapshot = _inspect(work, scope, clock())
+                    except Retain as exc:
+                        if run is not None or scope.attempt is not None:
+                            retained = retained or (scope, exc)
+                        continue
+                    if destination is None:
+                        plan = snapshot.identity | {'eviction': (
+                            'not-applicable' if scope.attempt is None else
+                            'blocked: ' + snapshot.visibility_error if snapshot.visibility_error else 'eligible')}
+                        print(_encode(plan).decode().rstrip(), flush=True)
+                    else:
+                        try:
+                            _publish(work, state, scope, snapshot, destination, clock)
+                        except _FAULTS as exc:
+                            _fault(state, exc, scope)
+                            return cursor, False
+                        label = 'checker attempt; tree reclaimed' if scope.attempt is not None else 'lead evidence only'
+                        print(f'workspace archive verified {scope.index_name} ({label})', flush=True)
+                    # Revisit this row: it may have another checker attempt.
+                    return before_row, True
+            except Retain as exc:
+                if run is not None:
+                    _fault(state, exc)
+        if retained is not None:
+            retained_scope, exc = retained
+            _fault(state, exc, retained_scope)
+    except _FAULTS as exc:
+        _fault(state, exc)
+        return cursor, False
+    return cursor if len(rows) == SCAN_LIMIT else None, None
+
+
+def _pass(work, destination, run, exact_attempt, cursors, order, clock):
     work = Path(work)
     _owned_dir(work)
-    state = None
-    cursor = after
     with ExitStack() as held:
-        # Only a conflict entering the shared filesystem lock is routine.
-        # It happens before opening the SQLite snapshot or any archive state.
         busy = 'another run cleanup is active'
         if destination is not None:
             try:
@@ -988,58 +1036,32 @@ def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, c
                 if exc.args != (busy,):
                     raise
                 print('workspace archive deferred: shared run-prune.lock busy', flush=True)
-                return after, False
-        if destination is not None:
-            state = _private_state(work / STATE)
+                return None
+        state = None if destination is None else _private_state(work / STATE)
+        for kind in order:
+            cursors[kind], done = _scan_page(work, state, destination, run, exact_attempt, kind, cursors[kind], clock)
+            if done is not None:
+                return done
+    return False
+
+
+def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, clock=time.time):
+    """Inspect a bounded ledger page; publish at most one qualified scope."""
+    cursors = {None: after}
+    done = _pass(work, destination, run, exact_attempt, cursors, (None,), clock)
+    return cursors[None], bool(done)
+
+
+def _watch(work, destination, run, exact_attempt, *, clock=time.time):
+    order = ('attempt', 'lead') if run is None else (None,)
+    cursors = dict.fromkeys(order)
+    while True:
         try:
-            rows = _rows(work, clock(), run, after)
-            retained = None
-            for row in rows:
-                before_row = cursor
-                cursor = row['received'], row['run']
-                try:
-                    if run is None:
-                        lead = Path(row['run'])
-                        if lead.is_symlink() or not os.path.lexists(lead):
-                            retained = retained or (Scope(lead), Retain(
-                                'lead run missing or redirected; retained pending custody reconciliation'))
-                            continue
-                    for scope in _scopes(work, row, exact_attempt):
-                        if scope.attempt is None and os.path.lexists(work / STATE / scope.index_name):
-                            continue
-                        try:
-                            snapshot = _inspect(work, scope, clock())
-                        except Retain as exc:
-                            if run is not None or scope.attempt is not None:
-                                retained = retained or (scope, exc)
-                            continue
-                        if destination is None:
-                            plan = snapshot.identity | {'eviction': (
-                                'not-applicable' if scope.attempt is None else
-                                'blocked: ' + snapshot.visibility_error if snapshot.visibility_error else 'eligible')}
-                            print(_encode(plan).decode().rstrip(), flush=True)
-                        else:
-                            try:
-                                _publish(work, state, scope, snapshot, destination, clock)
-                            except _FAULTS as exc:
-                                _fault(state, exc, scope)
-                                return cursor, False
-                            kind = 'checker attempt; tree reclaimed' if scope.attempt is not None else 'lead evidence only'
-                            print(f'workspace archive verified {scope.index_name} ({kind})', flush=True)
-                        # A successful attempt no longer has a tree; a successful
-                        # lead has an index. The next pass can finish another scope
-                        # of this run instead of skipping it until the cursor wraps.
-                        return before_row, True
-                except Retain as exc:
-                    if run is not None:
-                        _fault(state, exc)
-            if retained is not None:
-                retained_scope, exc = retained
-                _fault(state, exc, retained_scope)
+            if _pass(work, destination, run, exact_attempt, cursors, order, clock) is not None:
+                order = order[::-1]
         except _FAULTS as exc:
-            _fault(state, exc)
-            return cursor, False
-    return cursor if len(rows) == SCAN_LIMIT else None, False
+            _fault(None, exc)
+        time.sleep(WATCH_INTERVAL)
 
 
 def main():
@@ -1071,19 +1093,17 @@ def main():
         destination = Destination(args.bucket, args.prefix, args.expected_bucket_owner, args.aws, floor)
         os.nice(10)
     os.umask(0o077)
-    cursor = None
-    while True:
-        try:
-            cursor, done = sweep(args.work.absolute(), destination=destination, run=args.run,
-                                 exact_attempt=args.attempt, after=cursor)
-        except _FAULTS as exc:
-            _fault(None, exc)
-            done = False
-        if args.mode != 'watch':
-            if not done:
-                parser.exit(1, 'no workspace scope completed\n')
-            return
-        time.sleep(WATCH_INTERVAL)
+    work = args.work.absolute()
+    if args.mode == 'watch':
+        _watch(work, destination, args.run, args.attempt)
+        return
+    try:
+        _, done = sweep(work, destination=destination, run=args.run, exact_attempt=args.attempt)
+    except _FAULTS as exc:
+        _fault(None, exc)
+        done = False
+    if not done:
+        parser.exit(1, 'no workspace scope completed\n')
 
 
 if __name__ == '__main__':
