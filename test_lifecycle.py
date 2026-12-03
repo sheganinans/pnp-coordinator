@@ -4,7 +4,7 @@ from base64 import urlsafe_b64decode
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import fcntl
-from hashlib import sha256
+from hashlib import sha1, sha256
 from io import StringIO
 import json
 import os
@@ -570,6 +570,42 @@ class Lifecycle(unittest.TestCase):
                          ("research", 1, row["source_sha256"]))
         self.assertEqual([r["lease"] for r in self.query("SELECT lease FROM dispatched")], [other_lease])
         return research, jobs[other_lease]
+
+    def test_historical_publication_read_recovery_requires_the_exact_research_binding(self):
+        research, other = self._research_and_ordinary_checks()
+        gap = json.loads(research["receipt"])["gap"]
+        source = research["source"]
+        ready = dict(base=research["base"], gap=research["gap"], mode="check", path=gap["file"],
+                     verifier=research["base"], ready_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
+                     git_blob=sha1(b"blob %d\0" % len(source) + source).hexdigest(),
+                     statement_sha256=sha256(gap["statement"].encode()).hexdigest(), validation="pinned-build")
+        commit = "b" * 40
+        self.assertTrue(self.transition(research, "ready", ready=ready))
+        lease = research["lease"]
+        self.assertTrue(self.transition({**research, "phase": "ready"}, "push_pending", commit_sha=commit))
+        self.assertTrue(self.transition({**research, "phase": "push_pending"}, "pushed"))
+        self.assertTrue(self.transition({**research, "phase": "pushed"}, "pr_wait"))
+        self.assertTrue(self.transition({**research, "phase": "pr_wait"}, "blocked",
+                                        message="GitHub GET: command failed (exit 1)"))
+        marker = self.query("SELECT cap_hash FROM lead_job WHERE lease=?", lease)[0]["cap_hash"]
+        exact = (self.work, Path(research["run"]), research["revision"], research["source_sha"], commit)
+
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE lead_job SET cap_hash=? WHERE lease=?", (b"not bound", lease))
+        with patch.object(publisher, "find_push", return_value=True) as read:
+            with self.assertRaisesRegex(desk.DeskError, "live publication job"):
+                lifecycle.reconcile_blocked_push(*exact, now=self.now)
+            read.assert_not_called()
+            self.assertEqual([job["lease"] for job in lifecycle.jobs(
+                self.work, now=self.now, include_publication_read_blocks=True)], [other["lease"]])
+            with desk._local_writer(self.work) as db:
+                db.execute("UPDATE lead_job SET cap_hash=? WHERE lease=?", (marker, lease))
+            blocked = next(job for job in lifecycle.jobs(self.work, now=self.now, include_publication_read_blocks=True)
+                           if job["lease"] == lease)
+            self.assertEqual((blocked["phase"], blocked["provenance"]), ("blocked", "research"))
+            self.assertEqual(lifecycle.reconcile_blocked_push(*exact, now=self.now)["phase"], "pushed")
+        read.assert_called_once()
+        self.assertEqual([row["lease"] for row in self.query("SELECT lease FROM dispatched")], [other["lease"]])
 
     def test_terminal_research_check_waits_for_exact_reap_before_release(self):
         research, other = self._research_and_ordinary_checks()

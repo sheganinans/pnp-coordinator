@@ -101,6 +101,20 @@ class PublishError(RuntimeError):
     """The adapter could not establish the conditions for safe publication."""
 
 
+class ReadUnavailable(PublishError):
+    """An exact read command failed; remote state was not established."""
+
+
+FORK_READBACK_UNAVAILABLE = 'could not reconcile the exact fork ref'
+# Exact diagnostics emitted before a PR reservation by the earlier runner.
+# Do not include POST, local Git, response validation, or compatibility failures.
+HISTORICAL_READ_BLOCKS = (
+    FORK_READBACK_UNAVAILABLE,
+    *(f'GitHub GET: command failed (exit {code})' for code in (1, 2, 4, 124)),
+    *(f'upstream preflight fetch: command failed (exit {code})' for code in (1, 124, 128)),
+)
+
+
 class Rejected(PublishError):
     """The pinned guards or kernel checker rejected the candidate."""
 
@@ -299,9 +313,10 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
         return returncode, output, diagnostic
 
 
-def _ok(result, label):
+def _ok(result, label, *, error=PublishError):
     code, output, _ = result
-    _require(code == 0, f'{label}: command failed (exit {code})')
+    if code != 0:
+        raise error(f'{label}: command failed (exit {code})')
     return output
 
 
@@ -729,7 +744,7 @@ def preflight(work, job, ready, stage):
     desk._guard_stop(work)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
-    out = _ok(result, label)
+    out = _ok(result, label, error=ReadUnavailable)
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
@@ -832,7 +847,8 @@ def find_push(work, job, commit):
     code, output, _ = _ssh_git(work, 'ls-remote', '--exit-code', '--refs', FORK_SSH, ref, deadline=GH_TIMEOUT)
     if code == 2 and not output:
         return False
-    _require(code == 0, 'could not reconcile the exact fork ref')
+    if code != 0:
+        raise ReadUnavailable(FORK_READBACK_UNAVAILABLE)
     _require(output.splitlines() == [f'{commit}\t{ref}'.encode()], 'fork ref differs from the checked commit; refusing to overwrite')
     return True
 
@@ -861,8 +877,9 @@ def _gh_request(method, route, *fields):
     argv = [_tool('gh'), 'api', '--hostname', 'github.com', '--method', method, route]
     for key, value in fields:
         argv += ['-f', f'{key}={value}']
-    return _json(_ok(_exec(argv, label, _network_env(github=True), deadline=GH_TIMEOUT,
-                           cwd=ROOT), label), label)
+    result = _exec(argv, label, _network_env(github=True), deadline=GH_TIMEOUT, cwd=ROOT)
+    error = ReadUnavailable if method == 'GET' else PublishError
+    return _json(_ok(result, label, error=error), label)
 
 
 def _gh(method, route, *fields):
