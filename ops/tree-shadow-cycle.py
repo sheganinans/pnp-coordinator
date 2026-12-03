@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect exact tree snapshots and review changed evidence; never page Ops."""
+"""Collect and review proof-tree evidence; route findings to Proof Ops."""
 import argparse
 import fcntl
 import hashlib
@@ -7,14 +7,60 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 OPS = Path(__file__).resolve().parent
 KEEP = 32
 REPORT = re.compile(r'[a-f0-9]{64}\.json')
+MAIL = ('/home/ace/.local/state/pnp/runtime/python/bin/python3', '-IB',
+        '/usr/local/lib/pnp-coordination/coord_mail.py', 'tree-shadow', 'send')
+
+
+def send_findings(report, origin, ssh_config):
+    commands = []
+    for tree in json.loads(report.read_bytes())['trees']:
+        for finding in tree['findings']:
+            disposition, category = finding['disposition'], finding['category']
+            evidence = ','.join(sorted(finding['evidence']))
+            scope = f"{origin}:{tree['gap']}:{tree['job']}:r{tree['revision']}"
+            key = hashlib.sha256(f'{scope}:{disposition}:{category}:{evidence}'.encode()).hexdigest()
+            commands.append([*MAIL, 'tree-shadow-' + key[:48], 'finding',
+                             f'Shadow {disposition}/{category}; {scope}; events {evidence}.',
+                             '--ref', f'tree transcript {scope} / {evidence}',
+                             '--action', 'Review the evidence; not proof or lease authority.'])
+    if not commands:
+        return
+    if ssh_config is not None:
+        ssh = shutil.which('ssh')
+        if ssh is None:
+            raise ValueError('shadow mail requires ssh')
+        subprocess.run([ssh, '-T', '-F', ssh_config, '-o', 'BatchMode=yes', 'pnp-ec2',
+                        ' && '.join(shlex.join(cmd) for cmd in commands)],
+                       stdout=subprocess.DEVNULL, timeout=25, check=True)
+    else:
+        for command in commands:
+            subprocess.run(command, stdout=subprocess.DEVNULL, timeout=3, check=True)
+
+
+def saved_reports(state):
+    return sorted((p for p in state.iterdir() if REPORT.fullmatch(p.name)
+                   and p.is_file() and not p.is_symlink()), key=lambda p: p.stat().st_mtime_ns)
+
+
+def deliver(args):
+    if not args.mail_origin:
+        return
+    for report in saved_reports(args.state):
+        sent = report.with_suffix('.sent')
+        if not sent.exists():
+            send_findings(report, args.mail_origin, args.mail_ssh_config)
+            sent.touch(mode=0o600, exist_ok=False)
 
 
 def run(args):
@@ -34,6 +80,9 @@ def run(args):
         if args.job:
             command.extend(('--job', args.job))
         capsule = subprocess.check_output(command, timeout=30)
+        if json.loads(capsule)['coverage']['ledger'] == 'unavailable':
+            time.sleep(0.5)
+            capsule = subprocess.check_output(command, timeout=30)
         data = json.loads(capsule)
         if data.get('schema') != 1 or not isinstance(data.get('trees'), list):
             raise ValueError('unknown capsule schema')
@@ -42,6 +91,7 @@ def run(args):
             raise ValueError(f"shadow input unavailable: ledger={coverage['ledger']}, sessions={coverage['sessions']}")
         trees = data['trees']
         if not coverage['trees_with_events']:
+            deliver(args)
             print(f"tree-shadow: no bound tree evidence to review ({coverage['selected']} ledger selections)", flush=True)
             return
         # Moving counters are not new evidence on every tick. Cross only the
@@ -56,6 +106,7 @@ def run(args):
         token = hashlib.sha256(serialized).hexdigest()
         report = args.state / (token + '.json')
         if report.is_file():
+            deliver(args)
             print(f'tree-shadow: unchanged evidence ({len(trees)} trees)', flush=True)
             return
         with tempfile.TemporaryDirectory(prefix='.review.', dir=args.state) as scratch:
@@ -68,11 +119,10 @@ def run(args):
             subprocess.run(call, check=True, timeout=100)
         if not report.is_file() or report.stat().st_size == 0:
             raise ValueError('reviewer did not publish a report')
-        reports = [p for p in args.state.iterdir() if REPORT.fullmatch(p.name)
-                   and p.is_file() and not p.is_symlink()]
-        reports.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for old in reports[KEEP:]:
+        deliver(args)
+        for old in saved_reports(args.state)[:-KEEP]:
             old.unlink()
+            old.with_suffix('.sent').unlink(missing_ok=True)
         print(f'tree-shadow: validated shadow report for {len(trees)} trees: {report.name}', flush=True)
 
 
@@ -83,7 +133,13 @@ def main():
     parser.add_argument('--model', required=True)
     parser.add_argument('--profile')
     parser.add_argument('--job')
-    run(parser.parse_args())
+    parser.add_argument('--mail-origin', choices=('main', 'laptop'), default=os.getenv('PNP_SHADOW_MAIL_ORIGIN'))
+    parser.add_argument('--mail-ssh-config', default=os.getenv('PNP_SHADOW_MAIL_SSH_CONFIG') or None)
+    args = parser.parse_args()
+    if ((args.mail_origin == 'laptop') != (args.mail_ssh_config is not None)
+            or (args.mail_origin and args.job)):
+        parser.error('laptop mail requires pinned SSH config; historical exact-job runs cannot mail')
+    run(args)
 
 
 if __name__ == '__main__':
