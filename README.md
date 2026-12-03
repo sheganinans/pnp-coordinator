@@ -351,6 +351,8 @@ Checker trees may have the base sparse layout plus the verifier's sorted literal
 
 Archive reads rank qualifying releases in one request pass without a desk schema migration. Their SQLite lock wait is 50 ms and VM budget is one second; busy or over-budget snapshots defer archival without advancing past unseen work. Close snapshots before hashing, process inspection or network calls. Benchmark query changes on a private consistent backup, not through broad live scans; an SSH client timeout does not prove its remote reader exited.
 
+A busy shared `run-prune.lock` is a named archive admission deferral before SQLite or archive-state access; it preserves the cursor and retries only on the existing watch cadence. Unsafe desk-directory permissions and other desk errors remain faults. This does not change custody, S3 writes or eviction gates.
+
 The persistent low-priority service recipe is `ops/pnp-ec2-workspace-archive.service`; enable that absolute unit path with `systemctl --user enable --now`. On this host only, an otherwise uninspectable process set can be checked afresh through the root-owned `/run/pnp-archive-visibility.sock`. The client requires the exact canonical run/stage pair and a root peer, and accepts only a fresh exact `clear` response; busy, unavailable or malformed responses retain the tree. The broker grants no mutation or sudo authority.
 
 Historical run symlinks and missing directories are retained and skipped, never followed; they must not starve a later eligible local checker tree.
@@ -372,6 +374,8 @@ Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2
 If Main already has a broad journal receiver, use `grep --line-buffered -E -f ops/ops-journal-alerts.ere` as its filter. Keep the same unit sources and separate narrow desk parser; do not add a follower or enable duplicate notifications for those units.
 
 Fatal scheduler private-state/I/O messages, redacted `schedule state failure` lines, and desk/dispatch/lifecycle service exits also page Ops. These failures may contain neither lowercase `failed` nor `error`; retain the explicit fatal-message patterns.
+
+On a scheduler fatal state failure, an adjacent redacted line records only the exception class, last coordinator frame and numeric OS/SQLite code—not exception text, arguments, source lines or private paths. New logging code takes effect at the next qualified scheduler replacement; do not restart live scheduling solely to diagnose an older generic line.
 
 To replace the broad receiver after the harness disables `notify`, use the one-shot `ops/ops-journal-wait.py` fallback. Its source allowlist is limited to core proof-loop maintenance services. It reads the current boot's user journal and applies the same ERE to native `short-iso` output. It commits at most 16 journal entries at a time; matching lines stay ordered in one pending page, identified by the page's exact last `__CURSOR`. A page may end on a nonmatching entry. The cursor and any pending lines are durable before the job completes; completing a job does not acknowledge the page or prove a turn ran.
 

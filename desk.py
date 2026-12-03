@@ -1597,8 +1597,24 @@ def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sl
         return code
     except (DeskError, _UpstreamStopped) as exc:
         print(exc, file=sys.stderr)
-    except (ValueError, OSError, sqlite3.Error, RecursionError):
+    except (ValueError, OSError, sqlite3.Error, RecursionError) as exc:
         print("invalid private file or state I/O failure; inspect status before acting", file=sys.stderr)
+        if args.command == "schedule":
+            # Log the last coordinator frame, never exception text, arguments,
+            # or source lines: those may contain paths, receipts, or tokens.
+            root = Path(__file__).absolute().parent
+            trace = exc.__traceback__
+            location = "unknown"
+            while trace is not None:
+                code = trace.tb_frame.f_code
+                file = Path(code.co_filename).absolute()
+                if file.parent == root:
+                    location = f"{file.name}:{code.co_name}:{trace.tb_lineno}"
+                trace = trace.tb_next
+            number = getattr(exc, "sqlite_errorcode", None) if isinstance(exc, sqlite3.Error) else (
+                exc.errno if isinstance(exc, OSError) else None)
+            print(f"schedule state failure: {type(exc).__name__} at {location}; "
+                  f"code={number if type(number) is int else '-'}", file=sys.stderr)
     return 2
 
 
