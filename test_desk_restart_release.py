@@ -1,4 +1,5 @@
 """Offline exact restart-503 release recovery; no real desk calls."""
+from argparse import Namespace
 import json
 from pathlib import Path
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import desk
-from test_desk import receipt, reply
+from test_desk import StopSchedule, receipt, reply
 
 RESTART = {"error": "the desk could not answer (it restarted while answering). Ask /desk/lease before taking again if you asked for a lease; otherwise try again in a moment.", "retry_after_s": 2}
 
@@ -44,19 +45,37 @@ class RestartRelease(unittest.TestCase):
         with desk.writer(self.work) as db:
             return desk._recover_restart_release(db, self.work, self.a, lambda: self.now, transport)
 
+    def arm(self, **authority):
+        path = self.work / 'authority.json'
+        path.write_text(json.dumps(self.a | {'handoff': 'offline fixture'} | authority))
+        path.chmod(0o600)
+        with desk.writer(self.work) as db, db:
+            db.execute('UPDATE intake SET armed=1')
+
     def rows(self):
         with desk.writer(self.work) as db:
             return [dict(r) for r in db.execute('SELECT * FROM request ORDER BY rowid')]
 
     def test_live_repeat_ack_restores_admission_preserves_original(self):
+        program = 'a' * 64
+        raw = json.dumps(RESTART, indent=2).encode() + b'\n'
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE request SET reason='exhausted',body=? WHERE id='original'", (raw,))
+            db.execute("UPDATE release_queue SET reason='exhausted',program=?", (program,))
+        ack = reply({'released': 'L-meta-1', 'reason': 'exhausted'})
         self.assertTrue(self.step(reply(self.observation())))
-        self.assertFalse(self.step(reply({'released': 'L-meta-1', 'reason': 'other'})))
+        self.assertFalse(self.step(ack))
         self.now += 5
-        self.assertTrue(self.step(reply({'released': 'L-meta-1', 'reason': 'other'})))
-        self.assertEqual([c[0] for c in self.calls], ['lease', 'release'])
+        self.assertTrue(self.step(ack))
+        self.assertEqual(self.calls, [
+            ('lease', {'id': self.token}),
+            ('release', {'lease': self.token, 'reason': 'exhausted', 'program': program}),
+        ])
         rows = self.rows()
         self.assertEqual(rows[0]['outcome'], 'inactive')
-        self.assertEqual(json.loads(rows[0]['body']), RESTART)
+        self.assertEqual(rows[0]['body'], raw)
+        self.assertEqual(json.loads(rows[0]['evidence'])['original_outcome'], 'unknown')
+        self.assertEqual(rows[-1]['body'], ack.body)
         self.assertEqual(rows[-1]['outcome'], 'released')
         with desk.writer(self.work) as db:
             self.assertFalse(desk._blocking_pending(db))
@@ -85,13 +104,20 @@ class RestartRelease(unittest.TestCase):
                 self.now += 5
                 self.assertFalse(self.step(OSError('must not send')))
                 self.assertIsNone(self.rows()[0]['outcome'])
-        self.assertTrue(all(c[0] == 'lease' for c in self.calls))
+        self.assertEqual([c[0] for c in self.calls], ['lease'] * 5)
 
     def test_second_503_requires_new_readback(self):
+        self.arm()
+        start = self.now
         self.step(reply(self.observation()))
         self.now += 5
         self.step(reply(RESTART, 503))
         self.now += 5
+        self.assertFalse(self.step(OSError('must not reuse old observation')))
+        state = desk.status(self.work, self.now)
+        self.assertEqual(len(state['fenced_releases']), 2)
+        self.assertEqual(desk._schedule_plan(state, self.now).action.command, 'next')
+        self.now = start + desk.RESTART_READBACK_INTERVAL
         self.step(reply(self.observation(live=False)))
         self.now += 5
         self.step(OSError('must not send'))
@@ -125,12 +151,7 @@ class RestartRelease(unittest.TestCase):
         self.assertEqual(self.rows()[0]['outcome'], 'inactive')
 
     def test_scheduler_recovers_then_resumes_intake_without_worker_drain(self):
-        from test_desk import StopSchedule
-        path = self.work / 'authority.json'
-        path.write_text(json.dumps(self.a | {'handoff': 'offline fixture'}))
-        path.chmod(0o600)
-        with desk.writer(self.work) as db, db:
-            db.execute('UPDATE intake SET armed=1')
+        self.arm()
         def transport(action, params):
             self.calls.append((action, params))
             if action == 'lease':
@@ -150,6 +171,121 @@ class RestartRelease(unittest.TestCase):
                                with_hard=False, level='solid', proof_default=True)
         self.assertEqual([c[0] for c in self.calls], ['lease', 'release', 'next'])
         self.assertEqual(self.rows()[0]['outcome'], 'inactive')
+
+    def test_repeated_readback_failures_leave_turns_for_unrelated_work_across_restart(self):
+        self.arm(worker_slots=3)
+        start = self.now
+        held, handing_back = receipt(2), receipt(3)
+        held_id, release_id = held['lease']['id'], handing_back['lease']['id']
+        with desk.writer(self.work) as db, db:
+            for grant in (held, handing_back):
+                db.execute('INSERT INTO lease(id,gap,receipt,expiry,beat) VALUES(?,?,?,?,?)',
+                           (grant['lease']['id'], grant['gap']['id'], reply(grant).body,
+                            start + 1000, start - desk.BEAT_INTERVAL))
+            db.execute('INSERT INTO release_queue VALUES(?,?,?,?)', (release_id, 'other', None, start))
+        events = []
+        probes = 0
+
+        def transport(action, params):
+            nonlocal probes
+            events.append((self.now - start, action))
+            if action == 'lease':
+                self.assertEqual(params, {'id': self.token})
+                probes += 1
+                if probes == 1:
+                    self.now += 7  # A completed timeout also sets the transport floor.
+                    raise TimeoutError
+                if probes == 2:
+                    return reply({}, 502)
+                if probes == 3:
+                    return reply({'retry_after_s': 40}, 429)
+                raise StopSchedule
+            if action == 'release':
+                self.assertEqual(params, {'lease': release_id, 'reason': 'other'})
+                return reply({'released': 'L-meta-3', 'reason': 'other'})
+            if action == 'beat':
+                self.assertEqual(params, {'lease': held_id})
+                return reply({'lease': held['lease']})
+            self.assertEqual(action, 'next')
+            self.assertEqual(params, {'handle': desk.HANDLE, 'another': '1', 'kind': 'prove', 'level': 'solid'})
+            return reply({'gap': None})
+
+        def advance(delay):
+            self.now += max(delay, 0.25)
+            self.assertLess(self.now, start + 130, 'scheduler starved recovery or normal work')
+
+        def stop_after_failure(delay):
+            if probes:
+                with desk.writer(self.work):  # No transport lock held while waiting.
+                    raise StopSchedule
+            advance(delay)
+
+        with patch.object(desk.upstream, 'available', return_value=False):
+            for sleep in (stop_after_failure, advance):  # Restart from the same durable journal.
+                with self.assertRaises(StopSchedule):
+                    desk._schedule(self.work, lambda: self.now, transport, sleep,
+                                   with_hard=True, level='solid', proof_default=False)
+        self.assertEqual(events[:4], [(0, 'release'), (5, 'beat'), (10, 'lease'), (22, 'next')])
+        self.assertEqual([at for at, action in events if action == 'lease'], [10, 47, 77, 122])
+        self.assertEqual(events[-2:], [(117, 'next'), (122, 'lease')])
+        self.assertIn((52, 'next'), events)
+        self.assertIsNone(self.rows()[0]['outcome'])
+
+        self.now += desk.SPACING
+        self.arm(worker_slots=2)
+        state = desk.status(self.work, self.now)
+        self.assertEqual(state['fenced_releases'], ['original'])
+        self.assertEqual(desk._schedule_plan(state, self.now).blocker, 'at_capacity')
+        with desk.writer(self.work) as db:
+            for command in ('beat', 'release'):
+                with self.assertRaisesRegex(desk.DeskError, 'target has an unresolved request'):
+                    desk.dispatch(db, Namespace(command=command, gap='L-meta-1'), self.a,
+                                  lambda: self.now, transport)
+
+    def test_interrupted_readback_reserves_the_retry_interval(self):
+        with desk.writer(self.work) as db, self.assertRaises(StopSchedule):
+            def interrupted(*_):
+                raise StopSchedule
+            desk._recover_restart_release(db, self.work, self.a, lambda: self.now, interrupted)
+        self.assertIsNone(self.rows()[-1]['received'])
+        self.now += desk.SPACING
+        self.assertFalse(self.step(OSError('too early after crash')))
+        self.now += desk.RESTART_READBACK_INTERVAL - desk.SPACING
+        self.assertTrue(self.step(reply(self.observation(live=False))))
+        self.assertEqual([r['action'] for r in self.rows()], ['release', 'lease', 'lease'])
+
+    def test_ended_readback_reconciles_only_the_superseded_generation(self):
+        self.arm()
+        newer = self.grant | {'lease': receipt(2)['lease']}
+        with desk.writer(self.work) as db:
+            code, _ = desk.dispatch(db, Namespace(command='next', hard=False), self.a, lambda: self.now,
+                                    lambda *_: reply(newer), schedule_work=self.work)
+        self.assertEqual(code, 0)
+        self.now += desk.SPACING
+        self.assertTrue(self.step(reply(self.observation(live=False))))
+        self.now += desk.SPACING
+        self.assertTrue(self.step(OSError('must not send')))
+        self.assertEqual([c[0] for c in self.calls], ['lease'])
+        self.assertEqual(self.rows()[0]['outcome'], 'inactive')
+        with desk.writer(self.work) as db:
+            self.assertEqual([r['id'] for r in desk.held(db)], [newer['lease']['id']])
+
+    def test_wrong_journal_generation_and_unknown_writes_are_not_isolated(self):
+        self.arm()
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE request SET gap='L-meta-2' WHERE id='original'")
+        self.assertFalse(self.step(OSError('must not read another generation')))
+        for action in ('release', 'beat', 'next'):
+            with self.subTest(action=action):
+                if action != 'release':
+                    with desk.writer(self.work) as db, db:
+                        db.execute("DELETE FROM release_queue")
+                        gap, lease = ('L-meta-1', self.token) if action == 'beat' else (None, None)
+                        db.execute("UPDATE request SET action=?,gap=?,lease=?,status=NULL,received=NULL,body=NULL",
+                                   (action, gap, lease))
+                state = desk.status(self.work, self.now)
+                self.assertNotIn('fenced_releases', state)
+                self.assertEqual(desk._schedule_plan(state, self.now).blocker, 'pending_request')
 
     def test_other_503_is_not_retried(self):
         with desk.writer(self.work) as db, db:

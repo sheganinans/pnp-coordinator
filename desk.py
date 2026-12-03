@@ -71,6 +71,9 @@ BEAT_INTERVAL = 600
 POLL_INTERVAL = 5
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
+RESTART_READBACK_INTERVAL = 30
+_RESTART_ERROR = ("the desk could not answer (it restarted while answering). Ask /desk/lease before taking again "
+                  "if you asked for a lease; otherwise try again in a moment.")
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -333,21 +336,33 @@ def _quarantine_next(db, rid, now):
     return True
 
 
+def _is_restart_release(row):
+    if row["action"] != "release" or row["status"] != 503 or row["received"] is None or row["body"] is None:
+        return False
+    try:
+        body = research_signal.read_object(row["body"])
+    except (ValueError, RecursionError):
+        return False
+    return body.get("error") == _RESTART_ERROR and not body.keys() & {"released", "lease", "gap"}
+
+
 def _lease_fences(db):
     # A pending request still fences its exact generation. The sole transport
     # lock prevents a fresh send until the previous call has ended.
-    return {r["lease"]: r for r in db.execute("""
-        SELECT r.id,r.lease,r.gap,r.sent,r.action,l.expiry FROM request r JOIN lease l ON l.id=r.lease AND l.gap=r.gap
+    return [r for r in db.execute("""
+        SELECT r.id,r.lease,r.gap,r.sent,r.action,r.status,r.received,r.body,l.expiry
+        FROM request r JOIN lease l ON l.id=r.lease AND l.gap=r.gap
         WHERE r.action IN ('beat','release') AND r.outcome IS NULL
           AND (l.closed IS NULL OR l.closed='superseded')
           AND ((r.action='release' AND r.status IS NULL AND r.received IS NULL AND r.body IS NULL)
-            OR (r.status=500 AND r.received IS NOT NULL AND r.body=?))
+            OR (r.status=500 AND r.received IS NOT NULL AND r.body=?)
+            OR (r.action='release' AND r.status=503 AND r.received IS NOT NULL))
         ORDER BY r.sent,r.id
-    """, (b"error code: 1101\n",))}
+    """, (b"error code: 1101\n",)) if r["status"] != 503 or _is_restart_release(r)]
 
 
 def _isolated_requests(db, fences):
-    return set(_quarantine_rows(db)) | {r["id"] for r in fences.values()}
+    return set(_quarantine_rows(db)) | {r["id"] for r in fences}
 
 
 def _slots_used(active, pending):
@@ -516,10 +531,11 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                 if _intake_detail:
                     out["last_intake"] = _intake_summary(latest, body)
                 fences = _lease_fences(db)
+                by_lease = {r["lease"]: r for r in fences}
                 out["active"] = []
                 for row in db.execute("SELECT id,gap,expiry,beat FROM lease WHERE closed IS NULL ORDER BY gap"):
                     lease = {key: row[key] for key in ("gap", "expiry", "beat")}
-                    if fence := fences.get(row["id"]):
+                    if fence := by_lease.get(row["id"]):
                         lease[f"{fence['action']}_fenced"] = fence["id"]
                     out["active"].append(lease)
                 out["pending_on_active"] = [r[0] for r in db.execute("""
@@ -527,7 +543,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                     AND EXISTS (SELECT 1 FROM request r WHERE r.lease=l.id AND r.outcome IS NULL)
                 """)]
                 for action in ("beat", "release"):
-                    incidents = [r["id"] for r in fences.values() if r["action"] == action]
+                    incidents = [r["id"] for r in fences if r["action"] == action]
                     if incidents:
                         out[f"fenced_{action}s"] = incidents
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatched'").fetchone():
@@ -792,7 +808,7 @@ def apply_reply(db, req, reply, received, a, now, *, level=None, proof_default=F
         require(not db.execute(
             "SELECT id FROM lease WHERE id=? UNION ALL SELECT id FROM retired WHERE id=?", (token, token)).fetchone(),
             "duplicate or retired lease identity")
-        fences = _lease_fences(db)
+        fences = {r["lease"]: r for r in _lease_fences(db)}
         active = held(db)
         for old in active:
             if old["gap"].replace("-", "_") != gap.replace("-", "_"):
@@ -919,7 +935,7 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
     proof_default = False
     isolated = set()
     if action == "next":
-        fences = _lease_fences(db) if scheduled else {}
+        fences = _lease_fences(db) if scheduled else ()
         isolated = _isolated_requests(db, fences) if scheduled else set()
         if not scheduled:
             limit = _intake_capacity(db, a)["effective"]
@@ -1343,21 +1359,21 @@ def _regular_schedule_plan(state, now, pending):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
 
 
-def _recover_restart_release(db, work, a, clock, transport):
+def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=False):
     """Repeat only upstream's explicitly safe release, after exact readback."""
     now = clock()
     if now < _turn_at(db, a["not_before"]):
         return False
     rows = db.execute("SELECT * FROM request WHERE outcome IS NULL ORDER BY sent,id").fetchall()
-    restart = ("the desk could not answer (it restarted while answering). Ask /desk/lease before taking again "
-               "if you asked for a lease; otherwise try again in a moment.")
+    probe = None
     for original in rows:
-        body = response_object(original["body"])
-        if original["action"] != "release" or original["status"] != 503 or not body or body.get("error") != restart:
+        if not _is_restart_release(original) or original["lease"] in a["retired"]:
             continue
         pending = [r for r in rows if r["lease"] == original["lease"]]
-        if any(r["action"] != "release" or r["reason"] != original["reason"]
-               or r["status"] != 503 or response_object(r["body"]) != body for r in pending):
+        if pending[0]["id"] != original["id"] or any(
+            r["gap"] != original["gap"] or r["reason"] != original["reason"] or not _is_restart_release(r)
+            for r in pending
+        ):
             continue
         lease = db.execute("SELECT * FROM lease WHERE id=? AND gap=?",
                            (original["lease"], original["gap"])).fetchone()
@@ -1365,9 +1381,9 @@ def _recover_restart_release(db, work, a, clock, transport):
                             (original["lease"],)).fetchone()
         if lease is not None and lease["closed"] is not None:
             confirmed = db.execute(
-                "SELECT id FROM request WHERE lease=? AND action='release' AND reason=? "
+                "SELECT id FROM request WHERE lease=? AND gap=? AND action='release' AND reason=? "
                 "AND sent>=? AND outcome IN ('released','gone') ORDER BY rowid DESC LIMIT 1",
-                (original["lease"], original["reason"], original["sent"])).fetchone()
+                (original["lease"], original["gap"], original["reason"], original["sent"])).fetchone()
             if confirmed is not None:
                 evidence = json.dumps({"confirmed_release": confirmed["id"], "original_outcome": "unknown"})
                 with db:
@@ -1375,32 +1391,33 @@ def _recover_restart_release(db, work, a, clock, transport):
                         db.execute("UPDATE request SET outcome='inactive',evidence=? WHERE id=?",
                                    (evidence, request["id"]))
                 return True
-            continue
+            if lease["closed"] != "superseded":
+                continue
         if lease is None or queued is None or queued["reason"] != original["reason"] or _publication_busy(db, original["lease"]):
             continue
-        readback = db.execute("SELECT * FROM request WHERE action='lease' AND lease=? ORDER BY rowid DESC LIMIT 1",
-                              (original["lease"],)).fetchone()
-        if (readback is None or readback["received"] is None or readback["sent"] < max(r["sent"] for r in pending)
-                or now - readback["received"] > 30 or readback["status"] != 200):
-            rid = secrets.token_hex(12)
-            # Read-only custody and pacing survive a crash without creating an unknown write.
-            with db:
-                db.execute("INSERT INTO request(id,action,gap,lease,sent,floor,outcome) VALUES(?,?,?,?,?,?,?)",
-                           (rid, "lease", original["gap"], original["lease"], now, now + SPACING, "read_only"))
+        readback = db.execute("""
+            SELECT rowid,* FROM request WHERE action='lease' AND lease=? AND gap=? ORDER BY rowid DESC LIMIT 1
+        """, (original["lease"], original["gap"])).fetchone()
+        observed = None
+        if (readback is not None and readback["status"] == 200 and readback["body"] is not None
+                and readback["received"] is not None and readback["sent"] <= readback["received"] <= now
+                and now - readback["received"] <= REQUEST_TIMEOUT
+                and db.execute("""
+                    SELECT 1 FROM request WHERE rowid>? AND action='release' AND lease=? AND gap=? LIMIT 1
+                """, (readback["rowid"], original["lease"], original["gap"])).fetchone() is None):
             try:
-                response = transport("lease", {"id": original["lease"]})
-            except (OSError, http.client.HTTPException):
-                return True
-            received = clock()
-            with db:
-                db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
-                           (received, response.status, response.body, received + SPACING, rid))
-            return True
-        observed = response_object(readback["body"])
-        receipt = response_object(lease["receipt"])
-        if (not observed or observed.get("lease") != original["lease"] or observed.get("gap") != original["gap"]
-                or observed.get("handle") != a["handle"] or type(observed.get("live")) is not bool or not receipt
-                or observed.get("terms") != receipt.get("lease", {}).get("terms")):
+                observed = research_signal.read_object(readback["body"])
+            except (ValueError, RecursionError):
+                pass
+        receipt_lease = (response_object(lease["receipt"]) or {}).get("lease")
+        terms = receipt_lease.get("terms") if isinstance(receipt_lease, dict) else None
+        if (not isinstance(terms, dict) or not observed or observed.get("lease") != original["lease"]
+                or observed.get("gap") != original["gap"] or observed.get("handle") != a["handle"]
+                or type(observed.get("live")) is not bool or observed.get("terms") != terms):
+            # Among outstanding releases, try the least recently probed generation.
+            last = readback["sent"] if readback is not None else -math.inf
+            if probe is None or last < probe[0]:
+                probe = last, original
             continue
         evidence = json.dumps({"lease_readback": readback["id"], "original_outcome": "unknown",
                                "authority": "https://pequalnp.com/join.txt"})
@@ -1420,12 +1437,11 @@ def _recover_restart_release(db, work, a, clock, transport):
             with db:
                 db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
                            (received, response.status, response.body, rid))
-            request = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
-            try:
-                with db:
+                request = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
+                try:
                     finish(db, request, response, received, a, clock(), evidence, work=work)
-            except DeskError:
-                return True
+                except DeskError:
+                    return True
             if response.status != 410 and not 200 <= response.status < 300:
                 return True
         # Ended custody does not establish whether any earlier release executed.
@@ -1437,7 +1453,39 @@ def _recover_restart_release(db, work, a, clock, transport):
                            (evidence, request["id"]))
         print(f"reconciled restart release {original['gap']}; original outcome remains unknown", flush=True)
         return True
-    return False
+    if probe is None:
+        return False
+    # Pace new observations across all targets. The journal also covers an
+    # interrupted GET, so restarting does not reset its turn or this interval.
+    last = db.execute("""
+        SELECT rowid,coalesce(received,sent) FROM request WHERE action='lease' ORDER BY rowid DESC LIMIT 1
+    """).fetchone()
+    if last is not None:
+        if now < last[1] + RESTART_READBACK_INTERVAL:
+            return False
+        # A long 429 can consume the whole interval. Give ready intake a turn
+        # after the previous GET even when the cooldown has already elapsed.
+        if intake_ready and db.execute(
+            "SELECT 1 FROM request WHERE rowid>? AND action='next' LIMIT 1", (last[0],)
+        ).fetchone() is None:
+            return False
+    original = probe[1]
+    rid = secrets.token_hex(12)
+    with db:
+        db.execute("INSERT INTO request(id,action,gap,lease,sent,floor,outcome) VALUES(?,?,?,?,?,?,?)",
+                   (rid, "lease", original["gap"], original["lease"], now, now + SPACING, "read_only"))
+    try:
+        response = transport("lease", {"id": original["lease"]})
+    except (OSError, http.client.HTTPException):
+        response = None
+    completed = clock()
+    status, body = (None, None) if response is None else (response.status, response.body)
+    retry_at = _server_retry_at(status, completed, response_object(body)) if status == 429 else 0
+    with db:
+        db.execute("UPDATE request SET received=?,status=?,body=?,floor=?,outcome=? WHERE id=?",
+                   (completed, status, body, max(completed + SPACING, retry_at),
+                    "rate_limited" if status == 429 else "read_only", rid))
+    return True
 
 
 def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default):
@@ -1482,9 +1530,13 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 with writer(work, blocking=True) as db:
                     _resume_saved_replies(db, authority(work), clock(), work, attempted_recovery)
                 continue
-            if any(req["action"] == "release" and req["status"] == 503 for req in state["pending"]):
+            plan = _schedule_plan(state, now)
+            if (now >= state["turn_at"] and (plan.action is None or plan.action.command == "next")
+                    and any(req["action"] == "release" and req["status"] == 503 for req in state["pending"])):
                 with writer(work, blocking=True) as db:
-                    if _recover_restart_release(db, work, authority(work), clock, transport):
+                    if _recover_restart_release(
+                        db, work, authority(work), clock, transport, intake_ready=plan.action is not None
+                    ):
                         continue
             alerts = {}
             for lease in state["active"]:
@@ -1498,7 +1550,6 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 if reported.get(gap) != alerts[gap]:
                     print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
             reported = alerts
-            plan = _schedule_plan(state, now)
             if plan.action is None:
                 # State can change on arm/disarm, renewal, recovery or release.
                 # Recheck locally without holding the writer while asleep.
