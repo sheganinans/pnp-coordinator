@@ -79,6 +79,16 @@ class ObservationError(RuntimeError):
     """The available evidence could not be checked without guessing."""
 
 
+class WorkflowReviewRequired(ObservationError):
+    def __init__(self, base, blob):
+        super().__init__('authoritative workflow source needs review')
+        self.base, self.blob = base, blob
+
+
+class ScanReadUnavailable(ObservationError):
+    """A failed scan API operation identified only by a sanitized resource."""
+
+
 def get(route, *, log=False, missing=False, deadline=None):
     label = 'GitHub read'
     argv = [publish._tool('gh'), 'api', '--hostname', 'github.com', '--method', 'GET']
@@ -355,9 +365,11 @@ def observe(work, run, evidence, api):
         return
     base = run['head_sha']
     source = api(f'contents/{WORKFLOW}?ref={base}')
-    if (source.get('type'), source.get('path')) != ('file', WORKFLOW) or (
-            source.get('sha') not in REVIEWED_WORKFLOW_BLOBS):
-        raise ObservationError('authoritative workflow source needs review')
+    blob = source.get('sha')
+    if (source.get('type'), source.get('path')) != ('file', WORKFLOW) or not exact_sha(blob):
+        raise ObservationError('invalid authoritative workflow source identity')
+    if blob not in REVIEWED_WORKFLOW_BLOBS:
+        raise WorkflowReviewRequired(base, blob)
     if not exact_open_pr(api, number, job):
         return
     run_path = Path(job['run'])
@@ -467,6 +479,19 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
             except FAILED_READ:
                 issues.append(f'run-{run_id}-unavailable')
     fresh = {}
+
+    def read(route, **options):
+        try:
+            return api(route, **options)
+        except FAILED_READ:
+            # Only public numeric Actions routes and fixed labels enter diagnostics.
+            path = route.partition('?')[0]
+            if re.fullmatch(r'actions/(?:runs/[0-9]+/attempts/[0-9]+/jobs|jobs/[0-9]+/logs)', path):
+                resource = path
+            else:
+                resource = 'workflow-source' if path.startswith(f'contents/{WORKFLOW}') else 'upstream-state'
+            raise ScanReadUnavailable(resource) from None
+
     considered = 0
     for run in checks:
         if deadline is not None and time.monotonic() >= deadline:
@@ -479,13 +504,17 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
             continue
         key = (run['id'], run['run_attempt'])
         try:
-            evidence = seen[key] if key in seen and trusted_run(run) else probe(run, api)
+            evidence = seen[key] if key in seen and trusted_run(run) else probe(run, read)
             fresh[key] = evidence
             targets = hints.get(run['id'])
             if evidence is not None and (targets is None or evidence['pr'] in targets):
-                observe(work, run, evidence, api)
+                observe(work, run, evidence, read)
+        except WorkflowReviewRequired as exc:
+            issues.append(f'run-{key[0]}-attempt-{key[1]}-workflow-unreviewed:{exc.base}:{exc.blob}')
+        except ScanReadUnavailable as exc:
+            issues.append(f'run-{key[0]}-attempt-{key[1]}-github-read-unavailable:{exc}')
         except FAILED_READ:
-            issues.append(f'run-{run["id"]}-rejection-not-corroborated')
+            issues.append(f'run-{key[0]}-rejection-not-corroborated')
     seen.clear()
     seen.update(fresh)
     notices, withheld = pending(work, api)
@@ -792,6 +821,7 @@ def main(argv=None):
         else:
             seen, emitted = {}, set()
             latest, feedback_issues = 0, ()
+            rejection_issues = ([], [])
             colocated_alerts = WORK / 'github-alerts' / 'inbox.sqlite3'
             external_alerts = _feedback_alert_state(WORK, os.environ.get('PNP_GITHUB_ALERT_STATE'))
             print('repair inbox ready', flush=True)
@@ -803,9 +833,11 @@ def main(argv=None):
                     if key not in emitted:
                         print('repair pending ' + json.dumps(item), flush=True)
                         emitted.add(key)
-                if result['issues'] or result['withheld']:
-                    print('repair inbox evidence incomplete; use scan or pending to inspect', file=sys.stderr,
-                          flush=True)
+                current_rejection = (result['issues'], result['withheld'])
+                if any(current_rejection) and current_rejection != rejection_issues:
+                    detail = dict(issues=result['issues'], withheld=result['withheld'])
+                    print('repair inbox evidence incomplete ' + json.dumps(detail), file=sys.stderr, flush=True)
+                rejection_issues = current_rejection
                 try:
                     alert_state = external_alerts or (colocated_alerts if colocated_alerts.is_file() else None)
                     current = tuple(feedback_scan(WORK, alert_state=alert_state))

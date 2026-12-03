@@ -1,6 +1,6 @@
 """Offline exact-head repair tests with a real private journal and fixture GitHub reads."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 from hashlib import sha1, sha256
 from io import StringIO
@@ -165,8 +165,27 @@ class RepairInbox(unittest.TestCase):
                 self.assert_not_retained()
                 self.assertNotIn(JOB_ROUTE, self.reads)
         with patch.dict(self.responses[SOURCE_ROUTE], {'sha': '8' * 40}):
-            self.assertEqual(self.scan()['issues'], [f'run-{RUN}-rejection-not-corroborated'])
+            self.assertEqual(self.scan()['issues'], [f'run-{RUN}-attempt-1-workflow-unreviewed:{BASE}:' + '8' * 40])
             self.assertFalse(inbox.inbox_path(self.work).exists())
+
+    def test_scan_distinguishes_log_read_failure_from_rejection(self):
+        def unavailable():
+            raise inbox.ObservationError('private GitHub payload')
+
+        self.responses[LOG_ROUTE] = unavailable
+        result = self.scan()
+        self.assertEqual(result['issues'], [f'run-{RUN}-attempt-1-github-read-unavailable:{LOG_ROUTE}'])
+        self.assertEqual((result['pending'], result['withheld']), ([], []))
+        self.assertFalse(inbox.inbox_path(self.work).exists())
+        output = StringIO()
+        with (patch.object(inbox, 'WORK', self.work),
+              patch.object(inbox, 'scan', return_value=result),
+              patch.object(inbox, 'feedback_scan', return_value=[]),
+              patch.object(inbox.time, 'sleep', side_effect=[None, KeyboardInterrupt]),
+              redirect_stderr(output), redirect_stdout(StringIO())):
+            self.assertEqual(inbox.main(['watch']), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            'repair inbox evidence incomplete ' + json.dumps(dict(issues=result['issues'], withheld=[]))])
 
     def test_fault_incomplete_wrong_and_stale_checker_evidence(self):
         mutations: tuple[dict[str, Any], ...] = (
