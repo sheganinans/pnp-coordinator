@@ -12,6 +12,7 @@ from unittest.mock import patch
 import desk
 import lifecycle
 import lifecycle_publish as publisher
+import lifecycle_runner
 
 
 NOW = 1_700_000_000.0
@@ -216,3 +217,87 @@ class ResumePublication(unittest.TestCase):
               self.assertRaisesRegex(desk.DeskError, "exact blocked publication read")):
             self.reconcile()
         self.assertEqual(self.row(), dict(before, revision=2))
+
+    def record_unsent_trace(self):
+        self.transition("push_pending", commit_sha=COMMIT, message="Push outcome uncertain")
+        job, = lifecycle.jobs(self.work, now=NOW)
+        stage = lifecycle_runner.Runner(self.work).stage(job)
+        stage.mkdir(parents=True, mode=0o700)
+        trace = publisher.ForkPushTrace()
+        with (patch.object(publisher, "_assert_commit"),
+              patch.object(publisher, "_ssh_git", return_value=(124, b"", b"")) as read,
+              self.assertRaises(publisher.ReadUnavailable)):
+            publisher.push(self.work, job, COMMIT, trace=trace)
+        read.assert_called_once()
+        publisher.record_fork_push(self.work, stage, job, trace)
+        return stage
+
+    def recover_unsent(self):
+        return lifecycle.recover_unsent_push(self.work, self.run_dir, 1, DIGEST, COMMIT, now=NOW + 30)
+
+    def test_exact_unsent_push_resets_once_while_the_lifecycle_lock_is_held(self):
+        stage = self.record_unsent_trace()
+        trace = stage / "fork-push-outcome.json"
+        archived = stage / "fork-push-outcome-not-sent.json"
+        original, before = trace.read_bytes(), self.row()
+        with (desk._desk_lock(self.work, "lifecycle.lock", "lifecycle busy"),
+              patch.object(publisher, "_assert_commit"),
+              patch.object(publisher, "_ssh_git", return_value=(2, b"", b"")) as ssh):
+            self.assertEqual(self.recover_unsent()["phase"], "ready")
+        self.assertEqual(self.row(), dict(before, phase="ready", commit_sha=None, message=None))
+        self.assertEqual(archived.read_bytes(), original)
+        ssh.assert_called_once_with(self.work, "ls-remote", "--exit-code", "--refs", publisher.FORK_SSH,
+                                    f"refs/heads/{GAP}-{DIGEST[:16]}", deadline=publisher.GH_TIMEOUT)
+
+        # Crash after another reservation but before installing its new trace.
+        self.transition("push_pending", commit_sha=COMMIT)
+        self.assertEqual(trace.read_bytes(), original)
+        with (patch.object(publisher, "find_push") as read,
+              self.assertRaisesRegex(desk.DeskError, "already used for this revision")):
+            self.recover_unsent()
+        read.assert_not_called()
+        self.assertEqual(self.row()["phase"], "push_pending")
+
+        job, = lifecycle.jobs(self.work, now=NOW)
+        publisher.record_fork_push(self.work, stage, job,
+                                   publisher.ForkPushTrace(stage="push", outcome="ambiguous", command="started"))
+        self.assertNotEqual(trace.read_bytes(), original)
+        self.assertEqual(archived.read_bytes(), original)
+
+    def test_unsent_recovery_requires_exact_trace_before_remote_read(self):
+        stage = self.record_unsent_trace()
+        trace = stage / "fork-push-outcome.json"
+        original = json.loads(trace.read_bytes())
+        before = self.row()
+        with patch.object(publisher, "find_push", return_value=False) as read:
+            trace.unlink()
+            with self.assertRaisesRegex(publisher.PublishError, "could not read"):
+                self.recover_unsent()
+            for fields in ({"command": "started"}, {"outcome": "ambiguous"}, {"revision": 2},
+                           {"commit": BASE}, {"source_sha256": "0" * 64}, {"run": "different"}):
+                with self.subTest(fields=fields):
+                    trace.write_text(json.dumps(original | fields))
+                    trace.chmod(0o600)
+                    with self.assertRaisesRegex(publisher.PublishError, "never started"):
+                        self.recover_unsent()
+        read.assert_not_called()
+        self.assertEqual(self.row(), before)
+
+    def test_unsent_recovery_preserves_reservation_on_positive_or_raced_read(self):
+        stage = self.record_unsent_trace()
+        before = self.row()
+        with (patch.object(publisher, "find_push", return_value=True),
+              self.assertRaisesRegex(desk.DeskError, "exact fork ref is present")):
+            self.recover_unsent()
+
+        def absent_with_pending_request(*_):
+            with desk._local_writer(self.work) as db:
+                db.execute("INSERT INTO request(id,action,gap,lease,sent,floor) VALUES('pending','beat',?,?,?,?)",
+                           (GAP, LEASE, NOW, NOW))
+            return False
+
+        with (patch.object(publisher, "find_push", side_effect=absent_with_pending_request),
+              self.assertRaisesRegex(desk.DeskError, "same-generation desk request")):
+            self.recover_unsent()
+        self.assertEqual(self.row(), before)
+        self.assertFalse((stage / "fork-push-outcome-not-sent.json").exists())

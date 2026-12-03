@@ -708,6 +708,11 @@ def main():
     reconcile.add_argument('--revision', required=True, type=int)
     reconcile.add_argument('--sha256', required=True, help='SHA-256 of the frozen candidate')
     reconcile.add_argument('--commit', required=True, help='full recorded publication commit SHA')
+    unsent = sub.add_parser('recover-unsent-push', help='restore one proven unsent fork reservation to ready (Main only)')
+    unsent.add_argument('run', type=Path)
+    unsent.add_argument('--revision', required=True, type=int)
+    unsent.add_argument('--sha256', required=True, help='SHA-256 of the frozen candidate')
+    unsent.add_argument('--commit', required=True, help='full reserved publication commit SHA')
     args = p.parse_args()
     try:
         if args.command == 'check-runtime':
@@ -741,6 +746,10 @@ def main():
         if args.command == 'reconcile-blocked-push':
             print(json.dumps(lifecycle.reconcile_blocked_push(desk.WORK, args.run, args.revision,
                                                                args.sha256, args.commit)))
+            return
+        if args.command == 'recover-unsent-push':
+            print(json.dumps(lifecycle.recover_unsent_push(desk.WORK, args.run, args.revision,
+                                                           args.sha256, args.commit)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':

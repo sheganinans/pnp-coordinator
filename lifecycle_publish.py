@@ -945,6 +945,47 @@ def record_fork_push(work, stage, job, trace):
                       'source_sha256': job['source_sha'], 'commit': job['commit_sha'], **asdict(trace)}, durable=True)
 
 
+def fork_not_sent_trace(work, job, *, archive=False):
+    """Read or retain the exact durable trace of a failed pre-push ref lookup."""
+    run = Path(job['run']).name
+    stage = _stage(work, Path(work) / 'verify' / 'lifecycle' / run / str(job['revision']))
+    path = stage / 'fork-push-outcome.json'
+    expected = {'schema': 1, 'run': run, 'revision': job['revision'], 'source_sha256': job['source_sha'],
+                'commit': job['commit_sha'],
+                **asdict(ForkPushTrace(stage='preflight_read', preflight_ref='unknown'))}
+
+    def read_exact(path):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+                info = os.fstat(file.fileno())
+                _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                         'expected a private fork push trace')
+                raw = file.read(4097)
+        except OSError:
+            raise PublishError('could not read the private fork push trace') from None
+        _require(len(raw) <= 4096, 'oversized fork push trace')
+        trace = _json(raw, 'fork push trace')
+        _require(trace == expected and type(trace['schema']) is int and type(trace['revision']) is int,
+                 'expected the exact preflight-read trace proving the push command never started')
+        return raw
+
+    raw = read_exact(path)
+    if archive:
+        saved = stage / 'fork-push-outcome-not-sent.json'
+        try:
+            os.link(path, saved, follow_symlinks=False)
+        except FileExistsError:
+            pass
+        _require(read_exact(saved) == raw, 'archived fork push trace does not match the observed trace')
+        # The original trace was fsynced before publication; make its retained name durable.
+        fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return raw
+
+
 def _gh_request(method, route, *fields):
     label = f'GitHub {method}'
     argv = [_tool('gh'), 'api', '--hostname', 'github.com', '--method', method, route]
