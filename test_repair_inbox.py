@@ -1,9 +1,11 @@
 """Offline exact-head repair tests with a real private journal and fixture GitHub reads."""
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from datetime import datetime
 from hashlib import sha1, sha256
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from typing import Any
 import unittest
@@ -310,11 +312,10 @@ class RepairInbox(unittest.TestCase):
         inline = dict(common, id=13, updated_at=STARTED, commit_id=HEAD, body='Format this line only')
         owner_note = dict(hold, id=14, user={'login': OWNER})
         read = self.feedback_api(comment=(hold, owner_note), review=(review,), inline=(inline,))
-        scan_feedback = inbox.feedback_scan
         out = StringIO()
         with (patch.object(inbox, 'WORK', self.work),
               patch.object(inbox, 'scan', return_value=dict(pending=[], issues=[], withheld=[])),
-              patch.object(inbox, 'feedback_scan', side_effect=lambda work: scan_feedback(work, api=read)),
+              patch.object(inbox, 'get', side_effect=lambda route, **_: read(route)),
               patch.object(inbox.time, 'sleep', side_effect=KeyboardInterrupt),
               redirect_stdout(out)):
             self.assertEqual(inbox.main(['watch']), 0)
@@ -336,6 +337,115 @@ class RepairInbox(unittest.TestCase):
         inbox.feedback_review(self.work, items[1]['id'], 'routed', 'ExactRepairJob')
         self.assertEqual(inbox.feedback_scan(self.work, api=read), [])
         self.assertEqual(inbox.feedback_pending(self.work), items[2:])
+
+    def feedback_alerts(self, *urls):
+        path = self.work / 'github-alerts.sqlite3'
+        with closing(sqlite3.connect(path)) as db, db:
+            # Match the existing live github_alerts.py event table; no producer or network is needed.
+            db.execute('''CREATE TABLE IF NOT EXISTS event (
+                seq INTEGER PRIMARY KEY, at TEXT NOT NULL, url TEXT NOT NULL,
+                revision TEXT NOT NULL, signal TEXT NOT NULL, UNIQUE(at,url,revision))''')
+            db.executemany('''INSERT INTO event(at,url,revision,signal)
+                VALUES (?,?,printf('%064x',(SELECT coalesce(max(seq),0)+1 FROM event)),'participating thread')''',
+                           ((STARTED, url) for url in urls))
+        return path
+
+    def test_watch_prioritizes_changed_owned_prs_with_423_targets(self):
+        now = int(datetime.fromisoformat(STARTED).timestamp())
+        pull = f'{inbox.WEB}/pull/'
+        alerts = self.feedback_alerts(pull + str(PR), pull + str(PR), pull + '999',
+                                     pull + '621#issuecomment-1', f'{inbox.WEB}/issues/620',
+                                     'https://github.com/other/repo/pull/619', pull + '200', pull + '201')
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr,polled) VALUES (?,?)',
+                           ((number, now - 1 if number in (PR, 200, 201) else 1)
+                            for number in (PR, *range(200, 622))))
+        comment = dict(id=45, user={'login': 'someone'}, updated_at=STARTED, author_association='NONE',
+                       body='**REJECTED**; this assertion is not checker evidence')
+        reads = []
+
+        def read(route, **kwargs):
+            number = int(route.split('/')[1])
+            if route == f'pulls/{number}':
+                reads.append(number)
+                self.assertGreater(kwargs['deadline'], 0)
+                return dict(self.pr, number=number, html_url=pull + str(number))
+            return [comment] if route == f'issues/{PR}/comments?per_page=30&page=1' else []
+
+        scan_feedback = inbox.feedback_scan
+        out = StringIO()
+        with (patch.object(inbox, 'WORK', self.work),
+              patch.dict(inbox.os.environ, {'PNP_GITHUB_ALERT_STATE': str(alerts)}),
+              patch.object(inbox.time, 'sleep', side_effect=KeyboardInterrupt),
+              patch.object(inbox, 'scan', return_value=dict(pending=[], issues=[], withheld=[])),
+              patch.object(inbox, 'get', side_effect=read),
+              patch.object(inbox, 'feedback_scan',
+                           side_effect=lambda work, **opts: scan_feedback(work, clock=lambda: now, **opts)),
+              redirect_stdout(out)):
+            self.assertEqual(inbox.main(['watch']), 0)
+        self.assertEqual(reads, [PR, 621, 200])
+        self.assertIn('github feedback pending {"count": 1, "latest": 1}', out.getvalue())
+        item, = inbox.feedback_pending(self.work)
+        self.assertEqual((item['actor'], item['association'], item['event_head'], item['observed_head']),
+                         ('someone', 'NONE', None, HEAD))
+        self.assertNotIn(comment['body'], json.dumps(item))
+        self.assertEqual(inbox.pending(self.work, self.api), ([], []))
+
+        # A queued third PR survives the watch invocation. Another notification for
+        # an unchanged comment rechecks its exact PR but cannot create a new alert.
+        self.feedback_alerts(pull + str(PR))
+        with patch.object(inbox, 'get', side_effect=read):
+            reads.clear()
+            self.assertEqual(inbox.feedback_scan(self.work, clock=lambda: now + 90, alert_state=alerts), [])
+            self.assertEqual(reads, [201, 620, PR])
+            self.assertEqual(inbox.feedback_pending(self.work), [item])
+            reads.clear()
+            self.assertEqual(inbox.feedback_scan(self.work, clock=lambda: now + 180, alert_state=alerts), [])
+            self.assertEqual(reads, [619, 618, 617])
+
+    def test_alert_hint_requires_owned_identity_and_retries_within_shared_budget(self):
+        now = int(datetime.fromisoformat(STARTED).timestamp())
+        alerts = self.feedback_alerts(f'{inbox.WEB}/pull/{PR}')
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr) VALUES (?)', ((200,), (201,)))
+        tick = 0.0
+        slow = True
+        good_pr = self.pr
+        wrong_fork = dict(self.pr, head=dict(self.pr['head'], repo={'full_name': 'other/repo'}))
+        read_pr = self.feedback_api(comment=(dict(id=46, updated_at=STARTED),))
+
+        def read(route, *, deadline):
+            nonlocal tick
+            if route == PR_ROUTE and slow:
+                self.assertLessEqual(deadline, inbox.FEEDBACK_SECONDS / inbox.FEEDBACK_BATCH)
+                tick += deadline
+                raise inbox.ObservationError('GitHub timed out')
+            if route.startswith((PR_ROUTE, f'issues/{PR}/')):
+                return read_pr(route)
+            number = int(route.split('/')[1])
+            if route == f'pulls/{number}':
+                return dict(good_pr, number=number, html_url=f'{inbox.WEB}/pull/{number}')
+            return []
+
+        with (patch.object(inbox.time, 'monotonic', side_effect=lambda: tick),
+              patch.object(inbox, 'get', side_effect=read)):
+            scan = lambda step: inbox.feedback_scan(self.work, clock=lambda: now + step, alert_state=alerts)
+            self.assertEqual(scan(0), [f'{PR}:identity'])
+            with inbox.open_inbox(self.work) as db:
+                self.assertEqual(db.execute('SELECT pr FROM feedback_pr WHERE polled=? ORDER BY pr', (now,)).fetchall(),
+                                 [(PR,), (200,), (201,)])
+            slow = False
+            self.pr = wrong_fork
+            self.assertEqual(scan(90), [f'{PR}:identity'])
+            self.assertEqual(self.reads, [PR_ROUTE])
+            self.assertEqual(inbox.feedback_pending(self.work), [])
+            self.pr = good_pr
+            self.assertEqual(scan(180), [])
+            item, = inbox.feedback_pending(self.work)
+            self.assertEqual((item['url'], item['actor'], item['event_head']),
+                             (f'{inbox.WEB}/pull/{PR}#issuecomment-46', None, None))
 
     def test_feedback_pagination_persists_and_edits_supersede_unread_versions(self):
         first = dict(id=31, user={'login': 'another-user'}, updated_at=STARTED, body='old')

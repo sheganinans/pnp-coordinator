@@ -43,6 +43,9 @@ FEEDBACK_BATCH = 3
 FEEDBACK_PAGE = 30
 FEEDBACK_SECONDS = 20
 FEEDBACK_CLOSED_GRACE = 7 * 86400
+FEEDBACK_HINT_BOOTSTRAP = 1800
+FEEDBACK_HINT_BATCH = 256
+FEEDBACK_HINT_URL = re.compile(re.escape(WEB) + r'/pull/([1-9][0-9]{0,17})')
 FEEDBACK_ROUTES = (
     ('comment', 'issues/{pr}/comments', 'issuecomment-'),
     ('review', 'pulls/{pr}/reviews', 'pullrequestreview-'),
@@ -62,6 +65,10 @@ CREATE TRIGGER IF NOT EXISTS feedback_supersede AFTER INSERT ON feedback BEGIN
     UPDATE feedback SET disposition='superseded'
     WHERE pr=new.pr AND kind=new.kind AND remote=new.remote AND id<new.id AND disposition IS NULL;
 END;
+CREATE TABLE IF NOT EXISTS feedback_hint_cursor (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS feedback_hint (
+    pr INTEGER PRIMARY KEY, seq INTEGER NOT NULL, attempted INTEGER);
 """
 FEEDBACK_DECISIONS = ('no-action', 'settled', 'clarification', 'routed')
 
@@ -483,7 +490,34 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
     return dict(pending=notices, withheld=withheld, runs_considered=considered, bounded=limited, issues=issues)
 
 
-def _feedback_targets(work, now, numbers):
+def _import_feedback_hints(db, path, now):
+    saved = db.execute('SELECT seq FROM feedback_hint_cursor WHERE singleton=1').fetchone()
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as source:
+        if saved is None:
+            source.execute('BEGIN')
+            cutoff = datetime.fromtimestamp(now - FEEDBACK_HINT_BOOTSTRAP, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            rows = source.execute('SELECT seq,url FROM event WHERE at>=? ORDER BY seq LIMIT ?',
+                                  (cutoff, FEEDBACK_HINT_BATCH)).fetchall()
+            last = rows[-1][0] if rows else source.execute('SELECT coalesce(max(seq),0) FROM event').fetchone()[0]
+        else:
+            rows = source.execute('SELECT seq,url FROM event WHERE seq>? ORDER BY seq LIMIT ?',
+                                  (saved[0], FEEDBACK_HINT_BATCH)).fetchall()
+            if not rows:
+                return
+            last = rows[-1][0]
+    # The notification supplies a scheduling hint, not identity or authority.
+    # Advance the feed cursor and coalesce already-enrolled PRs atomically.
+    with db:
+        db.executemany('''INSERT INTO feedback_hint(pr,seq)
+            SELECT pr,? FROM feedback_pr WHERE pr=?
+            ON CONFLICT(pr) DO UPDATE SET seq=excluded.seq WHERE excluded.seq>feedback_hint.seq''',
+                       ((seq, int(match[1])) for seq, url in rows
+                        if isinstance(url, str) and (match := FEEDBACK_HINT_URL.fullmatch(url))))
+        db.execute('''INSERT INTO feedback_hint_cursor VALUES (1,?)
+            ON CONFLICT(singleton) DO UPDATE SET seq=max(seq,excluded.seq)''', (last,))
+
+
+def _feedback_targets(work, now, numbers, alert_state, issues):
     with open_inbox(work) as db:
         db.row_factory = sqlite3.Row
         db.executescript(FEEDBACK_SCHEMA)
@@ -498,8 +532,23 @@ def _feedback_targets(work, now, numbers):
                     db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
                                   SELECT pr FROM submission.lead_job
                                   WHERE phase='submitted' AND reason='submitted' AND pr>0""")
-        return list(map(dict, db.execute("""SELECT * FROM feedback_pr WHERE closed IS NULL OR closed>=?
-            ORDER BY coalesce(polled,0),pr DESC LIMIT ?""", (now - FEEDBACK_CLOSED_GRACE, FEEDBACK_BATCH))))
+        priority = []
+        if alert_state is not None:
+            try:
+                _import_feedback_hints(db, alert_state, now)
+            except FAILED_READ:
+                issues.append('alert-journal-unavailable')
+            priority = list(map(dict, db.execute('''SELECT p.*,h.seq AS hint_seq
+                FROM feedback_hint h JOIN feedback_pr p USING(pr)
+                ORDER BY coalesce(h.attempted,0),h.seq LIMIT ?''', (FEEDBACK_BATCH - 1,))))
+        excluded = [row['pr'] for row in priority]
+        exclude_sql = 'AND p.pr NOT IN (' + ','.join('?' for _ in excluded) + ')' if excluded else ''
+        history = list(map(dict, db.execute(f'''SELECT p.*,h.seq AS hint_seq FROM feedback_pr p
+            LEFT JOIN feedback_hint h USING(pr) WHERE (p.closed IS NULL OR p.closed>=?)
+            {exclude_sql}
+            ORDER BY coalesce(p.polled,0),p.pr DESC LIMIT ?''',
+            (now - FEEDBACK_CLOSED_GRACE, *excluded, FEEDBACK_BATCH - len(priority)))))
+        return priority[:1] + history + priority[1:]
 
 
 def _feedback_pr(api, number):
@@ -552,20 +601,35 @@ def _feedback_item(pr, kind, anchor, row):
     return pr['number'], kind, remote, revision, json.dumps(evidence)
 
 
-def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
+def feedback_scan(work, *, api=None, numbers=(), clock=time.time, alert_state=None):
     now = int(clock())
     stop = time.monotonic() + FEEDBACK_SECONDS
     issues = []
-    for target in _feedback_targets(work, now, numbers):
-        if time.monotonic() >= stop:
+    targets = _feedback_targets(work, now, numbers, alert_state, issues)
+    prioritize = any(target.get('hint_seq') is not None for target in targets)
+    for index, target in enumerate(targets):
+        start = time.monotonic()
+        if start >= stop:
+            issues.append('time-budget')
             break
+        # A slow priority PR cannot use the historical slot's network budget.
+        until = start + (stop - start) / (len(targets) - index) if prioritize else stop
+
+        def read(route):
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise ObservationError('feedback read time budget exhausted')
+            return get(route, deadline=min(publish.GH_TIMEOUT, remaining)) if api is None else api(route)
+
         number = target['pr']
+        hint_seq = target.get('hint_seq')
+        complete = False
         pr = None
         closed = target.get('closed')
         lane = target.get('lane', 0)
         pages, events = {}, []
         try:
-            pr = _feedback_pr(api, number)
+            pr = _feedback_pr(read, number)
             if pr['state'] == 'closed':
                 closed = int(datetime.fromisoformat(_feedback_time(pr['closed_at'])).timestamp())
             else:
@@ -579,20 +643,23 @@ def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
                     revision = state + ':' + at + ':' + pr['head']['sha']
                     events.append((number, 'disposition', number, revision, json.dumps(event)))
                 for _ in FEEDBACK_ROUTES:
-                    if time.monotonic() >= stop:
+                    if time.monotonic() >= until:
+                        issues.append(f'{number}:time-budget')
                         break
                     kind, route, anchor = FEEDBACK_ROUTES[lane]
                     lane = (lane + 1) % len(FEEDBACK_ROUTES)
                     column = kind + '_page'
                     page = target.get(column, 1)
                     try:
-                        rows = api(route.format(pr=number) + f'?per_page={FEEDBACK_PAGE}&page={page}')
+                        rows = read(route.format(pr=number) + f'?per_page={FEEDBACK_PAGE}&page={page}')
                         if not isinstance(rows, list) or len(rows) > FEEDBACK_PAGE:
                             raise ObservationError('malformed GitHub feedback page')
                         events.extend(item for row in rows if (item := _feedback_item(pr, kind, anchor, row)))
                         pages[column] = page + 1 if len(rows) == FEEDBACK_PAGE else 1
                     except FAILED_READ:
                         issues.append(f'{number}:{kind}')
+            complete = (closed is not None and closed < now - FEEDBACK_CLOSED_GRACE
+                        or len(pages) == len(FEEDBACK_ROUTES))
         except FAILED_READ:
             issues.append(f'{number}:identity')
         with open_inbox(work) as db, db:
@@ -603,6 +670,11 @@ def feedback_scan(work, *, api=get, numbers=(), clock=time.time):
                 db.execute(f'UPDATE feedback_pr SET {column}=? WHERE pr=?', (page, number))
             db.executemany('''INSERT OR IGNORE INTO feedback(pr,kind,remote,revision,evidence)
                               VALUES (?,?,?,?,?)''', events)
+            if hint_seq is not None:
+                if complete:
+                    db.execute('DELETE FROM feedback_hint WHERE pr=? AND seq=?', (number, hint_seq))
+                else:
+                    db.execute('UPDATE feedback_hint SET attempted=? WHERE pr=? AND seq=?', (now, number, hint_seq))
     return issues
 
 
@@ -686,6 +758,9 @@ def main(argv=None):
         else:
             seen, emitted = {}, set()
             latest, feedback_issues = 0, ()
+            colocated_alerts = WORK / 'github-alerts' / 'inbox.sqlite3'
+            configured_alerts = os.environ.get('PNP_GITHUB_ALERT_STATE')
+            external_alerts = Path(configured_alerts) if configured_alerts else None
             print('repair inbox ready', flush=True)
             latest = _feedback_wakeup(WORK, latest)
             while True:
@@ -699,7 +774,8 @@ def main(argv=None):
                     print('repair inbox evidence incomplete; use scan or pending to inspect', file=sys.stderr,
                           flush=True)
                 try:
-                    current = tuple(feedback_scan(WORK))
+                    alert_state = external_alerts or (colocated_alerts if colocated_alerts.is_file() else None)
+                    current = tuple(feedback_scan(WORK, alert_state=alert_state))
                     latest = _feedback_wakeup(WORK, latest)
                 except FAILED_READ:
                     current = ('inbox-unavailable',)

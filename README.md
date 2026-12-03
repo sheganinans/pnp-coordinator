@@ -590,7 +590,23 @@ The repair subworker returns a frozen one-file candidate and its pinned check ev
 
 #### GitHub feedback on our pull requests
 
-The same worker also polls submissions from the local journal (open PRs and seven days after closure) for discussion comments, submitted reviews, inline review comments and merge/close/reopen updates. `feedback-scan --pr PR` can enroll a verified owned PR missing from the journal. GitHub reads are scoped by PR; the watcher rotates through at most three PRs per cycle and resumes paginated threads on later cycles. It does not watch competitors, mark GitHub notifications read, execute comment text or write to the desk.
+The same worker scans enrolled submissions for comments, submitted reviews, inline comments and merge/close/reopen updates. If the existing `github_alerts.py` journal records a changed upstream PR that is already enrolled, the worker prioritizes it on the next available feedback sweep. It reads the journal locally and read-only, coalesces hints by PR, and preserves the cursor and unfinished hints across restarts. First use looks back 30 minutes. A hint is not a checker verdict, an authority claim, or permission to write. Each PR still needs the upstream owner, repository, base and fork/head checks before feedback is read. `feedback-scan --pr PR` can enroll a verified owned PR missing from the local journal.
+
+The existing 90-second sleep is unchanged. Each sweep scans at most three PRs, including at least one oldest-polled eligible historical PR when available (open or closed within seven days); steady-state feedback uses at most 12 GitHub GETs per sweep. Feedback GETs share a 20-second budget and each is capped at 15 seconds or the remaining budget, whichever is less. Pagination resumes on later sweeps. The journal importer reads at most 256 rows per sweep with a one-second SQLite busy timeout. There is no second GitHub poller, no desk writes, and no reading of competitors' feedback. If a configured journal is unavailable, the watcher reports incomplete coverage and continues historical scanning.
+
+The watcher automatically reads `.workdir/github-alerts/inbox.sqlite3` in the same checkout if present. When the producer and repair watcher run in separate checkouts, Main sets `PNP_GITHUB_ALERT_STATE` to the producer's absolute journal path. For the EC2 rollback layout, after applying the scoped patch in place without replacing local changes, start only the repair observer with:
+
+```bash
+live="$HOME/src/pnp/.workdir/omp-live-rollback"
+feed="$HOME/src/pnp/.workdir/github-alerts/inbox.sqlite3"
+test -r "$feed" &&
+  launch=$(bash "$live/ops/ec2-workers.sh" plan repair) &&
+  printf -v feed_arg '%q' "PNP_GITHUB_ALERT_STATE=$feed" &&
+  timeout 100s systemctl --user stop pnp-ec2-repair.service &&
+  timeout 20s bash -c "systemd-run --setenv=$feed_arg ${launch#systemd-run }"
+```
+
+Confirm `repair inbox ready` in the repair unit's journal. Do not drain or restart the desk, restart the GitHub alert producer, or clear either SQLite journal.
 
 Proof Ops Main owns one notification follower for `^(repair pending |github feedback (pending |incomplete ))`. On EC2 use `journalctl --user --unit=pnp-ec2-repair.service --lines=0 --follow --no-pager --output=cat` with this grep/notify filter. On a wakeup or resume, triage `repair_inbox.py pending` and `repair_inbox.py feedback-pending`. `github feedback incomplete` is an observer fault, not proof that no feedback exists. Unread items persist across restarts.
 
