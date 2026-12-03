@@ -66,7 +66,7 @@ SPACING = 5
 REQUEST_TIMEOUT = 30
 INTAKE_TIMEOUT = 15
 BEAT_INTERVAL = 600
-POLL_INTERVAL = 15
+POLL_INTERVAL = 5
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
@@ -481,6 +481,7 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
     out = {"authority": mode, "turn_at": floor, "not_before": floor, "address_retry_at": 0,
            "active": [], "undispatched": [], "pending": [], "intake_armed": False,
            "intake_draining": False, "upstream_stop": None}
+    out["last_next_at"] = 0
     out["capacity"] = _intake_capacity(None, a)
     if _intake_detail:
         out["last_intake"] = None
@@ -497,6 +498,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
                 latest = _latest_next(db)
                 observed, body = _next_observation(latest)
                 if latest is not None:
+                    if latest["outcome"] is not None:
+                        out["last_next_at"] = observed
                     out["not_before"] = max(out["turn_at"], observed + _poll_delay(body))
                 else:
                     out["not_before"] = out["turn_at"]
@@ -1227,10 +1230,12 @@ def _schedule_plan(state, now):
         if retry is None and now >= row["retry_at"]:
             retry = row
 
-    # A retry yields to renewals and ready intake, and is distinct from an
-    # initial queued release so it doesn't block a final publication beat.
+    # Yield to due renewals and one ready take after throttling, but don't let
+    # continuous fast intake starve this exact retained release decision.
     plan = _regular_schedule_plan(state, now, pending)
-    if plan.action is None and retry is not None and now >= state["turn_at"]:
+    take_served = (retry is not None and plan.action is not None and plan.action.command == "next"
+                   and state["last_next_at"] >= retry["retry_at"])
+    if retry is not None and now >= state["turn_at"] and (plan.action is None or take_served):
         return _SchedulePlan(argparse.Namespace(command="release", **retry), "release_retry", gap=retry["gap"])
     return plan
 

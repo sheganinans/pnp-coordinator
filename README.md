@@ -441,7 +441,7 @@ The desk's authoritative allowance is the top-level nonnegative integer `capacit
 
 `schedule` starts with an ordinary request, then makes one paired hard request at the next eligible opportunity. Both use the same local intake timer, release and renewal priority, and effective capacity; requests never overlap. If the ordinary grant fills the effective limit, skip its hard companion entirely. When capacity clears or the scheduler restarts, start with ordinary. An unanswered unqualified request can reserve one slot as below; named and hard requests pause until resolved. To opt out of hard requests, restart with `schedule --ordinary-only`.
 
-With a free slot, the local intake timer is 15 seconds from receipt of the last `next` response, ordinary or hard. The only exception is a JSON `retry_after_s` equal to the number `600`, which sets 60 seconds from receipt. Ignore `Retry-After`, every other body interval and a string `"600"` when setting this timer. HTTP 429 is logged; the status neither changes this rule nor switches the scheduler to another cadence.
+With a free slot, the owner-selected local intake timer is 5 seconds from receipt of the last `next` response, ordinary or hard: at most three serialized takes per 15 seconds before request latency or higher-priority servicing. A JSON `retry_after_s` equal to the number `600` retains its separate 60-second timer; other advisory empty-response intervals and `Retry-After` do not set this local timer. Definitive HTTP 429 replies with numeric `retry_after_s` impose shared address-wide transport backpressure on all requests. Renewals and eligible releases retain priority; capacity, STOP and uncertain-effect fences remain unchanged.
 
 ## One assignment, end to end
 
