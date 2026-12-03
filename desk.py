@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS request (
     evidence TEXT, outcome TEXT);
 CREATE INDEX IF NOT EXISTS release_retry ON request(lease,floor)
     WHERE action='release' AND outcome='rate_limited';
+CREATE INDEX IF NOT EXISTS address_throttles ON request(received)
+    WHERE outcome='rate_limited';
 -- Keep the historical named mode distinguishable from ordinary and hard.
 CREATE TABLE IF NOT EXISTS request_intake (
     request TEXT PRIMARY KEY REFERENCES request(id),
@@ -376,9 +378,11 @@ def _arm(work, refreshed):
         raise _UpstreamStopped(_STOPPED)
 
 
-def _turn_at(db, authority_floor):
+def _turn_at(db, authority_floor, *, address_retry_at=None):
+    if address_retry_at is None:
+        address_retry_at = _address_retry_at(db)
     row = db.execute("SELECT coalesce(received,sent) FROM request ORDER BY rowid DESC LIMIT 1").fetchone()
-    return max(authority_floor, row[0] + SPACING) if row is not None else authority_floor
+    return max(authority_floor, address_retry_at, row[0] + SPACING if row is not None else 0)
 
 
 def _poll_delay(body):
@@ -390,15 +394,34 @@ def _latest_next(db):
                       "WHERE action='next' ORDER BY rowid DESC LIMIT 1").fetchone()
 
 
-def _next_observation(row):
-    if row is None:
-        return 0, None
+def _reply_observation(row):
     evidence = response_object(row["evidence"])
     if evidence and evidence.get("outcome") == "reply":
         body = evidence["body"]
-        return evidence["observed_at"], body if isinstance(body, dict) else None
-    received = row["received"] if row["received"] is not None else row["sent"]
-    return received, response_object(row["body"])
+        return evidence["status"], evidence["observed_at"], body if isinstance(body, dict) else None
+    return row["status"], row["received"], response_object(row["body"])
+
+
+def _server_retry_at(status, received, body):
+    delay = body.get("retry_after_s") if status == 429 and body is not None else None
+    if number(received) and number(delay):
+        return min(received + delay, sys.float_info.max)
+    return 0
+
+
+def _address_retry_at(db):
+    # Read settled replies, including older rows whose saved floor did not
+    # honor the body hint. An unresolved/contradictory response stays fenced.
+    return max((_server_retry_at(*_reply_observation(row)) for row in db.execute("""
+        SELECT status,received,body,evidence FROM request WHERE outcome='rate_limited'
+    """)), default=0)
+
+
+def _next_observation(row):
+    if row is None:
+        return 0, None
+    status, received, body = _reply_observation(row)
+    return row["sent"] if received is None else received, None if status == 429 else body
 
 
 def _intake_capacity(db, authority_state):
@@ -455,8 +478,9 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
     except DeskError as exc:
         mode, floor = str(exc), 0
         a = {}
-    out = {"authority": mode, "turn_at": floor, "not_before": floor, "active": [], "undispatched": [],
-           "pending": [], "intake_armed": False, "intake_draining": False, "upstream_stop": None}
+    out = {"authority": mode, "turn_at": floor, "not_before": floor, "address_retry_at": 0,
+           "active": [], "undispatched": [], "pending": [], "intake_armed": False,
+           "intake_draining": False, "upstream_stop": None}
     out["capacity"] = _intake_capacity(None, a)
     if _intake_detail:
         out["last_intake"] = None
@@ -467,7 +491,8 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
             db.execute("BEGIN")
             # A first invocation may still be creating the schema.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
-                out["turn_at"] = _turn_at(db, floor)
+                address_retry_at = out["address_retry_at"] = _address_retry_at(db)
+                out["turn_at"] = _turn_at(db, floor, address_retry_at=address_retry_at)
                 out["capacity"] = _intake_capacity(db, a)
                 latest = _latest_next(db)
                 observed, body = _next_observation(latest)
@@ -827,8 +852,9 @@ def finish(db, req, reply, received, a, now, evidence=None, *, work=None):
         outcome, code = apply_reply(db, req, reply, received, a, now,
                                     level=policy[0] if policy else None,
                                     proof_default=bool(policy and policy[1]), research=research)
-        delay = _poll_delay(response_object(reply.body)) if req["action"] == "next" else SPACING
-        floor = received + delay
+        body = response_object(reply.body) if req["action"] == "next" or outcome == "rate_limited" else None
+        delay = _poll_delay(body if reply.status != 429 else None) if req["action"] == "next" else SPACING
+        floor = max(received + delay, _server_retry_at(reply.status, received, body))
         message = f"empty ({delay}-second poll)" if outcome == "empty" else outcome
         db.execute("UPDATE request SET outcome=?, floor=?, evidence=? WHERE id=?",
                    (outcome, floor, evidence, req["id"]))
@@ -899,11 +925,13 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             program = _release_program(reason, args.program)
             if program is not None:
                 params["program"] = program
-    if action != "release":
+    if action == "release":
+        floor = _address_retry_at(db)
+    else:
         floor = _turn_at(db, a["not_before"])
         if action == "next":
             floor = max(floor, _poll_at(db))
-        require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
+    require(now >= floor, f"retry floor: wait {math.ceil(max(0, floor - now))} seconds")
     rid = secrets.token_hex(12)
     with db:
         research = None
@@ -1187,10 +1215,27 @@ class _SchedulePlan:
 def _schedule_plan(state, now):
     if state["authority"] != "authorized":
         return _SchedulePlan(blocker="standby")
+    if now < (address_retry_at := state["address_retry_at"]):
+        return _SchedulePlan(blocker="retry_floor", reconsider_at=address_retry_at)
     pending = set(state.get("pending_on_active", ()))
+    retry = None
     for row in state.get("queued_releases", ()):
-        if row["gap"] not in pending and (row["retry_at"] is None or now >= row["retry_at"]):
+        if row["gap"] in pending:
+            continue
+        if row["retry_at"] is None:
             return _SchedulePlan(argparse.Namespace(command="release", **row), "release_queued", gap=row["gap"])
+        if retry is None and now >= row["retry_at"]:
+            retry = row
+
+    # A retry yields to renewals and ready intake, and is distinct from an
+    # initial queued release so it doesn't block a final publication beat.
+    plan = _regular_schedule_plan(state, now, pending)
+    if plan.action is None and retry is not None and now >= state["turn_at"]:
+        return _SchedulePlan(argparse.Namespace(command="release", **retry), "release_retry", gap=retry["gap"])
+    return plan
+
+
+def _regular_schedule_plan(state, now, pending):
     if state.get("upstream_stop"):
         return _SchedulePlan(blocker="upstream_stop")
 

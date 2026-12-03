@@ -381,6 +381,22 @@ def _defs_backing(base, backing):
                 os.link(entry, target / entry.name, follow_symlinks=False)
 
 
+def _lock_full_preparation(lock, control):
+    if control is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while not control.requested.is_set():
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            control.requested.wait(1)
+        else:
+            if not control.requested.is_set():
+                return
+            break
+    raise CheckCancelled('isolated checker cancelled before sandbox; no verdict')
+
+
 def _prepare(work, attempt, job, gap, runtime):
     base = _base(work)
     pin = _sha(job['base'])
@@ -547,21 +563,30 @@ def verify(work, job, stage, check_control=None):
         raise PublishError('previous checker infrastructure fault or unknown custody; see attempt check-unit.json')
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
+    preparation = None
     try:
         bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
+        start = time.monotonic()
+        # A full pinned tree can materialize tens of thousands of Outside files.
+        # Queue those preparations without holding the verifier rotation lock.
+        if not only_core_imports(gap['imports']):
+            preparation = (work / 'verifier-prepare.lock').open('ab')
+            _lock_full_preparation(preparation, check_control)
         lock = (work / 'verifier.lock').open('ab')
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
-            start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
             desk._guard_stop(work)
             backing = Path(tempfile.mkdtemp(prefix='defs.', dir=attempt))
             try:
                 _defs_backing(_base(work), backing)
+                if preparation is not None:
+                    preparation.close()
+                    preparation = None
                 staged = time.monotonic()
                 if check_control is not None and check_control.requested.is_set():
                     raise CheckCancelled('isolated checker cancelled before sandbox; no verdict')
@@ -617,6 +642,9 @@ def verify(work, job, stage, check_control=None):
         if isinstance(exc, OSError):
             raise PublishError('could not prepare or preserve isolated verification; see check.log') from None
         raise
+    finally:
+        if preparation is not None:
+            preparation.close()
 
 
 def preflight(work, job, ready, stage):

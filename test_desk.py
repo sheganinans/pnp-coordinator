@@ -941,7 +941,7 @@ class DeskCommands(unittest.TestCase):
         self.advance()
         self.assertEqual(self.cmd("next", response=reply({"retry_after_s": 600}, status=429, retry="1"),
                                   code=1), "rate_limited")
-        self.assert_timing(self.now + 5, self.now + 60)
+        self.assert_timing(self.now + 600, self.now + 600)
 
     def test_manual_next_uses_only_exact_numeric_backlog_signal(self):
         for signal, delay in ((300, 15), (600, 60), (600.0, 60), ("600", 15), (True, 15), (601, 15), (None, 15)):
@@ -1189,15 +1189,92 @@ class DeskCommands(unittest.TestCase):
         self.assertEqual(self.status()["active"], [])
         self.assertEqual(self.status()["queued_releases"], [])
 
+    def test_address_throttled_release_cools_all_traffic_then_yields_to_due_work(self):
+        first, second = [self.acquire(n) for n in (1, 2)]
+        self.advance()
+        second_lease = receipt(2)["lease"]
+        self.cmd("beat", second, response=reply({"lease": second_lease}))
+        self.now = start = self.now + desk.BEAT_INTERVAL
+        cooldown = start + 22
+        program = "a" * 64
+        release = {"lease": str(UUID(int=1)), "reason": "exhausted", "program": program}
+        self.cmd("queue-release", first, "exhausted", "--program", program)
+        self.cmd("arm")
+
+        def throttled():
+            self.now = start + 2
+            return reply({
+                "error": "too many requests from this address in this minute; ask again when the minute turns (retry_after_s)",
+                "retry_after_s": 20,
+            }, status=429)
+
+        self.run_schedule(jumps=[start + 5, cooldown - 1], requests=[
+            (start, "release", release, throttled),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], [])
+        self.assertEqual(state["queued_releases"], [{"gap": first, "reason": "exhausted"}])
+        self.assertEqual(state["intake"]["reconsider_at"], cooldown)
+        self.assert_timing(cooldown, cooldown)
+        self.cmd("release", first, "exhausted", "--program", program, code=2)
+        self.cmd("release", second, "other", code=2)
+        self.cmd("beat", second, code=2)
+        self.cmd("next", code=2)
+
+        self.run_schedule(jumps=[cooldown, cooldown + 4, cooldown + 5, cooldown + 9, cooldown + 10], requests=[
+            (cooldown, "beat", {"lease": second_lease["id"]}, reply({"lease": second_lease})),
+            (cooldown + 5, "next", {"handle": desk.HANDLE, "another": "1"}, reply({"gap": None})),
+            (cooldown + 10, "release", release, reply({"released": first, "reason": "exhausted"})),
+        ])
+        state = self.status()
+        self.assertEqual(state["pending"], [])
+        self.assertEqual(state["queued_releases"], [])
+        self.assertEqual([row["gap"] for row in state["active"]], [second])
+
+    def test_historical_settled_429_uses_original_hint_without_rewriting_request(self):
+        gap = self.acquire(1)
+        start = self.now
+        self.cmd("queue-release", gap, "other")
+        token = str(UUID(int=1))
+        limited = reply({"retry_after_s": 20}, status=429)
+        old_floor = start + desk.SPACING
+        with desk.writer(self.work) as db, db:
+            db.execute("""
+                INSERT INTO request(id,action,gap,lease,reason,sent,received,floor,status,body,outcome)
+                VALUES ('legacy','release',?,?,?,?,?,?,429,?,'rate_limited')
+            """, (gap, token, "other", start, start, old_floor, limited.body))
+        self.assert_timing(start + 20, start + 20)
+        self.run_schedule(arm=False, jumps=[old_floor, start + 19], requests=[])
+        self.now = start + 20
+        self.cmd("release", gap, "other", response=reply({"released": gap, "reason": "other"}))
+        self.assertEqual(self.status()["active"], [])
+        with desk.writer(self.work) as db:
+            self.assertEqual(tuple(db.execute("SELECT floor,body FROM request WHERE id='legacy'").fetchone()),
+                             (old_floor, limited.body))
+
+    def test_successful_intake_backlog_hint_does_not_delay_initial_release(self):
+        gap = self.acquire(1)
+        self.advance()
+        start = self.now
+        self.cmd("next", response=reply({"gap": None, "retry_after_s": 600}), code=1)
+        self.assert_timing(start + desk.SPACING, start + desk.SLOW_POLL_INTERVAL)
+        self.cmd("queue-release", gap, "other")
+        self.run_schedule(arm=False, jumps=[], requests=[
+            (start, "release", {"lease": str(UUID(int=1)), "reason": "other"},
+             reply({"released": gap, "reason": "other"})),
+        ])
+        self.assertEqual(self.status()["active"], [])
+
     def test_throttle_with_release_ack_fields_stays_fenced(self):
         gap = self.acquire(1)
         self.cmd("queue-release", gap, "missing_lemma")
         start = self.now
-        self.run_schedule(arm=False, jumps=[start + desk.SPACING], requests=[
+        self.run_schedule(arm=False, jumps=[start + desk.SPACING, start + 20], requests=[
             (start, "release", {"lease": str(UUID(int=1)), "reason": "missing_lemma"},
-             reply({"released": gap, "reason": "missing_lemma"}, status=429)),
+             reply({"released": gap, "reason": "missing_lemma", "retry_after_s": 20}, status=429)),
         ])
         state = self.status()
+        self.assertEqual(state["address_retry_at"], 0)
         pending, = state["pending"]
         self.assertEqual((pending["gap"], pending["status"]), (gap, 429))
         self.assertEqual(state["intake"]["blocker"], "pending_request")

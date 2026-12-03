@@ -1,4 +1,5 @@
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import sys
+from threading import Event
 import unittest
 from unittest.mock import call, patch
 
@@ -34,6 +36,14 @@ def candidate(pin=PIN):
                'lease': {'id': LEASE, 'internal': 'secret'}}
     return {'gap': GAP, 'base': pin, 'source': SOURCE, 'source_sha': hashlib.sha256(SOURCE).hexdigest(),
             'lease': LEASE, 'receipt': json.dumps(receipt).encode(), 'submitted_at': 1_790_000_000.2}
+
+
+def _outside_candidate():
+    job = candidate()
+    receipt = json.loads(job['receipt'])
+    receipt['gap']['imports'] = ['Mathlib', 'PEqualNP.Outside.L_meta_1']
+    job['receipt'] = json.dumps(receipt).encode()
+    return job
 
 
 def readiness(pin=PIN):
@@ -205,6 +215,75 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
         self.assertEqual(args[2:], (work / 'verifier.lock', job['source_sha'], control.resources, control, '/trusted/env'))
         self.assertEqual((stage / 'check.log').read_text(), 'diagnostic')
         self.assertTrue((stage / 'publisher-ready.json').is_file())
+
+    def test_full_preparation_queues_without_serializing_sparse_preparation_or_sandboxes(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        first, waiting, sparse = (work / 'verify' / name for name in ('full-first', 'full-waiting', 'sparse'))
+        full, core = _outside_candidate(), candidate()
+        control = publish.CheckControl()
+        first_preparing, full_waiting, first_running = Event(), Event(), Event()
+        release_prepare, release_checker = Event(), Event()
+        wait = control.requested.wait
+        ready = readiness() | {'validation': 'pinned-build'}
+
+        def observe_wait(seconds):
+            full_waiting.set()
+            return wait(seconds)
+
+        def prepare(_work, attempt, job, *_args):
+            if attempt.parent == first:
+                first_preparing.set()
+                self.assertTrue(release_prepare.wait(10), 'first preparation was not released')
+            tree = attempt / 'tree'
+            source = tree / PATH
+            source.parent.mkdir(parents=True)
+            source.write_bytes(job['source'])
+            return PIN, tree, None, None
+
+        def run(_argv, attempt, *_args):
+            if attempt.parent == first:
+                first_running.set()
+                self.assertTrue(release_checker.wait(10), 'first checker was not released')
+            return 0, json.dumps(ready).encode(), b''
+
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', side_effect=prepare),
+              patch.object(publish, '_sandbox', return_value=[]),
+              patch.object(publish, '_run_isolated', side_effect=run),
+              patch.object(control.requested, 'wait', side_effect=observe_wait),
+              ThreadPoolExecutor(3) as pool):
+            try:
+                running = pool.submit(publish.verify, work, full, first, publish.CheckControl())
+                self.assertTrue(first_preparing.wait(10))
+                queued = pool.submit(publish.verify, work, full, waiting, control)
+                self.assertTrue(full_waiting.wait(10))
+                self.assertEqual(pool.submit(publish.verify, work, core, sparse).result(10), ready)
+                release_prepare.set()
+                self.assertTrue(first_running.wait(10))
+                self.assertEqual(queued.result(10), ready)
+            finally:
+                release_prepare.set()
+                release_checker.set()
+            self.assertEqual(running.result(10), ready)
+
+    def test_cancelled_full_preparation_waiter_never_touches_verifier_or_runs_checker(self):
+        work = self.work()
+        stage = work / 'verify' / 'cancelled-preparation'
+        control = publish.CheckControl()
+        with ((work / 'verifier-prepare.lock').open('ab') as lock,
+              patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare') as prepare,
+              patch.object(publish, '_run_isolated') as run,
+              patch.object(control.requested, 'wait', side_effect=lambda _: control.requested.set()) as wait):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(publish.CheckCancelled, 'cancelled before sandbox; no verdict'):
+                publish.verify(work, _outside_candidate(), stage, control)
+        wait.assert_called_once()
+        prepare.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse((work / 'verifier.lock').exists())
+        self.assertFalse((stage / 'publisher-ready.json').exists())
 
     def test_capped_uncertainty_retains_mount_inputs_lock_and_revision_fence(self):
         work = self.work()
