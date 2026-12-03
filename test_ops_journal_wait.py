@@ -1,5 +1,6 @@
 import datetime
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,14 @@ REMOTE = shutil.which("systemd-journal-remote") or (
 UNIT = "pnp-ec2-lifecycle.service"
 PERFORMANCE = "pnp-gleam-leader-discussions.service"
 GAP_ALERTS = "pnp-ec2-github-gap-alerts.service"
+REPAIR = "pnp-ec2-repair.service"
+
+
+def grant_ended(**changes):
+    data = {"run": "L-ab-1-fixture", "revision": 7, "state": "released",
+            "evidence": "desk release acknowledgment: other", "expiry": 1700000000.5,
+            "generation": "a" * 64} | changes
+    return "lifecycle grant-ended L-ab-1 " + json.dumps(data, separators=(",", ":"))
 
 
 @unittest.skipUnless(JOURNALCTL and REMOTE and os.access(REMOTE, os.X_OK),
@@ -31,7 +40,7 @@ class JournalWakeTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.journal = Path(directory.name) / "fixture.journal"
         self.state = Path(directory.name) / "wake.json"
-        self.origin = time.time_ns() // 1000
+        self.origin = int(time.time()) * 1_000_000
         self.seq = 0
         self.since = datetime.datetime.fromtimestamp(self.origin // 1_000_000,
                                                       datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -67,6 +76,14 @@ class JournalWakeTest(unittest.TestCase):
 
     def initialize(self):
         self.cli("init", "--since", self.since, "--journal-file", str(self.journal))
+
+    def pending_messages(self, messages):
+        page = self.cli("pending")
+        self.assertEqual(set(page), {"cursor", "lines"})
+        self.assertEqual(len(page["lines"]), len(messages))
+        for line, message in zip(page["lines"], messages):
+            self.assertTrue(line.endswith(message), line)
+        return page
 
     def native_matches(self, units):
         raw = subprocess.check_output([
@@ -109,6 +126,119 @@ class JournalWakeTest(unittest.TestCase):
         self.assertNotIn("alert exact fixture gap reference", "\n".join(seen))
         self.assertIsNone(self.cli("pending"))
         self.assertIn("not the pending page", self.cli("ack", cursor, ok=False))
+
+    def test_acked_closeout_replays_skip_pages_without_advancing_past_feedback(self):
+        replay = grant_ended()
+        record = (UNIT, "fixture", replay)
+        self.ingest([record])
+        self.initialize()
+        self.cli("ack", self.cli("wait")["pending"])
+        feedback = (REPAIR, "fixture", "github feedback pending revision 8")
+        repair = (REPAIR, "fixture", "repair pending revision 8")
+        fault = (REPAIR, "fixture", "github feedback incomplete: tool error")
+        stop = (UNIT, "fixture", "lifecycle stopped: upstream STOP")
+        later = (REPAIR, "fixture", "github feedback pending revision 9")
+        self.ingest([record] * 17 + [feedback, record, repair, fault, stop] +
+                    [(UNIT, "fixture", "routine filler")] * 10 + [later])
+        wake = self.cli("wait")
+        first = self.pending_messages([item[2] for item in (feedback, repair, fault, stop)])
+        self.assertEqual(wake, {"pending": first["cursor"], "lines": 4})
+        self.assertEqual(self.cli("wait"), wake)
+        self.cli("ack", first["cursor"])
+        self.cli("wait")
+        self.pending_messages([later[2]])
+
+    def test_new_exact_closeout_lifecycles_are_not_suppressed(self):
+        first = grant_ended()
+        self.ingest([(UNIT, "fixture", first)])
+        self.initialize()
+        self.cli("ack", self.cli("wait")["pending"])
+        changed = [
+            grant_ended(generation="b" * 64),
+            grant_ended(evidence="desk release acknowledgment: submitted"),
+            grant_ended(state="lost", evidence="correlated desk HTTP 410 for original lease"),
+            grant_ended(revision=8),
+            grant_ended(run="L-ab-1-different-run"),
+            grant_ended(expiry=1700000001.5),
+        ]
+        self.ingest([(UNIT, "fixture", message) for message in [first, *changed, first]])
+        self.cli("wait")
+        self.pending_messages(changed)
+
+    def test_restart_before_exact_ack_retains_closeout_and_unread_page(self):
+        replay = grant_ended()
+        record = (UNIT, "fixture", replay)
+        feedback = (REPAIR, "fixture", "github feedback pending after restart")
+        self.ingest([record, record] + [(UNIT, "fixture", "routine filler")] * 14 +
+                    [record, feedback])
+        self.initialize()
+        wake = self.cli("wait")  # Simulate a process exit before Ops sees the completion.
+        pending = self.pending_messages([replay, replay])
+        before_ack = self.state.read_bytes()
+        self.assertNotIn("acknowledged_closeouts", json.loads(before_ack))
+        self.assertIn("not the pending page", self.cli("ack", "wrong", ok=False))
+        self.assertEqual(self.cli("wait"), wake)
+        self.assertEqual(self.cli("pending"), pending)
+        self.assertEqual(self.state.read_bytes(), before_ack)
+        self.cli("ack", pending["cursor"])
+        self.cli("wait")
+        self.pending_messages([feedback[2]])
+
+    def test_ack_window_evicts_only_on_ack_and_old_closeout_can_realert(self):
+        old, retained, new = (grant_ended(revision=revision) for revision in (7, 8, 9))
+        old_key, retained_key, new_key = (sha256(message.encode("ascii")).hexdigest()
+                                           for message in (old, retained, new))
+        self.ingest([(UNIT, "fixture", old), (UNIT, "fixture", retained)])
+        self.initialize()
+        self.cli("ack", self.cli("wait")["pending"])
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["acknowledged_closeouts"], [old_key, retained_key])
+        # Fill the durable window without thousands of separate journal ACKs.
+        window = 8192
+        full = [old_key, *(f"{i:064x}" for i in range(window - 2)), retained_key]
+        state["acknowledged_closeouts"] = full
+        self.state.write_text(json.dumps(state))
+
+        self.ingest([(UNIT, "fixture", new)])
+        wake = self.cli("wait")
+        pending = self.pending_messages([new])
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["acknowledged_closeouts"], full)
+        self.assertEqual(state["pending_closeouts"], {"cursor": pending["cursor"], "identities": [new_key]})
+        self.assertEqual(self.cli("wait"), wake)
+        self.cli("ack", pending["cursor"])
+        trimmed = [*full[1:], new_key]
+        self.assertEqual(json.loads(self.state.read_text())["acknowledged_closeouts"], trimmed)
+
+        self.ingest([(UNIT, "fixture", message) for message in (retained, old, new)])
+        wake = self.cli("wait")
+        pending = self.pending_messages([old])
+        self.assertEqual(self.cli("wait"), wake)
+        self.assertEqual(self.cli("pending"), pending)
+        self.assertEqual(json.loads(self.state.read_text())["acknowledged_closeouts"], trimmed)
+        self.cli("ack", pending["cursor"])
+        self.assertEqual(json.loads(self.state.read_text())["acknowledged_closeouts"], [*trimmed[1:], old_key])
+
+    def test_nonterminal_unknown_and_ambiguous_source_alerts_stay_visible(self):
+        replay = grant_ended()
+        self.ingest([(UNIT, "fixture", replay)])
+        self.initialize()
+        self.cli("ack", self.cli("wait")["pending"])
+        alerts = [
+            (UNIT, "fixture", replay),
+            (REPAIR, "fixture", replay),  # Byte-identical rendering from another unit.
+            (UNIT, "fixture", "routine\n" + replay),
+            (UNIT, "fixture", grant_ended(state="expired",
+                                         evidence="last confirmed lease expiry elapsed; not a release acknowledgment")),
+            (UNIT, "fixture", grant_ended(evidence="new disposition not recognized as a closeout")),
+            (UNIT, "fixture", "lifecycle terminal L-ab-1 " + '{"release":"queued"}'),
+            (UNIT, "tool-error", replay),
+        ]
+        for _ in range(2):
+            self.ingest(alerts)
+            self.cli("wait")
+            page = self.pending_messages([message.rsplit("\n", 1)[-1] for _, _, message in alerts])
+            self.cli("ack", page["cursor"])
 
     def test_discussion_notifications_are_muted_but_pr_feedback_and_auth_faults_wake(self):
         github = "pnp-ec2-github-alerts.service"
