@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 from time import monotonic
 
-from brief import terms
+from donor_index import terms
 from frontier_sources import OUTSIDE, REGULAR, SHA, SourceError, is_proof_path, validate_store
 
 ACCEPTED_REF = 'refs/frontier/accepted-main'

@@ -30,8 +30,7 @@ class StandbyBriefTests(unittest.TestCase):
             "imports": ["PEqualNP.Defs"],
         }
         with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(brief, "_reviewed_notes", return_value=({}, (), None)),
-              patch.object(brief, "snapshot", return_value=("0" * 40, False, [], pair_promise.ANCHORS)) as snapshot):
+              patch.object(brief, "_pinned_paths", return_value=("0" * 40, False, pair_promise.ANCHORS)) as snapshot):
             root = Path(tmp)
             args = argparse.Namespace(receipt=root / "receipt.json", checkout=root,
                                       ref="fixture", evidence=None, frontier_note=())

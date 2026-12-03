@@ -15,6 +15,7 @@ workers=(
     'frontier frontier_collector.py watch --export-live-advisory'
     'desk-observe desk_observer.py watch-desk'
     'board-observe desk_observer.py watch-board'
+    'donor-index donor_index.py watch'
 )
 
 usage() {

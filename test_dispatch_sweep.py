@@ -1187,32 +1187,51 @@ class PreparedWorkspace(unittest.TestCase):
         self.assertEqual(self.git('diff', '--cached', '--name-only', tree=sparse).decode().splitlines(),
                          [self.candidate])
 
-    def test_declaration_cache_respects_exact_blob_changes_and_missing_sources(self):
-        # Span multiple request groups, with a cold response larger than a pipe.
-        parent = (self.base / self.example).parent
-        parent.mkdir(parents=True)
-        for i in range(40):
-            name = f'L_fixture_{i:02}'
-            proof = '--' + 'x' * 1_000_000 + '\n' if i == 0 else ''
-            (parent / f'{name}.lean').write_text(
-                f'theorem PEqualNP.Outside.{name}_helper : True := by trivial\n'
-                f'theorem PEqualNP.Outside.{name} : {i} = {i} := by\n{proof}  rfl\n')
-        old = self.commit_example('2 = 2')
-        new = self.commit_example('3 = 3')
-        cache = self.root / 'declarations.sqlite3'
-        grant = {'file': self.candidate, 'statement': ' 3 = 3 '}
-        brief.snapshot(self.base, old, grant, declaration_cache=cache)
-        expected = brief.snapshot(self.base, new, grant, (self.example,))
-        self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
-        self.assertEqual(len(expected[2]), 41)
-        self.assertTrue(expected[2][-1].same_text)
-        self.assertTrue(all(example.line == 2 for example in expected[2] if 'L_fixture_' in example.path))
-        with patch.object(brief, '_declaration', side_effect=AssertionError('warm cache reread a proof body')):
-            self.assertEqual(brief.snapshot(self.base, new, grant, (self.example,), declaration_cache=cache), expected)
-        oid = expected[3][self.example]
+    def test_brief_pin_and_target_do_not_depend_on_unrelated_proof_blobs(self):
+        pin = self.commit_example('2 = 2')
+        _, present, anchors = brief._pinned_paths(self.base, pin, self.candidate, {self.example})
+        self.assertFalse(present)
+        oid = anchors[self.example]
         (self.base / '.git/objects' / oid[:2] / oid[2:]).unlink()
-        with self.assertRaisesRegex(brief.BriefError, 'blob unavailable locally'):
-            brief.snapshot(self.base, new, grant, declaration_cache=cache)
+        self.assertEqual(brief._pinned_paths(self.base, pin, self.candidate, set()), (pin, False, {}))
+        self.assertEqual(brief._pinned_paths(self.base, pin, self.example, set()), (pin, True, {}))
+
+    def test_worker_brief_uses_only_a_matching_accepted_donor_index(self):
+        old = self.commit_example('GraphColoring ChromaticBound 2')
+        index = self.root / 'donors.sqlite3'
+        receipt = self.root / 'receipt.json'
+        gap = {'id': 'L-meta-42', 'module': 'PEqualNP.Outside.L_meta_42', 'file': self.candidate,
+               'statement': 'GraphColoring ChromaticBound 3', 'imports': []}
+        receipt.write_text(json.dumps({'gap': gap, 'lease': {'id': 'fixture-secret'}}))
+
+        def build(pin):
+            self.git('update-ref', 'refs/remotes/upstream/main', pin)
+            subprocess.run([sys.executable, '-B', str(Path(brief.__file__).with_name('donor_index.py')), 'build',
+                            '--checkout', str(self.base), '--index', str(index)],
+                           check=True, capture_output=True, timeout=10)
+
+        def render(pin):
+            return subprocess.check_output(
+                [sys.executable, '-B', brief.__file__, '--checkout', str(self.base), '--ref', pin,
+                 '--declaration-cache', str(index), '--receipt', str(receipt)], text=True, timeout=10)
+
+        self.assertNotIn(self.example, render(old))
+        index.write_bytes(b'not an SQLite index')
+        self.assertNotIn(self.example, render(old))
+        index.unlink()
+        build(old)
+        self.assertIn(f'`{self.example}:1`', render(old))
+
+        # A different checkable premise should be a lexical suggestion, not a same-shape match.
+        gap['statement'] = 'GraphColoring NonidenticalPremise 3'
+        receipt.write_text(json.dumps({'gap': gap, 'lease': {'id': 'fixture-secret'}}))
+        self.assertIn(f'`{self.example}:1`', render(old))
+
+        newer = self.commit_example('UnrelatedDistinctStatement 5')
+        self.assertNotIn(self.example, render(newer))
+        build(newer)
+        self.assertNotIn(self.example, render(old))
+        self.assertNotIn(self.example, render(newer))
 
 
 if __name__ == '__main__':

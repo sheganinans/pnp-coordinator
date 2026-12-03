@@ -105,6 +105,8 @@ The `pnp-ec2-*.service` workers use transient user units. Linger keeps the user 
 
 If the lifecycle unit is already missing, use `bash ops/ec2-workers.sh plan lifecycle` rather than hand-building a transient command. The printed recipe uses the same dedicated runtime PATH and live XDG settings for the preflight and the unit, and stops before any start if preflight fails. Compare it with the owner’s approved drop-ins and apply the same effective overrides to the preflight before using it. The recipe reconstructs only that missing unit, not the rest of the cohort.
 
+**Optional donor index:** After recovering the required workers, Proof Ops uses `bash ops/ec2-workers.sh plan donor-index` from the deployed owner checkout at boot or when this watcher needs repair. It prints only the command for the transient `pnp-ec2-donor-index.service`; adopt a healthy unit rather than starting a duplicate. Run the printed command only for a missing or replacement unit. This unit is not part of `plan-restore` and can be stopped or replaced independently without draining intake or restarting preparation, Main, or any proof worker.
+
 **Staged Omp return:** Proof Ops runs the following on the authorized EC2 owner, from the exact deployed coordinator checkout and dedicated live XDG environment, to print the limited restore recipe:
 
 ```sh
@@ -279,9 +281,11 @@ On a sweep notice, lead completion or resume, compare `python3 dispatch_sweep.py
 
 Core-only grants (`Mathlib`, `PEqualNP.Defs`, and their submodules) get sparse detached worktrees. Their exact pin, core sources, runtime links and writable scratch are unchanged; accepted `Outside` proofs remain available via local Git, not copied per workspace. Other imports get full worktrees so the checked source closure is present. From `tree/`, use `git show "$PIN:$PATH"` or `git grep -n -e 'PATTERN' "$PIN" -- lean/PEqualNP/Outside` for examples. Plain `rg` searches only materialized files. For manual cuts outside the sparse patterns, use `git add --sparse -- "$CUT_PATH"` after normal authorization and checks; ordinary scoped submissions still freeze the candidate from scratch.
 
-`brief.py` caches accepted declarations by path and blob and ranks the entire pinned corpus. The cache contains no grants or proof bodies; a cold or unavailable cache produces the same ranking from local Git without the Frontier archive.
-Pinned blob availability is checked locally in bounded Git request groups, including on warm cache hits; only misses read proof bodies.
-Cold extraction matches the exact theorem name with shared patterns and slices only the declaration, not the rest of the proof body.
+### Optional proof hints
+
+The donor index watcher reads the existing local accepted Git ref (`refs/remotes/upstream/main` in `.workdir/proofs`) and updates `.workdir/brief-declarations.sqlite3` independently of grants. It uses no network or agent and does not read the Frontier archive or passive collection.
+
+`brief.py` can show ranked hints from the index for the exact dispatch SHA; its existing `--declaration-cache` option selects the index path. The read-only lookup has a 100 ms budget; a missing or unavailable index, a pin mismatch, or a timeout omits the hints. There is no fallback corpus scan or wait for the index to catch up. Hints are pointers to accepted source, not an applicability check or a prerequisite for dispatch.
 
 ### Upstream stops
 
@@ -423,7 +427,7 @@ The goal is to reach a complete proof of P vs NP as quickly as possible. Priorit
 
 Use `python3 throughput.py --hours 6` for conversion, desk round trips and timing from the recorded events. Retained evidence separates preparation phases, grant to native acknowledgment, checker queue, staging, sandbox and readiness to confirmed PR. Native acknowledgment is only a launch proxy; local sandbox duration is not upstream kernel time. Missing phases stay unknown and carry sample counts. Compare windows with similar assignment mix and separate reoffers (grants minus distinct gaps); PR confirmation is not upstream acceptance.
 
-Prepared runs retain `prepare-timings.json`: fetch (if requested), race check, checkout, runtime attachment and brief generation. Compare the same import class and a warm declaration cache separately from its initial fill. The file ends at local preparation, not actual lead launch.
+Prepared runs retain `prepare-timings.json`: fetch (if requested), race check, checkout, runtime attachment and brief generation. Compare the same import class and distinguish brief timings with and without donor hints; index maintenance runs separately. The file ends at local preparation, not actual lead launch.
 
 A preparation batch lazily fetches one fresh accepted pin on its first admitted setup. Simultaneous setups share that successful fetch, not lease/STOP/race checks; a failed fetch is not cached. A later batch and publication still fetch independently.
 
@@ -477,9 +481,9 @@ With a free slot, the owner-selected local intake timer is 5 seconds from receip
 
    Main hands off a prepared environment, not a proof plan: the brief, exact pin, scratch and `work.md` paths, `PNP_TREE="$RUN/tree"` and `bash /path/to/pnp/proof.sh build ...`, and the exact completion tool. Never pass the receipt. On a reoffer, pass the prior `work.md` and any already-known relevant artifacts immediately. The lead compares statements, mode and assumptions, then chooses where to resume. `--evidence FILE` remains available for manual preparation.
 
-   Keep the launch prompt about ownership, paths and completion. The brief holds the proof approach and puts pinned examples and retained evidence ahead of optional tools. Delegate only questions whose answer could change the next proof decision; neither a specialist nor a solver run is required.
+   Keep the launch prompt about ownership, paths and completion. The brief puts retained evidence and any ranked proof hints ahead of optional tools. Delegate only questions whose answer could change the next proof decision; neither a specialist nor a solver run is required.
 
-   If a reviewed frontier note clearly fits, pass its link at handoff; manual preparation also supports `--frontier-note ID` (up to three). Don't delay dispatch hunting for a note. `brief.py` includes older reviewed notes only if their accepted source blobs still match the run's exact pin. Nearby-proof ranking and reoffer evidence remain independent.
+   Automatic briefs do not copy Frontier notes or snapshots. If a reviewed note clearly fits, pass its link at handoff; manual preparation still accepts up to three explicit `--frontier-note ID` selections. Older notes are included only if their accepted source blobs still match the run's exact pin. Don't delay dispatch hunting for a note.
 
    Load `%load frontier_tools.py` in Main's Python eval once, then add `tools: ["frontier_lookup"]` to the proof lead's native `task` item when available. Use the prepared proof pin for `catalog` and `commits`. The lookup is local and has a 1.5-second wall-time budget per call; a miss, unindexed pin or timeout means continue from the brief and proof tree without waiting for a replacement lookup. A lead passes the relevant excerpt and its limits to specialists by default, not the tool or the whole catalog.
 
@@ -576,7 +580,7 @@ On EC2 the same worker atomically exports a last-40 advisory page to `/var/lib/p
 
 Inspect stored data on demand. Partial or stale observations do not establish an upstream change or absence. For rollback, stop only the affected collector and retain its archive and lock file.
 
-Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
+Manual briefing may reuse an explicitly selected reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds the separate archival catalog from existing local accepted objects only.
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
 
@@ -615,7 +619,7 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/frontier/grants/` | Coordinator-derived posted-target projections, one latest safe copy per canonical gap. Not lease state. Rebuildable from live preparation; contains no raw receipts or tokens. May prune these copies when not in use without touching retained proof or research evidence. |
 | `.workdir/runs/`, `.workdir/verify/`, `.workdir/prepare.*` | Task-owned worktrees, briefs, evidence, checker logs and transient preparation. Remove completed trees with `git worktree remove` only after in-use checks and evidence/ref preservation. Do not discard unresolved negative results, ready bytes, or untracked work. |
 | `.workdir/ec2/` (historical laptop deployment records), `~/.local/state/pnp/` (EC2) | Preserve deployment evidence, SSH trust and identity, scoped package roots, the pinned Omp transcript and deployed revision. Do not transfer laptop keys to EC2 or remove paths backing a live socket, session or package root. |
-| `.workdir/brief-declarations.sqlite3` and its `-wal`/`-shm` sidecars | Preparation-owned rebuildable accepted declaration index, one blob version per path. No receipts or proof bodies. Rebuild only while the sweep and manual preparers are stopped; standalone brief generation computes the same ranking without it. |
+| `.workdir/brief-declarations.sqlite3`, its `-wal`/`-shm` sidecars, and `.workdir/brief-declarations.sqlite3.lock` | Proof Ops-owned, rebuildable accepted declaration index. No receipts or proof bodies. Retain `declaration_v1` while rollback to the previous brief generator is supported. The watcher and one-shot builder share the lock; preserve its inode while either may run. Do not replace or delete the database or its sidecars while readers or a writer may use them. |
 | `.workdir/verify/lifecycle/` | Trusted worker's per-run/revision check logs, synthetic assignment, accepted-only staged tree and checked bytes. Preserve while queued, checking, repairing or remotely uncertain; after confirmed disposition retain readiness, exact commit/PR and referenced logs before pruning own inactive rebuildable trees. |
 | `.workdir/verify/performance/` | Main-owned aggregate reports and isolated build probes. Retain the measured result and relevant logs; remove completed disposable artifact trees only after active references and evidence are reconciled. |
 | `.workdir/build-queue/`, `.workdir/mathlib-cache/` | Shared by this coordinator's trees. Keep live slots; unused cache/artifacts are rebuildable. Check free space before spawning builds. |

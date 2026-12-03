@@ -1,57 +1,20 @@
 """Render one worker brief from a private desk receipt and a local upstream snapshot."""
 
 import argparse
-from collections import Counter
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
-from itertools import islice
-import math
 import os
 from pathlib import Path
 import re
-from select import PIPE_BUF
 import shlex
-import sqlite3
 import subprocess
 import sys
-from time import monotonic
 
 
-OUTSIDE = "lean/PEqualNP/Outside/"
 STEM = r"L_[a-z0-9_]{1,160}"
 UUID = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-# Don't let ubiquitous imports, binder names, or elementary types select an exemplar.
-STOP = set("""theorem lemma by fun forall exists let have show from in if then else
-    match with true false True False Prop Type Nat Int Bool Fin List Set Finset
-    PEqualNP Mathlib OfNat ofNat Decidable decide""".split())
-COMMON = set("val card size length mem univ map filter true false eval getD".split())
-IDENT = re.compile(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*")
-NUMERAL = re.compile(r"(?<![\w.'#])\d+(?![\w.'])")
-_THEOREM_NAME = re.compile(rb"(?m)^theorem[ \t]+([^\s:({]+)(?=[\s:({])")
-_BY = re.compile(rb":=\s*by\b")
-
-
-def family_signature(text):
-    # This is deliberately a lexical hint, not a Lean parser. Do not
-    # wildcard quoted data, comments, dotted literals, or identifier suffixes.
-    if any(marker in text for marker in ('"', "`", "/-", "--", "«")):
-        return None
-    text = " ".join(text.split())
-    # Ignore one balanced outer grouping around a standalone negation's body.
-    if text.startswith(("¬ (", "¬(")) and text.endswith(")"):
-        body = text[text.index("(") + 1:-1]
-        depth = 0
-        for ch in body:
-            depth += (ch == "(") - (ch == ")")
-            if depth < 0:
-                break
-        if depth == 0:
-            text = "¬ " + body.strip()
-    shape, count = NUMERAL.subn("#", text)
-    return shape if count else None
 
 
 class BriefError(ValueError):
@@ -143,73 +106,11 @@ def only_core_imports(imports):
                for name in imports)
 
 
-@dataclass
-class Example:
-    path: str
-    line: int
-    terms: set[str]
-    numbers: set[str]
-    same_text: bool
-    family: str | None
-
-
-def terms(text):
-    binders = {word for group in re.findall(r"[(⦃{∀∃]\s*([\w' ]+)\s*:", text) for word in group.split()}
-    names = {m.rsplit(".", 1)[-1] for m in IDENT.findall(text)}
-    return {name for name in names - STOP - binders if len(name) >= 3 and not re.fullmatch(r"[A-Za-z]_?\d+", name)}
-
-
-def _declaration(path, data):
-    # Cache only the accepted declaration, never the grant or full proof body.
-    name = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".").encode()
-    for decl in _THEOREM_NAME.finditer(data):
-        if decl[1] != name:
-            continue
-        start = decl.end()
-        by = _BY.search(data, start)
-        end = by.start() if by else data.find(b":=", start)
-        if end == -1:
-            return None
-        signature = data[start:end].strip().removeprefix(b":").decode("utf-8", errors="replace")
-        return 1 + data.count(b"\n", 0, decl.start()), signature
-    return None
-
-
-def _example(path, line, signature, posted):
-    return Example(path, line, terms(signature),
-                   set(re.findall(r"\b\d+\b", signature)), " ".join(signature.split()) == posted,
-                   family_signature(signature))
-
-
-DECLARATIONS = """CREATE TABLE IF NOT EXISTS declaration_v1 (
-    path TEXT PRIMARY KEY, blob BLOB NOT NULL, line INTEGER, signature TEXT) WITHOUT ROWID"""
-
-
-@contextmanager
-def _declaration_index(path):
-    db = None
-    try:
-        if path is not None:
-            try:
-                db = sqlite3.connect(path, timeout=0)
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute(DECLARATIONS)
-                db.execute("BEGIN")
-            except sqlite3.Error:
-                if db is not None:
-                    db.close()
-                db = None
-        yield db
-    finally:
-        if db is not None:
-            db.close()
-
-
-def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
-    # Read only Git objects; disable promisor fetching and replacement refs even in partial clones.
+def _pinned_paths(checkout, ref, target, anchors):
+    """Resolve a local pin and inspect only the target and explicit anchors."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
-    git = ["git", "-C", str(checkout)]
+    git = ["git", "--literal-pathspecs", "-C", str(checkout)]
 
     def run(args, error):
         proc = subprocess.run(git + args, env=env, capture_output=True)
@@ -221,118 +122,20 @@ def snapshot(checkout, ref, gap, note_paths=(), *, declaration_cache=None):
         raise BriefError("supply a local ref or commit, not a revision search")
     commit = run(["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
                  "cannot resolve --ref to a local commit in --checkout").decode("ascii").strip()
-    tree = run(["ls-tree", "-rz", "--full-tree", commit, "--", OUTSIDE],
-               "cannot read pinned proof tree locally")
-    posted = " ".join(gap["statement"].split())
-    already_present = False
-    examples = []
-    note_blobs = {}
-    # Reviewed replay semantics can depend on definitions outside the corpus.
-    extra = sorted(path for path in note_paths if not path.startswith(OUTSIDE))
-    if extra:
-        for entry in run(["ls-tree", "-rz", "--full-tree", commit, "--", *extra],
-                         "cannot read pinned definition anchors").split(b"\0"):
-            if entry:
-                meta, filename = entry.split(b"\t", 1)
-                mode, kind, oid = meta.split()
-                if kind == b"blob" and mode == b"100644":
-                    note_blobs[os.fsdecode(filename)] = oid.decode("ascii")
-
-    def requests():
-        nonlocal already_present, index
-        for entry in tree.split(b"\0"):
-            if not entry:
-                continue
-            meta, filename = entry.split(b"\t", 1)
-            path = os.fsdecode(filename)
-            mode, kind, oid = meta.split()
-            if path in note_paths and kind == b"blob" and mode in (b"100644", b"100755"):
-                note_blobs[path] = oid.decode("ascii")
-            if path == gap["file"]:
-                already_present = True
-                continue
-            if mode != b"100644" or kind != b"blob" or not re.fullmatch(OUTSIDE + STEM + r"\.lean", path):
-                continue
-            stored = None
-            if index is not None:
-                try:
-                    stored = index.execute("SELECT line,signature FROM declaration_v1 WHERE path=? AND blob=?",
-                                           (path, oid)).fetchone()
-                except sqlite3.Error:
-                    index = None  # Recompute from accepted Git if the non-authoritative cache is unavailable.
-            yield path, oid, stored
-
-    new_rows = []
-    with (_declaration_index(declaration_cache) as index,
-          subprocess.Popen(git + ["cat-file", "--batch-command"], env=env, stdin=subprocess.PIPE,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc):
-        assert proc.stdin is not None and proc.stdout is not None
-        pending = requests()
-        # Each group fits in an empty stdin pipe (up to 74 bytes per SHA-256
-        # request), even when a cold blob fills stdout before Git reads more.
-        group_size = min(32, PIPE_BUF // 74)
-        try:
-            while batch := list(islice(pending, group_size)):
-                # Keep local availability checks on hits without inflating proof bodies.
-                proc.stdin.write(b"".join((b"contents " if stored is None else b"info ") + oid + b"\n"
-                                          for _, oid, stored in batch))
-                proc.stdin.flush()
-                for path, oid, stored in batch:
-                    header = proc.stdout.readline().split()
-                    if len(header) != 3 or header[:2] != [oid, b"blob"]:
-                        raise BriefError("pinned proof blob unavailable locally; no network fallback")
-                    if stored is None:
-                        data = proc.stdout.read(int(header[2]))
-                        if proc.stdout.read(1) != b"\n":
-                            raise BriefError("incomplete pinned proof blob")
-                        stored = _declaration(path, data) or (None, None)
-                        if index is not None:
-                            new_rows.append((path, oid, *stored))
-                    line, signature = stored
-                    if line is not None:
-                        examples.append(_example(path, line, signature, posted))
-        finally:
-            proc.stdin.close()
-        if proc.wait() != 0:
-            raise BriefError("cannot read pinned proof corpus")
-        if index is not None and new_rows:
-            index.rollback()  # Release the read snapshot before the short bulk update.
-            try:
-                with index:
-                    index.executemany("INSERT OR REPLACE INTO declaration_v1 VALUES (?,?,?,?)", new_rows)
-            except sqlite3.Error:
-                pass  # The exact pinned brief is already derived; don't wait on the cache.
-    return commit, already_present, examples, note_blobs
-
-
-def leads(examples, statement):
-    wanted = terms(statement)
-    numbers = set(re.findall(r"\b\d+\b", statement))
-    family = family_signature(statement)
-    freq = Counter(term for item in examples for term in item.terms)
-    weights = {term: 1 + math.log((1 + len(examples)) / (1 + n)) for term, n in freq.items()}
-    unseen = 1 + math.log(1 + len(examples))
-
-    def weight(names):
-        return math.fsum(weights.get(t, unseen) for t in sorted(names))
-
-    rows = []
-    for item in examples:
-        shared = wanted & item.terms
-        same_family = family is not None and item.family == family
-        if not (item.same_text or same_family or shared - COMMON or len(shared) >= 2):
+    entries = run(["ls-tree", "-z", "--full-tree", commit, "--", target, *sorted(anchors - {target})],
+                  "cannot read pinned target and anchors locally")
+    present = False
+    blobs = {}
+    for entry in entries.split(b"\0"):
+        if not entry:
             continue
-        overlap = weight(shared) / max(1, weight(wanted | item.terms))
-        numeric = len(numbers & item.numbers) / max(1, len(numbers | item.numbers))
-        reasons = sorted(shared, key=lambda t: (-weights[t], t))[:5]
-        if item.same_text:
-            tier, why = 0, "same whitespace-normalized statement text"
-        elif same_family:
-            tier, why = 1, "same declaration shape with different numeric parameters"
-        else:
-            tier, why = 2, "shared names: " + ", ".join(reasons)
-        rows.append((tier, -overlap, -numeric, item.path, item.line, clip(why, 160)))
-    return [f"- `{path}:{line}` — {why}" for _, _, _, path, line, why in sorted(rows)[:3]]
+        meta, filename = entry.split(b"\t", 1)
+        path = os.fsdecode(filename)
+        mode, kind, oid = meta.split()
+        present |= path == target
+        if path in anchors and kind == b"blob" and mode in (b"100644", b"100755"):
+            blobs[path] = oid.decode("ascii")
+    return commit, present, blobs
 
 
 @dataclass(frozen=True)
@@ -342,14 +145,11 @@ class _FrontierNote:
     anchors: tuple[tuple[str, str, str], ...]
 
 
-def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
-    # The frontier writer imports this module. Neither that import nor the
-    # journal is needed to validate the receipt or build a proof.
+def _reviewed_notes(ids, secret, gap, statement_sha):
     from contextlib import closing
     import sqlite3
     from frontier import DEFAULT, SHA, sources
 
-    selected, auto, pin = {}, (), None
     bounds = ("length(CAST(n.title AS BLOB))<=560 AND length(CAST(n.text AS BLOB))<=8192 "
               "AND length(CAST(n.evidence AS BLOB))<=8192")
     newer = ("EXISTS (SELECT 1 FROM proof_card newer WHERE newer.gap=c.gap "
@@ -360,31 +160,18 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
             db.execute("BEGIN")
             has_cards = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_card'").fetchone() is not None
-            rows = []
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                card_filter = (
-                    " AND NOT EXISTS (SELECT 1 FROM proof_card c WHERE c.note=n.id "
-                    f"AND (c.gap<>? OR c.statement_sha<>? OR {newer}))" if has_cards else ""
-                )
-                rows.extend(db.execute(
-                    f"SELECT n.id,n.title,n.text,n.evidence FROM note n WHERE n.id IN ({placeholders}) "
-                    f"AND {bounds}" + card_filter, (*ids, gap, statement_sha) if has_cards else ids))
-            if automatic:
-                state = db.execute("SELECT value FROM state WHERE name='accepted_tip'").fetchone()
-                candidate = json.loads(state[0]) if state else None
-                if isinstance(candidate, str) and candidate != "0" * 40 and SHA.fullmatch(candidate):
-                    pin = candidate
-                if has_cards and pin is not None:
-                    candidates = db.execute(
-                        "SELECT n.id,n.title,n.text,n.evidence FROM proof_card c JOIN note n ON n.id=c.note "
-                        f"WHERE c.gap=? AND c.statement_sha=? AND NOT {newer} AND {bounds} "
-                        "ORDER BY c.note DESC LIMIT 12", (gap, statement_sha)).fetchall()
-                    auto = tuple(row[0] for row in candidates if row[0] not in ids)
-                    rows.extend(row for row in candidates if row[0] not in ids)
+            placeholders = ",".join("?" for _ in ids)
+            card_filter = (
+                " AND NOT EXISTS (SELECT 1 FROM proof_card c WHERE c.note=n.id "
+                f"AND (c.gap<>? OR c.statement_sha<>? OR {newer}))" if has_cards else ""
+            )
+            rows = db.execute(
+                f"SELECT n.id,n.title,n.text,n.evidence FROM note n WHERE n.id IN ({placeholders}) "
+                f"AND {bounds}" + card_filter, (*ids, gap, statement_sha) if has_cards else ids).fetchall()
     except (OSError, sqlite3.Error, ValueError, RecursionError):
-        return selected, (), None
+        return {}
 
+    selected = {}
     for note_id, title, text, encoded in rows:
         if not all(isinstance(value, str) and value.strip() for value in (title, text, encoded)):
             continue
@@ -410,50 +197,7 @@ def _reviewed_notes(ids, secret, gap, statement_sha, *, automatic):
             # Free-form notes can mix claims from multiple sources. Do not
             # drop an advisory citation and then present the prose as accepted-backed.
             selected[note_id] = _FrontierNote(title, text, tuple(dict.fromkeys(anchors)))
-    return selected, auto, pin
-
-
-def _automatic_frontier_section(checkout, commit, pin, ids, notes, blobs, limit):
-    section = ["## Reviewed Frontier at preparation"]
-    if pin is None:
-        return [*section, "Local reviewed snapshot unavailable. Continue without it."]
-    section.append(f"Reviewed snapshot: `{pin}`. Proof pin: `{commit}`. "
-                   "These notes are advisory; recheck their applicability and limits.")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
-    deadline = monotonic() + 0.75
-    model_matches = {commit: True}
-    selected = []
-    for ident in ids:
-        note = notes.get(ident)
-        if note is None or any(blobs.get(path) != blob for _, path, blob in note.anchors):
-            continue
-        try:
-            for anchor, _, _ in note.anchors:
-                if anchor not in model_matches:
-                    # Reject changed local definitions, Lean toolchain, or dependencies.
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError
-                    model_matches[anchor] = subprocess.run(
-                        ["git", "-C", str(checkout), "diff", "--quiet", "--no-ext-diff", anchor, commit,
-                         "--", "lean", ":(exclude)lean/PEqualNP/Outside"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=remaining,
-                    ).returncode == 0
-                if not model_matches[anchor]:
-                    break
-            else:
-                selected.append(ident)
-                if len(selected) == limit:
-                    break
-        except (OSError, subprocess.TimeoutExpired):
-            section.append("Optional model comparison unavailable; no unchecked note was added.")
-            break
-    if selected:
-        section.extend(_frontier_section(selected, notes, blobs)[1:])
-    else:
-        section.append("No compatible reviewed card was selected for this exact statement.")
-    return section
+    return selected
 
 
 def _frontier_section(ids, notes, blobs):
@@ -525,9 +269,7 @@ def brief(args):
     note_ids = tuple(dict.fromkeys(args.frontier_note))
     statement_sha = digest(statement.encode())
     ordinary = gap.get("kind", "check") == "check" and "search_assignment" not in gap
-    automatic = len(note_ids) < 3 and ordinary and only_core_imports(gap["imports"])
-    notes, auto_ids, frontier_pin = (_reviewed_notes(note_ids, secret, gap["id"], statement_sha, automatic=automatic)
-                                     if note_ids or automatic else ({}, (), None))
+    notes = _reviewed_notes(note_ids, secret, gap["id"], statement_sha) if note_ids else {}
     note_paths = {path for note in notes.values() for _, path, _ in note.anchors}
     replay = route = None
     if ordinary and any(name in gap["imports"] for name in ("PEqualNP.Defs", "PEqualNP.Defs.MetaComplexity")):
@@ -537,8 +279,7 @@ def brief(args):
             replay = None
     if replay is not None:
         note_paths.update(pair_promise.ANCHORS)
-    commit, present, examples, note_blobs = snapshot(
-        args.checkout, args.ref, gap, note_paths, declaration_cache=getattr(args, "declaration_cache", None))
+    commit, present, note_blobs = _pinned_paths(args.checkout, args.ref, gap["file"], note_paths)
     sections = [f"# Proof assignment: {gap['id']}", f"Theorem: `{gap['module']}`  \nCanonical file: `{gap['file']}`",
                 f"Proof repository snapshot: `{commit}`",
                 f"Leased points: {points_display}.",
@@ -588,12 +329,15 @@ def brief(args):
                          "Source SHA-256: `" + digest(data) + "`.", fence(clip(data.decode("utf-8"), 1800))])
     if note_ids:
         sections.extend(_frontier_section(note_ids, notes, note_blobs))
-    if automatic:
-        sections.extend(_automatic_frontier_section(args.checkout, commit, frontier_pin, auto_ids,
-                                                    notes, note_blobs, min(2, 3 - len(note_ids))))
-    sections.extend(["## Nearby proofs to inspect",
-                     "Start with the closest applicable proof at this pin, if any. Matches are leads, not equivalences.",
-                     "\n".join(leads(examples, statement)) or "No meaningful declaration match found.",
+    index = getattr(args, "declaration_cache", None)
+    if not present and index is not None:
+        from donor_index import lookup
+
+        if hits := lookup(index, commit, statement, gap["file"]):
+            sections.extend(["## Nearby proofs to inspect",
+                             "Matches are leads, not equivalences. Test the first premise that could rule out reuse.",
+                             "\n".join(f"- `{path}:{line}` — {why}" for path, line, why in hits)])
+    sections.extend(["## Search accepted proofs at this pin",
                      "Read a lead with `git show COMMIT:PATH` (omit the line number). Verify the exact hypotheses "
                      "and replay the argument or certificate at this pin. Similarity alone does not justify reuse. "
                      "If a pinned accepted helper matches, you may port its necessary implementation into the "
@@ -713,7 +457,7 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="local proof repository (not coordinator state)")
     parser.add_argument("--ref", required=True, help="local trusted accepted upstream ref or commit")
     parser.add_argument("--receipt", type=Path, required=True, help="private raw desk JSON; never give this file to the worker")
-    parser.add_argument("--declaration-cache", type=Path, help="local rebuildable index of accepted Git declarations")
+    parser.add_argument("--declaration-cache", type=Path, help="optional read-only accepted declaration index")
     parser.add_argument("--evidence", type=Path, help="one operator-reviewed, credential-free UTF-8 note, up to 64 KiB")
     add_frontier_note_argument(parser)
     try:

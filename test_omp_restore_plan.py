@@ -273,13 +273,18 @@ class OmpRestorePlanTests(unittest.TestCase):
         self.assertEqual([command[2] for command in commands], [
             f'--unit=pnp-ec2-{name}.service' for name in (
                 'desk', 'dispatch', 'lifecycle', 'repair', 'policy', 'prune',
-                'frontier', 'desk-observe', 'board-observe',
+                'frontier', 'desk-observe', 'board-observe', 'donor-index',
             )
         ])
         desk = self.plan('plan', 'desk')
         self.assertEqual(desk.returncode, 0, desk.stderr)
         self.assertEqual(desk.stdout, plan.stdout.splitlines(keepends=True)[0])
         self.assertEqual(commands[0][-2:], ['desk.py', 'schedule'])
+        donor = self.plan('plan', 'donor-index')
+        self.assertEqual(donor.returncode, 0, donor.stderr)
+        self.assertEqual(donor.stdout, plan.stdout.splitlines(keepends=True)[-1])
+        self.assertIn(f'--working-directory={self.root}', commands[-1])
+        self.assertEqual(commands[-1][-3:], ['-u', 'donor_index.py', 'watch'])
 
 
 if __name__ == '__main__':
