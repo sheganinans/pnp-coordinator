@@ -603,6 +603,10 @@ def brief(args):
                      f"`Outside` may be sparse in the worktree. From `tree/`, search the full accepted corpus with "
                      f"`git grep -n -e PATTERN {commit} -- lean/PEqualNP/Outside`; plain filesystem search sees only "
                      f"materialized files. For a local read-only copy, use `git show {commit}:PATH > \"$SCRATCH/example.lean\"`.",
+                     "Lean diagnostics take a project module under the assigned tree's `lean/`, not a scratch "
+                     "filename. In a sparse tree, create the candidate's `lean/PEqualNP/Outside/` parent before "
+                     "copying it there for a diagnostic build. Ordinary submission still uses the scratch basename "
+                     "and SHA-256.",
                      ])
     sections.append("## Desk notes (advisory, not additional hypotheses)")
     for key, label in [("context", "Context"), ("dead", "Reported dead ends"), ("sketch", "Sketch")]:

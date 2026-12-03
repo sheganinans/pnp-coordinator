@@ -305,6 +305,8 @@ On a sweep notice, lead completion or resume, compare `python3 dispatch_sweep.py
 
 Core-only grants (`Mathlib`, `PEqualNP.Defs`, and their submodules) get sparse detached worktrees. Their exact pin, core sources, runtime links and writable scratch are unchanged; accepted `Outside` proofs remain available via local Git, not copied per workspace. Other imports get full worktrees so the checked source closure is present. From `tree/`, use `git show "$PIN:$PATH"` or `git grep -n -e 'PATTERN' "$PIN" -- lean/PEqualNP/Outside` for examples. Plain `rg` searches only materialized files. For manual cuts outside the sparse patterns, use `git add --sparse -- "$CUT_PATH"` after normal authorization and checks; ordinary scoped submissions still freeze the candidate from scratch.
 
+For diagnostics, create the candidate's `lean/PEqualNP/Outside/` parent in the assigned sparse tree before copying the file. `proof.sh build` takes a project module under `lean/`, not a scratch filename; ordinary scoped submission still takes the scratch basename and SHA-256.
+
 `brief.py` caches accepted declarations by path and blob and ranks the entire pinned corpus. The cache contains no grants or proof bodies; a cold or unavailable cache produces the same ranking from local Git without the Frontier archive.
 Pinned blob availability is checked locally in bounded Git request groups, including on warm cache hits; only misses read proof bodies.
 Cold extraction matches the exact theorem name with shared patterns and slices only the declaration, not the rest of the proof body.
