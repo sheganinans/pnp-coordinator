@@ -357,6 +357,25 @@ class Runner:
         except LOCAL_FAILURE:
             self._mark_pending(pending, 'PR operation not verified; finding its exact head without another POST.')
 
+    def _reconcile_push(self, job):
+        commit = job['commit_sha']
+        if self.publish.find_push(self.work, job, commit):
+            self.change(job, 'pushed', message=None)
+            return
+        # Absence alone is never authority to retry. The same guarded path as
+        # Main's command checks the trace, confirms absence, and consumes its
+        # one-use reset. Any subsequent write gets a normal publication turn.
+        when = {} if self.clock is time.time else {'now': self.clock()}
+        try:
+            lifecycle.recover_unsent_push(self.work, Path(job['run']), job['revision'],
+                                          job['source_sha'], commit, **when)
+        except desk._UpstreamStopped:
+            raise
+        except (desk.DeskError, publisher.PublishError):
+            self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
+        else:
+            self._notice(job, 'candidate-ready', recovery='unsent-fork', commit_sha=commit, fork_readback='absent')
+
     def advance(self, job):
         state = desk.status(self.work, self.clock())
         if state['authority'] != 'authorized':
@@ -376,10 +395,7 @@ class Runner:
             elif phase == 'pr_wait':
                 self._create(job, state)
             elif phase == 'push_pending':
-                if self.publish.find_push(self.work, job, job['commit_sha']):
-                    self.change(job, 'pushed', message=None)
-                else:
-                    self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
+                self._reconcile_push(job)
             elif phase == 'pr_pending':
                 number = job['pr'] or self.publish.find_pr(self.work, job, job['commit_sha'])
                 if number is not None:

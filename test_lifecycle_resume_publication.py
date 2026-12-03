@@ -301,3 +301,67 @@ class ResumePublication(unittest.TestCase):
             self.recover_unsent()
         self.assertEqual(self.row(), before)
         self.assertFalse((stage / "fork-push-outcome-not-sent.json").exists())
+
+    def test_runner_resumes_only_the_proven_unsent_revision_even_while_disarmed(self):
+        stage = self.record_unsent_trace()
+        runner = lifecycle_runner.Runner(self.work, clock=lambda: NOW + 30)
+        before = self.row()
+        job, = lifecycle.jobs(self.work, now=NOW)
+        exact_ref = f"refs/heads/{GAP}-{DIGEST[:16]}"
+        with (patch.object(publisher, "_assert_commit"),
+              patch.object(publisher, "_ssh_git", return_value=(2, b"", b"")) as ssh,
+              patch.object(runner, "_notice") as notice,
+              patch.object(runner, "_push") as push):
+            runner.advance(job)
+            self.assertEqual(self.row(), dict(before, phase="ready", commit_sha=None, message=None))
+            notice.assert_called_once_with(job, "candidate-ready", recovery="unsent-fork",
+                                           commit_sha=COMMIT, fork_readback="absent")
+            self.assertEqual(ssh.call_count, 2)
+            for args, kwargs in ssh.call_args_list:
+                self.assertEqual(args, (self.work, "ls-remote", "--exit-code", "--refs",
+                                        publisher.FORK_SSH, exact_ref))
+                self.assertEqual(kwargs, {"deadline": publisher.GH_TIMEOUT})
+            ready, = lifecycle.jobs(self.work, now=NOW)
+            runner.advance(ready)
+            push.assert_not_called()  # Only an armed ordinary turn may write.
+
+            self.transition("push_pending", commit_sha=COMMIT)
+            reserved, = lifecycle.jobs(self.work, now=NOW)
+            runner.advance(reserved)
+            self.assertEqual(self.row()["phase"], "push_pending")
+            self.assertEqual(self.row()["commit_sha"], COMMIT)
+            self.assertEqual(ssh.call_count, 3)  # The reused trace cannot authorize another reset.
+        self.assertEqual((stage / "fork-push-outcome-not-sent.json").read_bytes(),
+                         (stage / "fork-push-outcome.json").read_bytes())
+
+    def test_runner_does_not_reset_a_started_or_missing_fork_attempt(self):
+        stage = self.record_unsent_trace()
+        runner = lifecycle_runner.Runner(self.work, clock=lambda: NOW + 30)
+        job, = lifecycle.jobs(self.work, now=NOW)
+        publisher.record_fork_push(self.work, stage, job,
+                                   publisher.ForkPushTrace(stage="push", outcome="ambiguous", command="started"))
+        with (patch.object(publisher, "_assert_commit"),
+              patch.object(publisher, "_ssh_git", return_value=(2, b"", b"")) as ssh):
+            runner.advance(job)
+            self.assertEqual(self.row()["phase"], "push_pending")
+            (stage / "fork-push-outcome.json").unlink()
+            current, = lifecycle.jobs(self.work, now=NOW)
+            runner.advance(current)
+            self.assertEqual(self.row()["phase"], "push_pending")
+        self.assertEqual(ssh.call_count, 2)
+        self.assertFalse((stage / "fork-push-outcome-not-sent.json").exists())
+
+    def test_runner_will_not_reset_if_the_ref_appears_after_initial_readback(self):
+        stage = self.record_unsent_trace()
+        runner = lifecycle_runner.Runner(self.work, clock=lambda: NOW + 30)
+        job, = lifecycle.jobs(self.work, now=NOW)
+        ref = f"refs/heads/{GAP}-{DIGEST[:16]}"
+        present = (0, f"{COMMIT}\t{ref}\n".encode(), b"")
+        with (patch.object(publisher, "_assert_commit"),
+              patch.object(publisher, "_ssh_git", side_effect=[(2, b"", b""), present, present])):
+            runner.advance(job)
+            self.assertEqual(self.row()["phase"], "push_pending")
+            current, = lifecycle.jobs(self.work, now=NOW)
+            runner.advance(current)
+        self.assertEqual((self.row()["phase"], self.row()["commit_sha"]), ("pushed", COMMIT))
+        self.assertFalse((stage / "fork-push-outcome-not-sent.json").exists())
