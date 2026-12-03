@@ -271,6 +271,11 @@ class Runner:
                     self._confirm(job, number)
                 else:
                     self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
+            elif phase == 'blocked':
+                # The guarded CAS alone can leave this block; never infer a write from absence.
+                lifecycle.reconcile_blocked_push(self.work, Path(job['run']), job['revision'],
+                                                 job['source_sha'], job['commit_sha'])
+                self._notice(job, 'fork-confirmed')
         except desk._UpstreamStopped:
             return
         except publisher.Settled as exc:
@@ -281,7 +286,7 @@ class Runner:
         except LOCAL_FAILURE as exc:
             if phase in UNCERTAIN:
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
-            else:
+            elif phase != 'blocked':
                 cause = str(exc) if isinstance(exc, publisher.PublishError) else 'Publication infrastructure or local state failed.'
                 self.change(job, 'blocked', message=cause)
 
@@ -427,7 +432,7 @@ class Runner:
                     # Read after reaping so a completed check cannot be relaunched
                     # from a snapshot taken before its final journal transition.
                     now = self.clock()
-                    jobs = lifecycle.jobs(self.work, now=now)
+                    jobs = lifecycle.jobs(self.work, now=now, include_fork_readback_blocks=True)
                     if prior_faults:
                         current = []
                         for job in jobs:
@@ -449,7 +454,7 @@ class Runner:
                                     reaped[lease] = self._check_identity(job)
                                 prior_cancelled.remove(key)
                     reaped = self._cancel_requested_checks(jobs, checking, reaped)
-                    active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
+                    active = {job['lease'] for job in jobs}
                     recovery = {key: until for key, until in recovery.items() if key in active}
                     state = desk.status(self.work, now) if jobs else {}
                     stopped = state.get('upstream_stop')
@@ -497,6 +502,9 @@ class Runner:
                             job for job in jobs
                             if (job['phase'] in UNCERTAIN
                                 and recovery.get(job['lease'], 0) <= now)
+                            or (job['phase'] == 'blocked' and not stopped and state.get('intake_armed')
+                                and job['gap'] not in pending and job['lease'] not in checking
+                                and recovery.get(job['lease'], 0) <= now)
                             or (not stopped and job['phase'] in ('ready', 'pushed', 'pr_wait')
                                 and job['gap'] not in pending and job['lease'] not in checking
                                 and not self._parked(job))
@@ -509,7 +517,7 @@ class Runner:
                                       publication_turns.get(self._check_identity(item), -1))
                             publication_sequence += 1
                             publication_turns[self._check_identity(job)] = publication_sequence
-                            if job['phase'] in UNCERTAIN:
+                            if job['phase'] in (*UNCERTAIN, 'blocked'):
                                 recovery[job['lease']] = now + RECOVERY_INTERVAL
                             publication = pool.submit(self.advance, job)
                     if admission is not None:

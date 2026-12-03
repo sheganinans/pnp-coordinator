@@ -657,8 +657,8 @@ def reconcile_blocked_push(work, run, revision, sha256, commit, now=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
 
 
-def jobs(work, now=None):
-    """List live operational jobs in candidate acceptance order (Main only)."""
+def jobs(work, now=None, *, include_fork_readback_blocks=False):
+    """List live operational jobs; the publication owner may also select exact readback blocks."""
     with _reader(work) as db:
         if db is None or not _has_table(db):
             return []
@@ -667,9 +667,15 @@ def jobs(work, now=None):
             return []
         now = _now(now)
         phases = ",".join("?" for _ in OPERATIONAL)
+        selector, args = f"j.phase IN ({phases})", OPERATIONAL
+        if include_fork_readback_blocks:
+            from lifecycle_publish import FORK_READBACK_UNAVAILABLE
+            selector += (" OR (j.phase='blocked' AND j.message=? AND j.commit_sha IS NOT NULL"
+                         " AND j.pr IS NULL AND j.reason IS NULL AND d.at IS NOT NULL)")
+            args += (FORK_READBACK_UNAVAILABLE,)
         rows = db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
-                          + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
-                            " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
+                          + f" WHERE ({selector}) AND l.closed IS NULL AND l.expiry>?"
+                            " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*args, now))
         result = []
         for row in rows:
             if _operational_lease(db, row, now, retired):

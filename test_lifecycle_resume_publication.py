@@ -1,5 +1,6 @@
 """Offline recovery of a checked publication through the private lifecycle journal."""
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -7,12 +8,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import desk
 import lifecycle
 import lifecycle_publish as publisher
+import lifecycle_runner
 
 
 NOW = 1_700_000_000.0
@@ -181,6 +184,47 @@ class ResumePublication(unittest.TestCase):
             self.assertEqual(self.reconcile(commit)["phase"], "pushed")
         self.assertEqual(self.row(), before | {"phase": "pushed", "message": None})
         self.assertEqual(self.git(fork, "rev-parse", ref), commit)
+
+    def test_owner_loop_keeps_negative_readback_fenced_then_confirms_exact_fork(self):
+        base, fork, _, commit, ref = self.fork_fixture()
+        before = self.row()
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE intake SET armed=1")
+        self.assertEqual(lifecycle.jobs(self.work, now=NOW), [])
+        runner = lifecycle_runner.Runner(self.work, clock=lambda: now,
+                                         transport=lambda *_: self.fail("unexpected desk write"))
+
+        class WaitedExecutor(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                future = super().submit(*args, **kwargs)
+                future.result(timeout=5)
+                return future
+
+        tick, now = 0, NOW + 30
+
+        def sleep(_seconds):
+            nonlocal tick, now
+            tick += 1
+            if tick <= 2:
+                self.assertEqual(self.row(), before)
+                self.assertEqual(read.call_count, 1)  # No second lookup before the cooldown.
+                now += 31
+                if tick == 2:
+                    self.git(base, "push", "-q", str(fork), f"{commit}:{ref}")
+            else:
+                raise InterruptedError
+
+        with (patch.object(lifecycle_runner, "time", SimpleNamespace(sleep=sleep)),
+              patch.object(lifecycle_runner, "ThreadPoolExecutor", WaitedExecutor),
+              patch.object(lifecycle, "_now", side_effect=lambda value: now if value is None else value),
+              patch.object(lifecycle, "terminal_targets", return_value=()),
+              patch.object(publisher, "_ssh_git", side_effect=lambda *a, **kw: self.read_fork(fork, *a, **kw)) as read,
+              patch.object(publisher, "push", side_effect=AssertionError("unexpected fork replay")),
+              patch.object(publisher, "create_pr", side_effect=AssertionError("unexpected PR")),
+              self.assertRaises(InterruptedError)):
+            runner.run()
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.row(), before | {"phase": "pushed", "message": None})
 
     def test_missing_foreign_and_unavailable_fork_keep_the_exact_reservation(self):
         base, fork, pin, commit, ref = self.fork_fixture()
