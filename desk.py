@@ -587,7 +587,8 @@ def send(action, params):
             raise OSError("intake response unavailable")
         return Reply(int(status), None, body)
     with closing(http.client.HTTPSConnection("pequalnp.com", timeout=REQUEST_TIMEOUT)) as conn:
-        conn.request("POST", f"/desk/{action}?{urlencode(params)}")
+        method = "GET" if action == "lease" else "POST"
+        conn.request(method, f"/desk/{action}?{urlencode({'model': 'gpt-6.2-sol', **params})}")
         response = conn.getresponse()
         try:
             body = response.read()
@@ -1342,6 +1343,103 @@ def _regular_schedule_plan(state, now, pending):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
 
 
+def _recover_restart_release(db, work, a, clock, transport):
+    """Repeat only upstream's explicitly safe release, after exact readback."""
+    now = clock()
+    if now < _turn_at(db, a["not_before"]):
+        return False
+    rows = db.execute("SELECT * FROM request WHERE outcome IS NULL ORDER BY sent,id").fetchall()
+    restart = ("the desk could not answer (it restarted while answering). Ask /desk/lease before taking again "
+               "if you asked for a lease; otherwise try again in a moment.")
+    for original in rows:
+        body = response_object(original["body"])
+        if original["action"] != "release" or original["status"] != 503 or not body or body.get("error") != restart:
+            continue
+        pending = [r for r in rows if r["lease"] == original["lease"]]
+        if any(r["action"] != "release" or r["reason"] != original["reason"]
+               or r["status"] != 503 or response_object(r["body"]) != body for r in pending):
+            continue
+        lease = db.execute("SELECT * FROM lease WHERE id=? AND gap=?",
+                           (original["lease"], original["gap"])).fetchone()
+        queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?",
+                            (original["lease"],)).fetchone()
+        if lease is not None and lease["closed"] is not None:
+            confirmed = db.execute(
+                "SELECT id FROM request WHERE lease=? AND action='release' AND reason=? "
+                "AND sent>=? AND outcome IN ('released','gone') ORDER BY rowid DESC LIMIT 1",
+                (original["lease"], original["reason"], original["sent"])).fetchone()
+            if confirmed is not None:
+                evidence = json.dumps({"confirmed_release": confirmed["id"], "original_outcome": "unknown"})
+                with db:
+                    for request in pending:
+                        db.execute("UPDATE request SET outcome='inactive',evidence=? WHERE id=?",
+                                   (evidence, request["id"]))
+                return True
+            continue
+        if lease is None or queued is None or queued["reason"] != original["reason"] or _publication_busy(db, original["lease"]):
+            continue
+        readback = db.execute("SELECT * FROM request WHERE action='lease' AND lease=? ORDER BY rowid DESC LIMIT 1",
+                              (original["lease"],)).fetchone()
+        if (readback is None or readback["received"] is None or readback["sent"] < max(r["sent"] for r in pending)
+                or now - readback["received"] > 30 or readback["status"] != 200):
+            rid = secrets.token_hex(12)
+            # Read-only custody and pacing survive a crash without creating an unknown write.
+            with db:
+                db.execute("INSERT INTO request(id,action,gap,lease,sent,floor,outcome) VALUES(?,?,?,?,?,?,?)",
+                           (rid, "lease", original["gap"], original["lease"], now, now + SPACING, "read_only"))
+            try:
+                response = transport("lease", {"id": original["lease"]})
+            except (OSError, http.client.HTTPException):
+                return True
+            received = clock()
+            with db:
+                db.execute("UPDATE request SET received=?,status=?,body=?,floor=? WHERE id=?",
+                           (received, response.status, response.body, received + SPACING, rid))
+            return True
+        observed = response_object(readback["body"])
+        receipt = response_object(lease["receipt"])
+        if (not observed or observed.get("lease") != original["lease"] or observed.get("gap") != original["gap"]
+                or observed.get("handle") != a["handle"] or type(observed.get("live")) is not bool or not receipt
+                or observed.get("terms") != receipt.get("lease", {}).get("terms")):
+            continue
+        evidence = json.dumps({"lease_readback": readback["id"], "original_outcome": "unknown",
+                               "authority": "https://pequalnp.com/join.txt"})
+        if observed["live"]:
+            rid = secrets.token_hex(12)
+            params = {"lease": original["lease"], "reason": original["reason"]}
+            if queued["program"] is not None:
+                params["program"] = queued["program"]
+            with db:
+                db.execute("INSERT INTO request(id,action,gap,lease,reason,sent,floor,evidence) VALUES(?,?,?,?,?,?,?,?)",
+                           (rid, "release", original["gap"], original["lease"], original["reason"], now, now, evidence))
+            try:
+                response = transport("release", params)
+            except (OSError, http.client.HTTPException):
+                return True
+            received = clock()
+            with db:
+                db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
+                           (received, response.status, response.body, rid))
+            request = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
+            try:
+                with db:
+                    finish(db, request, response, received, a, clock(), evidence, work=work)
+            except DeskError:
+                return True
+            if response.status != 410 and not 200 <= response.status < 300:
+                return True
+        # Ended custody does not establish whether any earlier release executed.
+        with db:
+            if not observed["live"]:
+                close_lease(db, original, "inactive")
+            for request in pending:
+                db.execute("UPDATE request SET outcome='inactive',evidence=? WHERE id=? AND outcome IS NULL",
+                           (evidence, request["id"]))
+        print(f"reconciled restart release {original['gap']}; original outcome remains unknown", flush=True)
+        return True
+    return False
+
+
 def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default):
     a = authority(work)
     require(not with_hard or not a.get("legacy_fences", {}).get("another", False),
@@ -1384,6 +1482,10 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
                 with writer(work, blocking=True) as db:
                     _resume_saved_replies(db, authority(work), clock(), work, attempted_recovery)
                 continue
+            if any(req["action"] == "release" and req["status"] == 503 for req in state["pending"]):
+                with writer(work, blocking=True) as db:
+                    if _recover_restart_release(db, work, authority(work), clock, transport):
+                        continue
             alerts = {}
             for lease in state["active"]:
                 gap, expiry = lease["gap"], lease["expiry"]

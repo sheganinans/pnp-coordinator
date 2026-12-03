@@ -1441,8 +1441,6 @@ class DeskCommands(unittest.TestCase):
         self.assert_timing(start + 5, start + 60)
         self.run_schedule(jumps=[], requests=[])
         self.assertTrue(self.status()["intake_armed"])
-        self.assertEqual(self.status()["pending"], [item])
-        self.assertEqual(self.cmd("recover", item["id"], code=1), "empty (60-second poll)")
         self.assertEqual(self.status()["pending"], [])
         self.assert_timing(start + 5, start + 60)
         self.run_schedule(
