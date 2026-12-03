@@ -19,6 +19,7 @@ from frontier import COLLECTION, WORK, encode, get, journal, put
 from frontier_grants import valid_gap
 
 BOARD_TIME, BOARD_BYTES = 40, 4 * 1024 * 1024
+ROW_TIME, ROW_BYTES = 12, 1024 * 1024
 _STATUS = b'\n200'
 BOARD_POLL, DESK_POLL = 300, 15
 DESK_BATCH, PENDING_BATCH = 1024, 64
@@ -37,8 +38,7 @@ OUTCOMES = frozenset(('rate_limited', 'gone', 'empty', 'already_held', 'released
                       'superseded_renewal', 'empty_holding', 'not_applied', 'inactive'))
 
 
-def read_board() -> bytes:
-    timeout, cap = BOARD_TIME, BOARD_BYTES
+def _read_public(path: str, timeout: int, cap: int) -> bytes:
     # Accept identity only: do not let an HTTP content encoding expand the bounded body.
     # Enforce the cap at the pipe too, independently of the curl version and Content-Length.
     deadline = time.monotonic() + timeout
@@ -46,7 +46,7 @@ def read_board() -> bytes:
             '--globoff', '--max-redirs', '0', '--retry', '0', '--max-time', str(timeout),
             '--max-filesize', str(cap), '--header', 'Accept: application/json',
             '--header', 'Accept-Encoding: identity', '--header', 'Cache-Control: no-cache',
-            '--write-out', '\n%{response_code}', 'https://pequalnp.com/desk/board']
+            '--write-out', '\n%{response_code}', 'https://pequalnp.com' + path]
     try:
         with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL,
@@ -79,6 +79,16 @@ def read_board() -> bytes:
     except (OSError, subprocess.SubprocessError):
         raise ValueError('public desk request unavailable') from None
     return bytes(memoryview(payload)[:-len(_STATUS)])
+
+
+def read_board() -> bytes:
+    return _read_public('/desk/board', BOARD_TIME, BOARD_BYTES)
+
+
+def read_row(gap: str) -> bytes:
+    if not valid_gap(gap):
+        raise ValueError('expected an exact public desk gap')
+    return _read_public(f'/desk/row?gap={gap}', ROW_TIME, ROW_BYTES)
 
 
 def _preserve_board(root: Path, raw: bytes, digest: str) -> None:

@@ -644,6 +644,19 @@ On EC2 the same worker atomically exports a last-40 advisory page to `/var/lib/p
 
 Inspect stored data on demand. Partial or stale observations do not establish an upstream change or absence. For rollback, stop only the affected collector and retain its archive and lock file.
 
+### Read-only family offers
+
+`family_offer_watch.py` is a standalone observation tool, not a Main service. Replay captured boards without network access, or run one authorized observer with `watch` in its own workspace. `watch` reads the public board and at most one shortlisted exact row per cycle, with a 30-second pause between cycles. It has no authenticated desk, proof, model, or agent actions.
+
+```sh
+python3 family_offer_watch.py --state .workdir/family-offer-observation replay BOARD1.json BOARD2.json
+python3 family_offer_watch.py --state .workdir/family-offer-observation events --after 0
+```
+
+The board can be a partial projection. Diff listed row ID, posting, mode, title and offerability, not the producer timestamp alone. An omitted row is unknown; it neither generates a non-offer event nor wipes its prior observation. Ignore older producer timestamps and byte-identical replays at the same timestamp. Positive rows still need exact reconciliation: the two title patterns only shortlist ordinary prove offers, never constitute statement matches. Successful exact-row reads must match ID, posting, mode, offerability and canonical target. They emit the exact posted statement and digest, not a current lease, eligibility attestation, or proof pin. A failed/unconfirmed lookup does not close a row. There is one lookup attempt per material offer observation; a restart does not reissue a recorded attempt. Board metadata cannot detect statement changes that it does not expose.
+
+`events --after SEQ` returns up to 100 ordered local records. Readbacks, including titles and exact statements, are untrusted evidence. Consumers can persist the last processed `seq`; do not turn offer records into admissions or treat this local sequence as an upstream cursor. Use a separate state directory for replay and observation runs. Do not install this alongside another public board poller. The existing full-board archive remains separate and is not reactivated.
+
 Proof briefs may reuse an existing reviewed card only when its exact statement and accepted anchors match the new pin. Recheck the first premise; the archive is not proof, desk authority, or a dispatch prerequisite. To record a short reviewed result against retained evidence, use `frontier.py record TITLE FILE --source PIN:PATH` or cite exact stored observations; `--gap GAP --method METHOD --statement-sha SHA` binds a proof card. `frontier.py bootstrap --pin SHA` rebuilds a lexical catalog from existing local accepted objects only.
 
 Request isolated manual analysis only for a concrete question. Run `omp --config .omp/frontier-isolated.yml --no-extensions --no-skills --no-rules --no-context-files --tools task,eval,wait --session-dir "$ATTEMPT"` in a separate operator. Before a spawn, record its bounded question, archived observation IDs or exact accepted anchors, and stop condition under `.workdir/frontier/attempts/`. Keep request context sanitized and do not replay an ambiguous launch. Only the isolated analyst may use `frontier_grant` for the safe posted-target projection; it is not live lease state.
@@ -679,6 +692,7 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/verifier-objects.git`, `.workdir/verifier-objects.lock` | Lifecycle-owned accepted-only object cache referenced by staged checkouts. No private refs or alternate object store. Retain while any stage may be used; rebuild from trusted accepted main only with the runner stopped and retained stages accounted for. |
 | `.workdir/upstream-fetch.lock` | Serializes the shared accepted-ref update for concurrent preparation and publication. Do not remove while a fetch might own it. |
 | `.workdir/frontier/` | Historical public Git, indices, reviewed notes, proof cards, and Opportunities evidence. Keep referenced pins and records. Passive collection has a separate `collection/` directory; do not feed it to agents or prune the archive wholesale. |
+| Explicit `family_offer_watch.py --state` directory (convention `.workdir/family-offer-observation/`) | Operator-owned public observation journal and writer lock. Preserve while a consumer needs its cursor or an observation is review evidence. Reset only while stopped and after preserving referenced evidence; keep replay databases in task scratch. Never put leases or credentials here. |
 | `policy_version` and `policy_scan` in `.workdir/frontier/frontier.sqlite3`; `.workdir/frontier/policy-watch.lock` | Independent live upstream policy watcher and operator review journal. Retain exact versions and reasons. Keep the lock inode while a watcher or scan may own it. |
 | `.workdir/frontier/grants/` | Coordinator-derived posted-target projections, one latest safe copy per canonical gap. Not lease state. Rebuildable from live preparation; contains no raw receipts or tokens. May prune these copies when not in use without touching retained proof or research evidence. |
 | `.workdir/runs/`, `.workdir/verify/`, `.workdir/prepare.*` | Task-owned worktrees, briefs, evidence, checker logs and transient preparation. Remove completed trees with `git worktree remove` only after in-use checks and evidence/ref preservation. Do not discard unresolved negative results, ready bytes, or untracked work. |
