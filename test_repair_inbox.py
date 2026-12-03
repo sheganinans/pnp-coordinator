@@ -404,6 +404,45 @@ class RepairInbox(unittest.TestCase):
             self.assertEqual(inbox.feedback_scan(self.work, clock=lambda: now + 180, alert_state=alerts), [])
             self.assertEqual(reads, [619, 618, 617])
 
+    def test_changed_pr_stays_prioritized_until_feedback_pages_wrap(self):
+        now = int(datetime.fromisoformat(STARTED).timestamp())
+        pull = f'{inbox.WEB}/pull/'
+        alerts = self.feedback_alerts(pull + str(PR))
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.executemany('INSERT INTO feedback_pr(pr,polled) VALUES (?,?)',
+                           ((number, now - 1 if number == PR else 1) for number in (PR, *range(200, 622))))
+        requested = []
+        comment = dict(id=80, user={'login': 'someone'}, updated_at=STARTED, body='**REJECTED**')
+        comment_route = f'issues/{PR}/comments?per_page=30&page='
+
+        def read(route):
+            number = int(route.split('/')[1])
+            if route == f'pulls/{number}':
+                requested.append(number)
+                return dict(self.pr, number=number, html_url=pull + str(number))
+            if number == PR:
+                requested.append(route)
+            if route == comment_route + '1':
+                return [dict(comment, id=index, user={'login': OWNER}) for index in range(1, 31)]
+            return [comment] if route == comment_route + '2' else []
+
+        def sweep(elapsed):
+            requested.clear()
+            self.assertEqual(inbox.feedback_scan(self.work, api=read, clock=lambda: now + elapsed,
+                                                 alert_state=alerts), [])
+
+        sweep(0)
+        self.assertIn(comment_route + '1', requested)
+        self.assertEqual(inbox.feedback_pending(self.work), [])
+        sweep(90)
+        self.assertEqual(requested, [PR, comment_route + '2', 619, 618])
+        item, = inbox.feedback_pending(self.work)
+        self.assertEqual(item['url'], pull + f'{PR}#issuecomment-80')
+        self.assertEqual(inbox.pending(self.work, self.api), ([], []))
+        sweep(180)
+        self.assertEqual(requested, [617, 616, 615])
+
     def test_alert_hint_requires_owned_identity_and_retries_within_shared_budget(self):
         now = int(datetime.fromisoformat(STARTED).timestamp())
         alerts = self.feedback_alerts(f'{inbox.WEB}/pull/{PR}')

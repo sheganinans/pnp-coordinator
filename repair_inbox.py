@@ -68,7 +68,7 @@ END;
 CREATE TABLE IF NOT EXISTS feedback_hint_cursor (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1), seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback_hint (
-    pr INTEGER PRIMARY KEY, seq INTEGER NOT NULL, attempted INTEGER);
+    pr INTEGER PRIMARY KEY, seq INTEGER NOT NULL, attempted INTEGER, wrapped INTEGER NOT NULL DEFAULT 0);
 """
 FEEDBACK_DECISIONS = ('no-action', 'settled', 'clarification', 'routed')
 
@@ -510,7 +510,7 @@ def _import_feedback_hints(db, path, now):
     with db:
         db.executemany('''INSERT INTO feedback_hint(pr,seq)
             SELECT pr,? FROM feedback_pr WHERE pr=?
-            ON CONFLICT(pr) DO UPDATE SET seq=excluded.seq WHERE excluded.seq>feedback_hint.seq''',
+            ON CONFLICT(pr) DO UPDATE SET seq=excluded.seq,wrapped=0 WHERE excluded.seq>feedback_hint.seq''',
                        ((seq, int(match[1])) for seq, url in rows
                         if isinstance(url, str) and (match := FEEDBACK_HINT_URL.fullmatch(url))))
         db.execute('''INSERT INTO feedback_hint_cursor VALUES (1,?)
@@ -538,12 +538,12 @@ def _feedback_targets(work, now, numbers, alert_state, issues):
                 _import_feedback_hints(db, alert_state, now)
             except FAILED_READ:
                 issues.append('alert-journal-unavailable')
-            priority = list(map(dict, db.execute('''SELECT p.*,h.seq AS hint_seq
+            priority = list(map(dict, db.execute('''SELECT p.*,h.seq AS hint_seq,h.wrapped
                 FROM feedback_hint h JOIN feedback_pr p USING(pr)
                 ORDER BY coalesce(h.attempted,0),h.seq LIMIT ?''', (FEEDBACK_BATCH - 1,))))
         excluded = [row['pr'] for row in priority]
         exclude_sql = 'AND p.pr NOT IN (' + ','.join('?' for _ in excluded) + ')' if excluded else ''
-        history = list(map(dict, db.execute(f'''SELECT p.*,h.seq AS hint_seq FROM feedback_pr p
+        history = list(map(dict, db.execute(f'''SELECT p.*,h.seq AS hint_seq,h.wrapped FROM feedback_pr p
             LEFT JOIN feedback_hint h USING(pr) WHERE (p.closed IS NULL OR p.closed>=?)
             {exclude_sql}
             ORDER BY coalesce(p.polled,0),p.pr DESC LIMIT ?''',
@@ -623,6 +623,7 @@ def feedback_scan(work, *, api=None, numbers=(), clock=time.time, alert_state=No
 
         number = target['pr']
         hint_seq = target.get('hint_seq')
+        wrapped = target.get('wrapped') or 0
         complete = False
         pr = None
         closed = target.get('closed')
@@ -647,7 +648,10 @@ def feedback_scan(work, *, api=None, numbers=(), clock=time.time, alert_state=No
                         issues.append(f'{number}:time-budget')
                         break
                     kind, route, anchor = FEEDBACK_ROUTES[lane]
+                    bit = 1 << lane
                     lane = (lane + 1) % len(FEEDBACK_ROUTES)
+                    if wrapped & bit:
+                        continue
                     column = kind + '_page'
                     page = target.get(column, 1)
                     try:
@@ -656,10 +660,12 @@ def feedback_scan(work, *, api=None, numbers=(), clock=time.time, alert_state=No
                             raise ObservationError('malformed GitHub feedback page')
                         events.extend(item for row in rows if (item := _feedback_item(pr, kind, anchor, row)))
                         pages[column] = page + 1 if len(rows) == FEEDBACK_PAGE else 1
+                        if pages[column] == 1:
+                            wrapped |= bit
                     except FAILED_READ:
                         issues.append(f'{number}:{kind}')
             complete = (closed is not None and closed < now - FEEDBACK_CLOSED_GRACE
-                        or len(pages) == len(FEEDBACK_ROUTES))
+                        or wrapped == (1 << len(FEEDBACK_ROUTES)) - 1)
         except FAILED_READ:
             issues.append(f'{number}:identity')
         with open_inbox(work) as db, db:
@@ -674,7 +680,8 @@ def feedback_scan(work, *, api=None, numbers=(), clock=time.time, alert_state=No
                 if complete:
                     db.execute('DELETE FROM feedback_hint WHERE pr=? AND seq=?', (number, hint_seq))
                 else:
-                    db.execute('UPDATE feedback_hint SET attempted=? WHERE pr=? AND seq=?', (now, number, hint_seq))
+                    db.execute('UPDATE feedback_hint SET attempted=?,wrapped=? WHERE pr=? AND seq=?',
+                               (now, wrapped, number, hint_seq))
     return issues
 
 
