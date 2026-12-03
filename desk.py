@@ -74,6 +74,7 @@ SLOW_POLL_INTERVAL = 60
 RESTART_READBACK_INTERVAL = 30
 _RESTART_ERROR = ("the desk could not answer (it restarted while answering). Ask /desk/lease before taking again "
                   "if you asked for a lease; otherwise try again in a moment.")
+_RESTART_AUTHORITY = "https://pequalnp.com/join.txt"
 REASONS = ("submitted", "reduced", "exhausted", "hypothesis_too_weak", "missing_lemma",
            "statement_seems_false", "does_not_elaborate", "out_of_time", "other")
 GAP = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -1359,6 +1360,30 @@ def _regular_schedule_plan(state, now, pending):
     return _SchedulePlan(argparse.Namespace(command="next", hard=False, ordinary_only=bool(isolated)))
 
 
+def _restart_readback_live(readback, lease, handle, at):
+    if (readback is None or readback["status"] != 200 or readback["body"] is None
+            or readback["received"] is None or not readback["sent"] <= readback["received"] <= at
+            or at - readback["received"] > REQUEST_TIMEOUT):
+        return None
+    try:
+        observed = research_signal.read_object(readback["body"])
+    except (ValueError, RecursionError):
+        return None
+    receipt_lease = (response_object(lease["receipt"]) or {}).get("lease")
+    terms = receipt_lease.get("terms") if isinstance(receipt_lease, dict) else None
+    if (isinstance(terms, dict) and observed.get("lease") == lease["id"] and observed.get("gap") == lease["gap"]
+            and observed.get("handle") == handle and type(observed.get("live")) is bool
+            and observed.get("terms") == terms):
+        return observed["live"]
+    return None
+
+
+def _settle_restart_releases(db, pending, evidence):
+    # Ended custody does not establish whether any earlier release executed.
+    db.executemany("UPDATE request SET outcome='inactive',evidence=? WHERE id=? AND outcome IS NULL",
+                   ((evidence, request["id"]) for request in pending))
+
+
 def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=False):
     """Repeat only upstream's explicitly safe release, after exact readback."""
     now = clock()
@@ -1371,10 +1396,16 @@ def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=Fals
             continue
         pending = [r for r in rows if r["lease"] == original["lease"]]
         if pending[0]["id"] != original["id"] or any(
-            r["gap"] != original["gap"] or r["reason"] != original["reason"] or not _is_restart_release(r)
+            r["action"] != "release" or r["gap"] != original["gap"] or r["reason"] != original["reason"]
             for r in pending
         ):
             continue
+        other = [r for r in pending if not _is_restart_release(r)]
+        repeat = None
+        if other:
+            if len(other) != 1 or other[0]["status"] != 410 or other[0]["id"] != pending[-1]["id"]:
+                continue
+            repeat = pending.pop()
         lease = db.execute("SELECT * FROM lease WHERE id=? AND gap=?",
                            (original["lease"], original["gap"])).fetchone()
         queued = db.execute("SELECT reason,program FROM release_queue WHERE lease=?",
@@ -1384,44 +1415,56 @@ def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=Fals
                 "SELECT id FROM request WHERE lease=? AND gap=? AND action='release' AND reason=? "
                 "AND sent>=? AND outcome IN ('released','gone') ORDER BY rowid DESC LIMIT 1",
                 (original["lease"], original["gap"], original["reason"], original["sent"])).fetchone()
-            if confirmed is not None:
+            if confirmed is not None and repeat is None:
                 evidence = json.dumps({"confirmed_release": confirmed["id"], "original_outcome": "unknown"})
                 with db:
-                    for request in pending:
-                        db.execute("UPDATE request SET outcome='inactive',evidence=? WHERE id=?",
-                                   (evidence, request["id"]))
+                    _settle_restart_releases(db, pending, evidence)
                 return True
             if lease["closed"] != "superseded":
                 continue
-        if lease is None or queued is None or queued["reason"] != original["reason"] or _publication_busy(db, original["lease"]):
+        if lease is None:
+            continue
+        if repeat is not None:
+            # Older schedulers could commit the HTTP capture separately before
+            # applying it. Recover only a repeat tied to its exact live readback.
+            evidence = response_object(repeat["evidence"]) or {}
+            readback_id = evidence.get("lease_readback")
+            if (not isinstance(readback_id, str) or evidence.get("original_outcome") != "unknown"
+                    or evidence.get("authority") != _RESTART_AUTHORITY or repeat["received"] is None
+                    or not repeat["sent"] <= repeat["received"] <= now):
+                continue
+            readback = db.execute("""
+                SELECT * FROM request WHERE id=? AND action='lease' AND lease=? AND gap=? AND outcome='read_only'
+            """, (readback_id, lease["id"], lease["gap"])).fetchone()
+            if (readback is None or max(r["received"] for r in pending) > readback["sent"]
+                    or _restart_readback_live(readback, lease, a["handle"], repeat["sent"]) is not True):
+                continue
+            settled = json.dumps({"confirmed_release": repeat["id"], "original_outcome": "unknown"})
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                finish(db, repeat, Reply(410, None, repeat["body"]), repeat["received"], a, now,
+                       repeat["evidence"], work=work)
+                _settle_restart_releases(db, pending, settled)
+            return True
+        if queued is None or queued["reason"] != original["reason"] or _publication_busy(db, original["lease"]):
             continue
         readback = db.execute("""
             SELECT rowid,* FROM request WHERE action='lease' AND lease=? AND gap=? ORDER BY rowid DESC LIMIT 1
         """, (original["lease"], original["gap"])).fetchone()
-        observed = None
-        if (readback is not None and readback["status"] == 200 and readback["body"] is not None
-                and readback["received"] is not None and readback["sent"] <= readback["received"] <= now
-                and now - readback["received"] <= REQUEST_TIMEOUT
-                and db.execute("""
-                    SELECT 1 FROM request WHERE rowid>? AND action='release' AND lease=? AND gap=? LIMIT 1
-                """, (readback["rowid"], original["lease"], original["gap"])).fetchone() is None):
-            try:
-                observed = research_signal.read_object(readback["body"])
-            except (ValueError, RecursionError):
-                pass
-        receipt_lease = (response_object(lease["receipt"]) or {}).get("lease")
-        terms = receipt_lease.get("terms") if isinstance(receipt_lease, dict) else None
-        if (not isinstance(terms, dict) or not observed or observed.get("lease") != original["lease"]
-                or observed.get("gap") != original["gap"] or observed.get("handle") != a["handle"]
-                or type(observed.get("live")) is not bool or observed.get("terms") != terms):
+        live = None
+        if readback is not None and db.execute("""
+            SELECT 1 FROM request WHERE rowid>? AND action='release' AND lease=? AND gap=? LIMIT 1
+        """, (readback["rowid"], original["lease"], original["gap"])).fetchone() is None:
+            live = _restart_readback_live(readback, lease, a["handle"], now)
+        if live is None:
             # Among outstanding releases, try the least recently probed generation.
             last = readback["sent"] if readback is not None else -math.inf
             if probe is None or last < probe[0]:
                 probe = last, original
             continue
         evidence = json.dumps({"lease_readback": readback["id"], "original_outcome": "unknown",
-                               "authority": "https://pequalnp.com/join.txt"})
-        if observed["live"]:
+                               "authority": _RESTART_AUTHORITY})
+        if live:
             rid = secrets.token_hex(12)
             params = {"lease": original["lease"], "reason": original["reason"]}
             if queued["program"] is not None:
@@ -1442,15 +1485,13 @@ def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=Fals
                     finish(db, request, response, received, a, clock(), evidence, work=work)
                 except DeskError:
                     return True
-            if response.status != 410 and not 200 <= response.status < 300:
-                return True
-        # Ended custody does not establish whether any earlier release executed.
-        with db:
-            if not observed["live"]:
+                if response.status != 410 and not 200 <= response.status < 300:
+                    return True
+                _settle_restart_releases(db, pending, evidence)
+        else:
+            with db:
                 close_lease(db, original, "inactive")
-            for request in pending:
-                db.execute("UPDATE request SET outcome='inactive',evidence=? WHERE id=? AND outcome IS NULL",
-                           (evidence, request["id"]))
+                _settle_restart_releases(db, pending, evidence)
         print(f"reconciled restart release {original['gap']}; original outcome remains unknown", flush=True)
         return True
     if probe is None:

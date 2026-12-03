@@ -111,7 +111,8 @@ class RestartRelease(unittest.TestCase):
         start = self.now
         self.step(reply(self.observation()))
         self.now += 5
-        self.step(reply(RESTART, 503))
+        repeated = reply(RESTART | {'retry_after_s': 3}, 503)
+        self.step(repeated)
         self.now += 5
         self.assertFalse(self.step(OSError('must not reuse old observation')))
         state = desk.status(self.work, self.now)
@@ -123,6 +124,7 @@ class RestartRelease(unittest.TestCase):
         self.step(OSError('must not send'))
         self.assertEqual([c[0] for c in self.calls], ['lease', 'release', 'lease'])
         self.assertTrue(all(r['outcome'] is not None for r in self.rows()))
+        self.assertEqual(self.rows()[2]['body'], repeated.body)
 
     def test_unknown_repeat_transport_stays_fenced(self):
         self.step(reply(self.observation()))
@@ -149,6 +151,42 @@ class RestartRelease(unittest.TestCase):
         self.assertTrue(self.step(OSError('must not replay')))
         self.assertEqual(self.calls, [])
         self.assertEqual(self.rows()[0]['outcome'], 'inactive')
+
+    def test_captured_repeat_410_is_settled_atomically_after_restart(self):
+        self.arm()
+        self.step(reply(self.observation()))
+        original, readback = self.rows()
+        sent = self.now + desk.SPACING
+        evidence = json.dumps({'lease_readback': readback['id'], 'original_outcome': 'unknown',
+                               'authority': 'https://pequalnp.com/join.txt'})
+        gone_body = b'{"error": "lease is no longer live"}\n'
+        with desk.writer(self.work) as db, db:
+            db.execute("""INSERT INTO request(id,action,gap,lease,reason,sent,floor,received,status,body,evidence)
+                          VALUES('repeat','release','L-meta-1',?,'other',?,?,?,410,?,?)""",
+                       (self.token, sent, sent, sent + 1, gone_body, evidence))
+            db.execute('UPDATE request SET body=? WHERE id=?',
+                       (reply(self.observation(handle='someone-else')).body, readback['id']))
+        self.now = sent + 60
+        self.assertFalse(self.step(OSError('uncorrelated response must stay fenced')))
+        self.assertIsNone(self.rows()[-1]['outcome'])
+        with desk.writer(self.work) as db, db:
+            db.execute('UPDATE request SET body=? WHERE id=?', (readback['body'], readback['id']))
+
+        with patch.object(desk, '_settle_restart_releases', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.step(OSError('must not resend'))
+        self.assertIsNone(self.rows()[-1]['outcome'])
+        self.assertEqual(len(desk.status(self.work, self.now)['active']), 1)
+
+        self.assertTrue(self.step(OSError('must not resend')))
+        self.assertEqual([c[0] for c in self.calls], ['lease'])
+        first, _, repeat = self.rows()
+        self.assertEqual((first['outcome'], first['body']), ('inactive', original['body']))
+        self.assertEqual(json.loads(first['evidence']), {'confirmed_release': 'repeat', 'original_outcome': 'unknown'})
+        self.assertEqual((repeat['outcome'], repeat['body'], repeat['evidence']), ('gone', gone_body, evidence))
+        state = desk.status(self.work, self.now)
+        self.assertEqual((state['active'], state['pending']), ([], []))
+        self.assertEqual(desk._schedule_plan(state, self.now).action.command, 'next')
 
     def test_scheduler_recovers_then_resumes_intake_without_worker_drain(self):
         self.arm()
