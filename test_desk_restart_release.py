@@ -1,7 +1,9 @@
 """Offline exact restart-503 release recovery; no real desk calls."""
 from argparse import Namespace
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -94,6 +96,45 @@ class RestartRelease(unittest.TestCase):
         self.step(reply({}, 410))
         self.assertEqual(self.rows()[0]['outcome'], 'inactive')
         self.assertEqual(self.rows()[-1]['outcome'], 'gone')
+
+    def test_contended_repeat_410_is_saved_before_apply_and_never_reposted(self):
+        self.arm()
+        self.assertTrue(self.step(reply(self.observation())))
+        self.now += desk.SPACING
+        body = b'{"error":"lease is no longer live"}\n'
+        blocked = 0
+        path = self.work / 'desk' / 'state.sqlite3'
+        with closing(sqlite3.connect(path)) as reader, desk.writer(self.work) as db:
+            db.execute('PRAGMA busy_timeout=0')
+
+            def transport(action, params):
+                self.calls.append((action, params))
+                self.assertEqual((action, params), ('release', {'lease': self.token, 'reason': 'other'}))
+                reader.execute('BEGIN')
+                reader.execute('SELECT count(*) FROM lease').fetchone()
+                return desk.Reply(410, None, body)
+
+            def unblock(delay):
+                nonlocal blocked
+                blocked += 1
+                self.assertEqual(delay, desk._SQLITE_RETRY_DELAY)
+                self.assertTrue(reader.in_transaction)
+                reader.rollback()
+
+            with patch.object(desk, '_settle_restart_releases', side_effect=StopSchedule), \
+                    self.assertRaises(StopSchedule):
+                desk._recover_restart_release(db, self.work, self.a, lambda: self.now, transport,
+                                              reply_sleep=unblock)
+
+        self.assertEqual(blocked, 1)
+        original, _, repeat = self.rows()
+        self.assertIsNone(original['outcome'])
+        self.assertEqual((repeat['status'], repeat['body'], repeat['outcome']), (410, body, None))
+        self.now += desk.SPACING
+        self.assertTrue(self.step(OSError('must not repost the captured release')))
+        self.assertEqual([call[0] for call in self.calls], ['lease', 'release'])
+        original, _, repeat = self.rows()
+        self.assertEqual((original['outcome'], repeat['outcome']), ('inactive', 'gone'))
 
     def test_identity_and_terms_mismatches_never_release(self):
         for change in ({'lease': receipt(2)['lease']['id']}, {'gap': 'L-meta-2'},

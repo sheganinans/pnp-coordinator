@@ -5,6 +5,10 @@ changed desk state. Never clear the DB, resend the request, or infer loss from
 an expired clock. `recover REQUEST` consumes the saved HTTP reply, if complete.
 The scheduler also applies complete saved successful replies locally before
 planning another call. Failed, incomplete, or ambiguous replies still need review.
+The scheduler retries SQLite contention locally, never by repeating a sent
+request. Status uses a read-only snapshot in the normal case. If SQLite reports
+that a hot rollback journal needs recovery, it opens the existing ledger only
+to let SQLite roll it back before reading. Other state I/O errors fail closed.
 For a lost/invalid reply, obtain an original correlated response or an explicit
 desk-side confirmation. Supply it via `recover REQUEST --evidence PRIVATE.json`:
 
@@ -35,7 +39,7 @@ no open leases or other pending requests. This is not recovery for timeouts.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -72,6 +76,7 @@ POLL_INTERVAL = 2
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
 RESTART_READBACK_INTERVAL = 30
+_SQLITE_RETRY_DELAY = 0.25
 _RESTART_ERROR = ("the desk could not answer (it restarted while answering). Ask /desk/lease before taking again "
                   "if you asked for a lease; otherwise try again in a moment.")
 _RESTART_AUTHORITY = "https://pequalnp.com/join.txt"
@@ -237,7 +242,8 @@ def _journal(directory, *, create=False):
     path = directory / "state.sqlite3"
     flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
     os.close(os.open(path, flags, 0o600))
-    with closing(sqlite3.connect(path)) as db:
+    filename = path if create else path.absolute().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(filename, uri=not create)) as db:
         db.row_factory = sqlite3.Row
         if create:
             db.executescript(SCHEMA)
@@ -249,6 +255,42 @@ def writer(work, *, blocking=False):
     with _desk_lock(work, "lock", "another desk command is in progress", blocking=blocking) as directory:
         with _journal(directory, create=True) as db:
             yield db
+
+
+def _sqlite_busy(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xff == sqlite3.SQLITE_BUSY
+
+
+@contextmanager
+def _replan_on_busy(sleep):
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if not _sqlite_busy(exc):
+            raise
+        sleep(_SQLITE_RETRY_DELAY)
+
+
+def _write_after_reply(db, sleep, operation, *args):
+    # This scope is strictly local: the request was sent exactly once. A BUSY
+    # at either the statement or commit rolls back the transaction before retry.
+    while True:
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                return operation(*args)
+        except sqlite3.OperationalError as exc:
+            if sleep is None or not _sqlite_busy(exc):
+                raise
+            if db.in_transaction:
+                raise sqlite3.DatabaseError("desk reply transaction did not roll back") from exc
+            sleep(_SQLITE_RETRY_DELAY)
+
+
+def _capture_reply(db, rid, reply, received, sleep):
+    _write_after_reply(db, sleep, db.execute, "UPDATE request SET received=?,status=?,body=? WHERE id=?",
+                       (received, reply.status, reply.body, rid))
 
 
 @contextmanager
@@ -497,6 +539,27 @@ def _intake_summary(row, body):
     return {"outcome": outcome, "gap": gap, "sent_at": row["sent"], "http_status": row["status"]}
 
 
+@contextmanager
+def _status_snapshot(work, path):
+    request_table = "SELECT 1 FROM sqlite_master WHERE name='request'"
+    with ExitStack() as connections:
+        db = connections.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        try:
+            initialized = db.execute(request_table).fetchone()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            # mode=ro cannot recover a hot rollback journal. Do not use
+            # immutable=1, delete the journal, or initialize schema here.
+            connections.close()
+            db = connections.enter_context(_journal(_desk_directory(work)))
+            db.execute("BEGIN")
+            initialized = db.execute(request_table).fetchone()
+        yield db, initialized
+
+
 def status(work, now, *, _read_ref=True, _intake_detail=False):
     try:
         a = authority(work)
@@ -513,11 +576,9 @@ def status(work, now, *, _read_ref=True, _intake_detail=False):
         out["last_intake"] = None
     path = work / "desk" / "state.sqlite3"
     if path.exists():
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("BEGIN")
+        with _status_snapshot(work, path) as (db, initialized):
             # A first invocation may still be creating the schema.
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='request'").fetchone():
+            if initialized:
                 address_retry_at = out["address_retry_at"] = _address_retry_at(db)
                 out["turn_at"] = _turn_at(db, floor, address_retry_at=address_retry_at)
                 out["capacity"] = _intake_capacity(db, a)
@@ -927,7 +988,7 @@ def _ready_research(work, active, a):
     return row["id"], row["unit"], research_signal.canonical(row)
 
 
-def dispatch(db, args, a, clock, transport, *, schedule_work=None):
+def dispatch(db, args, a, clock, transport, *, schedule_work=None, reply_sleep=None):
     action, now = args.command, clock()
     scheduled = schedule_work is not None
     active = held(db)
@@ -1028,22 +1089,20 @@ def dispatch(db, args, a, clock, transport, *, schedule_work=None):
             if research is not None:
                 db.execute("INSERT INTO research_intake(signal,request,header) VALUES (?,?,?)",
                            (research, rid, header))
-    req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
+        req = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
     try:
         reply = transport(action, params)
     except (OSError, http.client.HTTPException):
         if scheduled and action == "next" and intake_mode == "ordinary":
-            with db:
-                _quarantine_next(db, rid, clock())
+            _write_after_reply(db, reply_sleep, lambda: _quarantine_next(db, rid, clock()))
         raise _UncertainRequest(f"request {rid} uncertain; obtain desk evidence before recovery") from None
     received = clock()
     # Retain the original response before interpreting it. Recovery can
     # apply the exact correlated reply once even if this process stops here.
-    with db:
-        db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
-                   (received, reply.status, reply.body, rid))
+    _capture_reply(db, rid, reply, received, reply_sleep)
     try:
-        return finish(db, req, reply, received, a, clock(), work=schedule_work)
+        return _write_after_reply(db, reply_sleep,
+                                  lambda: finish(db, req, reply, received, a, clock(), work=schedule_work))
     except DeskError as exc:
         raise _UncertainRequest(f"request {rid} uncertain: {exc}; reconcile first") from None
 
@@ -1148,8 +1207,6 @@ def _resume_saved_replies(db, a, now, work, attempted):
         rid = req["id"]
         if rid in attempted:
             continue
-        attempted.add(rid)
-        # A rejected reply stays fenced. Don't retry it on every scheduler tick.
         try:
             require(number(req["received"]) and req["sent"] <= req["received"] <= now
                     and isinstance(req["body"], bytes), "incomplete saved reply")
@@ -1164,6 +1221,8 @@ def _resume_saved_replies(db, a, now, work, attempted):
             with db, _reply_savepoint(db):
                 _, message = _finish_saved_reply(db, req, a, now, work=work)
         except DeskError:
+            # A rejected reply stays fenced. SQLITE_BUSY isn't a rejection.
+            attempted.add(rid)
             print(f"saved reply for request {rid} still pending; reconcile first", file=sys.stderr, flush=True)
         else:
             print(f"recovered saved reply for request {rid}: {message}", file=sys.stderr, flush=True)
@@ -1384,7 +1443,7 @@ def _settle_restart_releases(db, pending, evidence):
                    ((evidence, request["id"]) for request in pending))
 
 
-def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=False):
+def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=False, reply_sleep=None):
     """Repeat only upstream's explicitly safe release, after exact readback."""
     now = clock()
     if now < _turn_at(db, a["not_before"]):
@@ -1477,17 +1536,21 @@ def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=Fals
             except (OSError, http.client.HTTPException):
                 return True
             received = clock()
-            with db:
-                db.execute("UPDATE request SET received=?,status=?,body=? WHERE id=?",
-                           (received, response.status, response.body, rid))
+            _capture_reply(db, rid, response, received, reply_sleep)
+
+            def apply_repeat():
                 request = db.execute("SELECT * FROM request WHERE id=?", (rid,)).fetchone()
-                try:
-                    finish(db, request, response, received, a, clock(), evidence, work=work)
-                except DeskError:
+                finish(db, request, response, received, a, clock(), evidence, work=work)
+                if response.status == 410 or 200 <= response.status < 300:
+                    _settle_restart_releases(db, pending, evidence)
                     return True
-                if response.status != 410 and not 200 <= response.status < 300:
+                return False
+
+            try:
+                if not _write_after_reply(db, reply_sleep, apply_repeat):
                     return True
-                _settle_restart_releases(db, pending, evidence)
+            except DeskError:
+                return True
         else:
             with db:
                 close_lease(db, original, "inactive")
@@ -1522,10 +1585,10 @@ def _recover_restart_release(db, work, a, clock, transport, *, intake_ready=Fals
     completed = clock()
     status, body = (None, None) if response is None else (response.status, response.body)
     retry_at = _server_retry_at(status, completed, response_object(body)) if status == 429 else 0
-    with db:
-        db.execute("UPDATE request SET received=?,status=?,body=?,floor=?,outcome=? WHERE id=?",
-                   (completed, status, body, max(completed + SPACING, retry_at),
-                    "rate_limited" if status == 429 else "read_only", rid))
+    _write_after_reply(db, reply_sleep, db.execute,
+                       "UPDATE request SET received=?,status=?,body=?,floor=?,outcome=? WHERE id=?",
+                       (completed, status, body, max(completed + SPACING, retry_at),
+                        "rate_limited" if status == 429 else "read_only", rid))
     return True
 
 
@@ -1535,10 +1598,12 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
             "legacy handoff fences require an ordinary-only scheduler")
     with (_desk_lock(work, "intake-wait.lock", "another intake command owns scheduling"),
           ThreadPoolExecutor(max_workers=1) as fetcher):
-        with writer(work, blocking=True) as db, db:
-            db.execute("DROP INDEX IF EXISTS retry_floor")
-            draining = _draining(db)
-            armed = bool(db.execute("SELECT armed FROM intake").fetchone()[0])
+        while True:
+            with _replan_on_busy(sleep), writer(work, blocking=True) as db, db:
+                db.execute("DROP INDEX IF EXISTS retry_floor")
+                draining = _draining(db)
+                armed = bool(db.execute("SELECT armed FROM intake").fetchone()[0])
+                break
         mode = "default prove" if proof_default else "ordinary then hard" if with_hard else "ordinary only"
         gate = "new grants draining" if draining else "intake armed" if armed else "intake disarmed"
         print(f"scheduler ready ({gate}; {mode})", flush=True)
@@ -1549,105 +1614,107 @@ def _schedule(work, clock, transport, sleep, *, with_hard, level, proof_default)
         refreshing = None
         attempted_recovery = set()
         while True:
-            if refreshing is not None and refreshing.done():
-                _observe_stop(work, refreshing.result())
-                refresh_at = time.monotonic() + STOP_REFRESH_INTERVAL
-                refreshing = None
-            now = clock()
-            state = status(work, now)
-            require(state["authority"] == "authorized", state["authority"])
-            stopped = state["upstream_stop"]
-            if stopped and stopped != stop_reported:
-                stopped = _observe_stop(work) or stopped
-                print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
-                hard_next = False
-            stop_reported = stopped
-            if not stopped and any(
-                type(req["status"]) is int and 200 <= req["status"] < 300 and req["id"] not in attempted_recovery
-                for req in state["pending"]
-            ):
-                # Take the transport lock, then re-read the journal: a manual
-                # recovery or a live call may have finished since status().
-                with writer(work, blocking=True) as db:
-                    _resume_saved_replies(db, authority(work), clock(), work, attempted_recovery)
-                continue
-            plan = _schedule_plan(state, now)
-            if (now >= state["turn_at"] and (plan.action is None or plan.action.command == "next")
-                    and any(req["action"] == "release" and req["status"] == 503 for req in state["pending"])):
-                with writer(work, blocking=True) as db:
-                    if _recover_restart_release(
-                        db, work, authority(work), clock, transport, intake_ready=plan.action is not None
-                    ):
-                        continue
-            alerts = {}
-            for lease in state["active"]:
-                gap, expiry = lease["gap"], lease["expiry"]
-                if expiry <= now:
-                    alerts[gap] = "lease expired"
-                elif expiry <= state["turn_at"]:
-                    alerts[gap] = "renewal at risk"
-                else:
-                    continue
-                if reported.get(gap) != alerts[gap]:
-                    print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
-            reported = alerts
-            if plan.action is None:
-                # State can change on arm/disarm, renewal, recovery or release.
-                # Recheck locally without holding the writer while asleep.
-                delay = 0.25 if state["active"] else 1.0
-                if plan.reconsider_at is not None:
-                    delay = min(delay, max(0, plan.reconsider_at - now))
-                sleep(delay)
-                continue
-            if plan.action.command != "release":
-                # When idle there may be no preparation or publication to refresh the
-                # accepted ref. Let releases take the transport while Git runs separately.
-                if refreshing is None and time.monotonic() >= refresh_at and upstream.available(work):
-                    refreshing = fetcher.submit(upstream.refresh, work)
-                if refreshing is not None:
-                    if not refreshing.done():
-                        sleep(0.25 if state["active"] else 1.0)
-                    continue
-            research_offer = None
-            if proof_default and plan.action.command == "next" and not plan.action.ordinary_only:
-                a = authority(work)
-                if not a.get("legacy_fences", {}).get("another", False):
-                    # Verify only local metadata before taking the transport lock.
-                    # Replan below for any release, renewal, STOP or capacity change.
-                    research_offer = _ready_research(work, state["active"], a)
-            with writer(work, blocking=True) as db:
-                a = authority(work)
+            with _replan_on_busy(sleep):
+                if refreshing is not None and refreshing.done():
+                    _observe_stop(work, refreshing.result())
+                    refresh_at = time.monotonic() + STOP_REFRESH_INTERVAL
+                    refreshing = None
                 now = clock()
-                state = status(work, now, _read_ref=plan.action.command != "release")
-                args = _schedule_plan(state, now).action
-                if args is None or (plan.action.command == "release" and args.command != "release"):
-                    continue
-                if args.command == "next":
-                    args.hard = hard_next and not args.ordinary_only
-                    args.level = level
-                    args.proof_default = proof_default
-                    args.research_offer = research_offer
-                try:
-                    code, message = dispatch(db, args, a, clock, transport, schedule_work=work)
-                except _UncertainRequest as exc:
+                state = status(work, now)
+                require(state["authority"] == "authorized", state["authority"])
+                stopped = state["upstream_stop"]
+                if stopped and stopped != stop_reported:
+                    stopped = _observe_stop(work) or stopped
+                    print(f"upstream STOP {stopped}; intake and renewal paused", file=sys.stderr, flush=True)
                     hard_next = False
-                    print(exc, file=sys.stderr, flush=True)
-                    continue  # The pending row fences this request, not unrelated leases.
-                except _UpstreamStopped:
-                    hard_next = False
+                stop_reported = stopped
+                if not stopped and any(
+                    type(req["status"]) is int and 200 <= req["status"] < 300 and req["id"] not in attempted_recovery
+                    for req in state["pending"]
+                ):
+                    # Take the transport lock, then re-read the journal: a manual
+                    # recovery or a live call may have finished since status().
+                    with writer(work, blocking=True) as db:
+                        _resume_saved_replies(db, authority(work), clock(), work, attempted_recovery)
                     continue
-                except _ScheduleChanged:
+                plan = _schedule_plan(state, now)
+                if (now >= state["turn_at"] and (plan.action is None or plan.action.command == "next")
+                        and any(req["action"] == "release" and req["status"] == 503 for req in state["pending"])):
+                    with writer(work, blocking=True) as db:
+                        if _recover_restart_release(
+                            db, work, authority(work), clock, transport, intake_ready=plan.action is not None,
+                            reply_sleep=sleep,
+                        ):
+                            continue
+                alerts = {}
+                for lease in state["active"]:
+                    gap, expiry = lease["gap"], lease["expiry"]
+                    if expiry <= now:
+                        alerts[gap] = "lease expired"
+                    elif expiry <= state["turn_at"]:
+                        alerts[gap] = "renewal at risk"
+                    else:
+                        continue
+                    if reported.get(gap) != alerts[gap]:
+                        print(f"{alerts[gap]} {gap}; inspect expiry and reconcile", file=sys.stderr, flush=True)
+                reported = alerts
+                if plan.action is None:
+                    # State can change on arm/disarm, renewal, recovery or release.
+                    # Recheck locally without holding the writer while asleep.
+                    delay = 0.25 if state["active"] else 1.0
+                    if plan.reconsider_at is not None:
+                        delay = min(delay, max(0, plan.reconsider_at - now))
+                    sleep(delay)
                     continue
-                if args.command == "next":
-                    hard_next = with_hard and not args.hard and not args.ordinary_only
-                    if hard_next:
-                        limit = _intake_capacity(db, a)["effective"]
-                        hard_next = limit is not None and _slots_used(held(db), _pending_takes(db)) < limit
-            if args.command == "release":
-                message = f"release {message} {args.gap}"
-            elif message in ("gone", "renewal_expired"):
-                message = f"{message} {args.gap}"
-            print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
+                if plan.action.command != "release":
+                    # When idle there may be no preparation or publication to refresh the
+                    # accepted ref. Let releases take the transport while Git runs separately.
+                    if refreshing is None and time.monotonic() >= refresh_at and upstream.available(work):
+                        refreshing = fetcher.submit(upstream.refresh, work)
+                    if refreshing is not None:
+                        if not refreshing.done():
+                            sleep(0.25 if state["active"] else 1.0)
+                        continue
+                research_offer = None
+                if proof_default and plan.action.command == "next" and not plan.action.ordinary_only:
+                    a = authority(work)
+                    if not a.get("legacy_fences", {}).get("another", False):
+                        # Verify only local metadata before taking the transport lock.
+                        # Replan below for any release, renewal, STOP or capacity change.
+                        research_offer = _ready_research(work, state["active"], a)
+                with writer(work, blocking=True) as db:
+                    a = authority(work)
+                    now = clock()
+                    state = status(work, now, _read_ref=plan.action.command != "release")
+                    args = _schedule_plan(state, now).action
+                    if args is None or (plan.action.command == "release" and args.command != "release"):
+                        continue
+                    if args.command == "next":
+                        args.hard = hard_next and not args.ordinary_only
+                        args.level = level
+                        args.proof_default = proof_default
+                        args.research_offer = research_offer
+                    try:
+                        code, message = dispatch(db, args, a, clock, transport, schedule_work=work, reply_sleep=sleep)
+                    except _UncertainRequest as exc:
+                        hard_next = False
+                        print(exc, file=sys.stderr, flush=True)
+                        continue  # The pending row fences this request, not unrelated leases.
+                    except _UpstreamStopped:
+                        hard_next = False
+                        continue
+                    except _ScheduleChanged:
+                        continue
+                    if args.command == "next":
+                        hard_next = with_hard and not args.hard and not args.ordinary_only
+                        if hard_next:
+                            limit = _intake_capacity(db, a)["effective"]
+                            hard_next = limit is not None and _slots_used(held(db), _pending_takes(db)) < limit
+                if args.command == "release":
+                    message = f"release {message} {args.gap}"
+                elif message in ("gone", "renewal_expired"):
+                    message = f"{message} {args.gap}"
+                print(message, file=sys.stderr if code or args.command == "beat" else sys.stdout, flush=True)
 
 
 def main(argv=None, *, work=WORK, clock=time.time, transport=send, sleep=time.sleep):

@@ -1,10 +1,12 @@
-"""Offline scheduler recovery across a crash after capturing a desk reply."""
-from contextlib import redirect_stderr, redirect_stdout
+"""Offline scheduler recovery with crashes, hot journals and lock contention."""
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -154,3 +156,145 @@ class SavedReplyRecovery(unittest.TestCase):
         self.assertEqual(after["pending"], before["pending"])
         self.assertEqual(after["active"], before["active"])
         self.assertEqual(after["intake"]["blocker"], "pending_request")
+
+    def immediate_busy(self):
+        connect = sqlite3.connect
+
+        def nonblocking(*args, **kwargs):
+            kwargs["timeout"] = 0
+            return connect(*args, **kwargs)
+
+        return patch.object(desk.sqlite3, "connect", nonblocking)
+
+    def test_capture_and_apply_commit_contention_keep_one_post_and_exact_reply(self):
+        lease = self.prepare_renewal()
+        received = self.now
+        response = desk.Reply(200, None, json.dumps({"lease": lease}, indent=2).encode() + b"\n")
+        path = self.work / "desk" / "state.sqlite3"
+        calls, blocked = [], []
+        real_finish = desk.finish
+        apply_blocked = False
+        with closing(sqlite3.connect(path)) as reader:
+            def block_commit():
+                reader.execute("BEGIN")
+                reader.execute("SELECT count(*) FROM lease").fetchone()
+
+            def transport(action, params):
+                calls.append(action)
+                if calls == ["beat"]:
+                    self.assertEqual(params, {"lease": lease["id"]})
+                    block_commit()
+                    return response
+                self.assertEqual(calls, ["beat", "next"])
+                self.assertEqual(self.status()["active"][0]["beat"], received)
+                return reply({"gap": None})
+
+            def finish(db, req, *args, **kwargs):
+                nonlocal apply_blocked
+                if req["action"] == "beat" and not apply_blocked:
+                    apply_blocked = True
+                    block_commit()
+                return real_finish(db, req, *args, **kwargs)
+
+            def advance(delay):
+                if reader.in_transaction:
+                    self.assertEqual(delay, desk._SQLITE_RETRY_DELAY)
+                    blocked.append(reader.execute(
+                        "SELECT received,status,body,outcome FROM request WHERE action='beat'"
+                    ).fetchone())
+                    reader.rollback()
+                elif calls == ["beat"]:
+                    self.now = received + desk.SPACING
+                else:
+                    raise StopSchedule
+
+            with self.immediate_busy(), patch.object(desk, "finish", finish), self.assertRaises(StopSchedule):
+                self.command("schedule", "--ordinary-only", transport=transport, sleep=advance)
+
+            saved = reader.execute(
+                "SELECT received,status,body,outcome FROM request WHERE action='beat'"
+            ).fetchall()
+        self.assertEqual(blocked, [(None, None, None, None), (received, 200, response.body, None)])
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0][:3], (received, 200, response.body))
+        self.assertTrue(saved[0][3].startswith("renewed "))
+        self.assertEqual(calls, ["beat", "next"])
+        self.assertEqual(self.status()["pending"], [])
+
+    def test_busy_saved_reply_is_retried_after_restart_not_marked_rejected(self):
+        lease = self.prepare_renewal()
+        received = self.now
+        self.interrupt_after_reply(reply({"lease": lease}), lease)
+        self.command("disarm")
+        self.now += desk.SPACING
+        real_finish = desk.finish
+        attempts = 0
+        with closing(sqlite3.connect(self.work / "desk" / "state.sqlite3")) as reader:
+            def finish(*args, **kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT count(*) FROM lease").fetchone()
+                return real_finish(*args, **kwargs)
+
+            def advance(delay):
+                if not reader.in_transaction:
+                    raise StopSchedule
+                self.assertEqual(delay, desk._SQLITE_RETRY_DELAY)
+                reader.rollback()
+
+            with self.immediate_busy(), patch.object(desk, "finish", finish), self.assertRaises(StopSchedule):
+                self.command("schedule", "--ordinary-only", sleep=advance)
+        self.assertEqual(attempts, 2)
+        state = self.status()
+        self.assertEqual(state["pending"], [])
+        self.assertEqual(state["active"][0]["beat"], received)
+
+    def test_scheduler_status_rolls_back_a_hot_journal_without_a_restart(self):
+        self.command("disarm")
+        path = self.work / "desk" / "state.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("CREATE TABLE spill (value BLOB)")
+            db.executemany("INSERT INTO spill VALUES (zeroblob(8192))", [()] * 64)
+        journal = path.with_name(path.name + "-journal")
+        reads = 0
+
+        def advance(_delay):
+            nonlocal reads
+            reads += 1
+            if reads > 1:
+                raise StopSchedule
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA cache_size=4')
+db.execute('BEGIN IMMEDIATE')
+db.execute('UPDATE intake SET armed=1')
+db.execute('UPDATE spill SET value=randomblob(8192)')
+os._exit(0)
+""", str(path)], check=True, timeout=5)
+            self.assertTrue(journal.exists())
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    db.execute("SELECT * FROM intake").fetchone()
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY_ROLLBACK)
+
+        with self.assertRaises(StopSchedule):
+            self.command("schedule", "--ordinary-only", sleep=advance)
+        self.assertEqual(reads, 2)
+        self.assertFalse(journal.exists())
+        self.assertFalse(self.status()["intake_armed"])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM spill WHERE value=zeroblob(8192)").fetchone()[0], 64)
+
+    def test_corruption_is_fatal_not_a_retry_or_empty_status(self):
+        self.command("disarm")
+        path = self.work / "desk" / "state.sqlite3"
+        path.write_bytes(b"not an sqlite ledger" * 32)
+        with self.assertRaises(sqlite3.DatabaseError) as error:
+            desk.status(self.work, self.now)
+        self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_NOTADB)
+        _, error = self.command("schedule", "--ordinary-only", code=2)
+        self.assertIn(f"code={sqlite3.SQLITE_NOTADB}", error)
