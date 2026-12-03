@@ -473,6 +473,8 @@ A typed transient read outage before the next write reservation leaves the exact
 
 The same waiter pages a durable `checker-custody` incident as soon as it observes it, without waiting for a slow-phase threshold. Use the run, revision, frozen SHA-256 and generation fingerprint to reconcile the original custody record, retaining the same state file and any pending page when updating the waiter.
 
+During a native-host rollout, the same phase waiter accepts `--native-session /absolute/exact-Main.jsonl` before `wait`. Reuse the existing state and pending page; no Main restart is needed. This fallback matches a stored task settlement in the latest 2 MiB of that exact transcript to the journaled Main session, job and agent, and pages only an affected held binding still in `working` or `repair`. It never prints transcript contents. A missing, undelivered, older, or unbound result is not evidence that a worker stopped; those cases still need original-owner reconciliation.
+
 For a local preflight infrastructure `blocked`, inspect `.workdir/verify/lifecycle/<run-name>/<revision>/check.log` and fix the cause first. For verifier drift, reconcile the trusted guard checkout with the run's exact pin. Then Main runs:
 
 ```sh
