@@ -263,10 +263,10 @@ class RestartRelease(unittest.TestCase):
                 with self.assertRaises(StopSchedule):
                     desk._schedule(self.work, lambda: self.now, transport, sleep,
                                    with_hard=True, level='solid', proof_default=False)
-        self.assertEqual(events[:4], [(0, 'release'), (5, 'beat'), (10, 'lease'), (22, 'next')])
-        self.assertEqual([at for at, action in events if action == 'lease'], [10, 47, 77, 122])
-        self.assertEqual(events[-2:], [(117, 'next'), (122, 'lease')])
-        self.assertIn((52, 'next'), events)
+        self.assertEqual(events[:4], [(0, 'release'), (2, 'beat'), (4, 'lease'), (13, 'next')])
+        self.assertEqual([at for at, action in events if action == 'lease'], [4, 41, 71, 113])
+        self.assertEqual(events[-2:], [(111, 'next'), (113, 'lease')])
+        self.assertIn((43, 'next'), events)
         self.assertIsNone(self.rows()[0]['outcome'])
 
         self.now += desk.SPACING

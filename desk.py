@@ -64,11 +64,11 @@ import research_signal
 
 HANDLE = "sheganinans"
 WORK = Path(__file__).resolve().parent / ".workdir"
-SPACING = 5
+SPACING = 2
 REQUEST_TIMEOUT = 30
 INTAKE_TIMEOUT = 15
 BEAT_INTERVAL = 600
-POLL_INTERVAL = 5
+POLL_INTERVAL = 2
 SLOW_SIGNAL = 600
 SLOW_POLL_INTERVAL = 60
 RESTART_READBACK_INTERVAL = 30
