@@ -1,5 +1,6 @@
 """Offline exact-head repair tests with a real private journal and fixture GitHub reads."""
-from contextlib import closing, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime
 from hashlib import sha1, sha256
 from io import StringIO
@@ -7,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Event
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -349,6 +351,50 @@ class RepairInbox(unittest.TestCase):
                 VALUES (?,?,printf('%064x',(SELECT coalesce(max(seq),0)+1 FROM event)),'participating thread')''',
                            ((STARTED, url) for url in urls))
         return path
+
+    def test_ledger_writer_commits_during_feedback_inbox_and_github_waits(self):
+        alerts = self.feedback_alerts(f'{inbox.WEB}/pull/{PR}')
+        now = int(datetime.fromisoformat(STARTED).timestamp())
+        ledger = self.work / 'desk' / 'state.sqlite3'
+        open_inbox = inbox.open_inbox
+        with open_inbox(self.work) as db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+        committing, fetching, resume = Event(), Event(), Event()
+
+        @contextmanager
+        def observe_commit(work):
+            with open_inbox(work) as db:
+                db.set_trace_callback(lambda sql: committing.set() if sql == 'COMMIT' else None)
+                yield db
+
+        read = self.feedback_api()
+
+        def api(route):
+            if route == PR_ROUTE:
+                fetching.set()
+                if not resume.wait(5):
+                    raise AssertionError('test did not release the GitHub read')
+            return read(route)
+
+        def commit_ledger():
+            with closing(sqlite3.connect(ledger, timeout=0)) as db, db:
+                db.execute('UPDATE lead_job SET submitted_at=submitted_at+1 WHERE lease=?', (LEASE,))
+
+        with ThreadPoolExecutor(1) as pool, patch.object(inbox, 'open_inbox', observe_commit):
+            try:
+                # A separate inbox reader forces the target enrollment COMMIT to wait.
+                with closing(sqlite3.connect(inbox.inbox_path(self.work))) as reader:
+                    reader.execute('BEGIN')
+                    reader.execute('SELECT pr FROM feedback_pr').fetchall()
+                    future = pool.submit(inbox.feedback_scan, self.work, api=api, clock=lambda: now, alert_state=alerts)
+                    self.assertTrue(committing.wait(5), 'feedback did not reach enrollment COMMIT')
+                    commit_ledger()
+                self.assertTrue(fetching.wait(5), 'feedback did not reach GitHub')
+                commit_ledger()
+                self.feedback_alerts(f'{inbox.WEB}/pull/{PR}')
+            finally:
+                resume.set()
+            self.assertEqual(future.result(timeout=5), [])
 
     def test_watch_prioritizes_changed_owned_prs_with_423_targets(self):
         now = int(datetime.fromisoformat(STARTED).timestamp())

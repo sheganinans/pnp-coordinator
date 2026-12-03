@@ -537,6 +537,16 @@ def _import_feedback_hints(db, path, now):
             ON CONFLICT(singleton) DO UPDATE SET seq=max(seq,excluded.seq)''', (last,))
 
 
+def _submitted_prs(work):
+    if not (work / 'desk' / 'state.sqlite3').exists():
+        return []
+    with journal(work) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
+            return []
+        return db.execute("""SELECT pr FROM lead_job
+                             WHERE phase='submitted' AND reason='submitted' AND pr>0""").fetchall()
+
+
 def _feedback_targets(work, now, numbers, alert_state, issues):
     with open_inbox(work) as db:
         db.row_factory = sqlite3.Row
@@ -544,14 +554,11 @@ def _feedback_targets(work, now, numbers, alert_state, issues):
         if numbers:
             return [dict(db.execute('SELECT * FROM feedback_pr WHERE pr=?', (number,)).fetchone()
                          or {'pr': number}) for number in numbers]
-        ledger = work / 'desk' / 'state.sqlite3'
-        if ledger.exists():
-            db.execute('ATTACH DATABASE ? AS submission', (f'{ledger.as_uri()}?mode=ro',))
+        # Close the ledger snapshot before the inbox commit can wait on its own readers.
+        submitted = _submitted_prs(work)
+        if submitted:
             with db:
-                if db.execute("SELECT 1 FROM submission.sqlite_master WHERE type='table' AND name='lead_job'").fetchone():
-                    db.execute("""INSERT OR IGNORE INTO feedback_pr(pr)
-                                  SELECT pr FROM submission.lead_job
-                                  WHERE phase='submitted' AND reason='submitted' AND pr>0""")
+                db.executemany('INSERT OR IGNORE INTO feedback_pr(pr) VALUES (?)', submitted)
         priority = []
         if alert_state is not None:
             try:
