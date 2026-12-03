@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS lead_timing (
 """
 
 
+FORK_NOT_SENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_fork_not_sent_recovery (
+    lease TEXT NOT NULL REFERENCES lead_job(lease), revision INTEGER NOT NULL,
+    recovered_at REAL NOT NULL, PRIMARY KEY(lease,revision)) WITHOUT ROWID
+"""
+
+
 def _mark_timing(db, row, field, now):
     db.execute(TIMING_SCHEMA)
     db.execute(f"""INSERT INTO lead_timing(lease,revision,{field}) VALUES(?,?,?)
@@ -573,6 +580,15 @@ def retry_check(work, run, revision, now=None, *, pin=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
+def _checked_publication_ready(row, publisher):
+    try:
+        ready = json.loads(row["ready"] or "null")
+        publisher._ready(row, ready)
+    except (ValueError, RecursionError, publisher.PublishError) as exc:
+        raise desk.DeskError("readiness does not match the frozen publication revision") from exc
+    desk.require(ready.get("validation") == "pinned-build", "expected pinned-build readiness")
+
+
 def resume_publication(work, run, revision, sha256, now=None):
     """Main only: resume one checked revision without replaying a remote write or check."""
     # Keep the publication adapter out of the mounted completion tools' import path.
@@ -597,20 +613,111 @@ def resume_publication(work, run, revision, sha256, now=None):
                      "publication reservation exists; reconcile it without resuming")
         desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
         desk.require(row["ready"] is not None, "expected locally checked readiness")
-        try:
-            ready = json.loads(row["ready"])
-            publisher._ready(row, ready)
-        except (ValueError, RecursionError, publisher.PublishError) as exc:
-            raise desk.DeskError("readiness does not match the frozen publication revision") from exc
-        desk.require(ready.get("validation") == "pinned-build", "expected pinned-build readiness")
+        _checked_publication_ready(row, publisher)
         # Leave all readiness and effect fields untouched. The normal runner
         # revalidates the selected checkout and upstream before reserving a write.
         db.execute("UPDATE lead_job SET phase='ready',message=NULL WHERE lease=?", (row["lease"],))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
-def jobs(work, now=None):
-    """List live operational jobs in candidate acceptance order (Main only)."""
+def reconcile_blocked_push(work, run, revision, sha256, commit, now=None):
+    """Main only: recover one historical read failure by confirming its exact fork ref."""
+    import lifecycle_publish as publisher
+
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
+    desk.require(isinstance(commit, str) and BASE_SHA.fullmatch(commit), "expected the recorded publication commit")
+
+    def eligible(db, at):
+        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
+                            " AND j.phase='blocked' AND j.pr IS NULL",
+                          (str(run), revision, sha256.lower(), commit)).fetchone() if _has_table(db) else None)
+        desk.require(row is not None and row["message"] in publisher.HISTORICAL_READ_BLOCKS,
+                     "expected an exact blocked publication read without a PR reservation")
+        authority = desk.require_unfenced_publication(work, row["gap"])
+        desk.require(_operational_lease(db, row, at, authority["retired"]) and row["reason"] is None,
+                     "expected a live publication job without a release decision")
+        if desk._latched_stop(db):
+            raise desk._UpstreamStopped(desk._STOPPED)
+        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
+        return row
+
+    desk._guard_stop(work)
+    with _reader(work) as db:
+        observed = eligible(db, _now(now))
+    _checked_publication_ready(observed, publisher)
+    desk.require(publisher.find_push(work, observed, commit), "exact fork ref absent; keep the push fenced")
+    # This records an observed effect only. A fresh fetch, final beat and all
+    # other write gates belong to the normal downstream publication path.
+    desk._guard_stop(work)
+    with desk._local_writer(work) as db:
+        at = _now(now)
+        current = eligible(db, at)
+        desk.require(all(current[key] == observed[key] for key in
+                         ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready",
+                          "cap_hash", "dispatched", "message")),
+                     "exact blocked generation changed during fork readback")
+        db.execute("UPDATE lead_job SET phase='pushed',message=NULL WHERE lease=?", (current["lease"],))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
+
+
+def recover_unsent_push(work, run, revision, sha256, commit, now=None):
+    """Main only: clear one exact fork reservation proven never to have started."""
+    import lifecycle_publish as publisher
+
+    work, run = _run_paths(work, run)
+    desk.require(type(revision) is int and revision > 0, "expected the exact positive publication revision")
+    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
+    desk.require(isinstance(commit, str) and BASE_SHA.fullmatch(commit), "expected the recorded publication commit")
+
+    def eligible(db, at):
+        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
+                            " AND j.phase='push_pending' AND j.pr IS NULL",
+                          (str(run), revision, sha256.lower(), commit)).fetchone() if _has_table(db) else None)
+        desk.require(row is not None, "expected the exact pending fork reservation")
+        authority = desk.require_unfenced_publication(work, row["gap"])
+        desk.require(_operational_lease(db, row, at, authority["retired"]) and row["reason"] is None,
+                     "expected a live publication job without a release decision")
+        if desk._latched_stop(db):
+            raise desk._UpstreamStopped(desk._STOPPED)
+        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_fork_not_sent_recovery'").fetchone():
+            desk.require(not db.execute("SELECT 1 FROM lead_fork_not_sent_recovery WHERE lease=? AND revision=?",
+                                        (row["lease"], revision)).fetchone(),
+                         "unsent fork recovery already used for this revision; keep the push fenced")
+        return row
+
+    desk._guard_stop(work)
+    with _reader(work) as db:
+        observed = eligible(db, _now(now))
+    _checked_publication_ready(observed, publisher)
+    trace = publisher.fork_not_sent_trace(work, observed)
+    desk.require(publisher.find_push(work, observed, commit) is False,
+                 "exact fork ref is present; reconcile the confirmed push instead")
+
+    desk._guard_stop(work)
+    with desk._local_writer(work) as db:
+        at = _now(now)
+        current = eligible(db, at)
+        desk.require(all(current[key] == observed[key] for key in
+                         ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready",
+                          "cap_hash", "dispatched")),
+                     "exact pending generation changed during fork readback")
+        desk.require(publisher.fork_not_sent_trace(work, current, archive=True) == trace,
+                     "fork push trace changed during readback")
+        # A crash after the next reservation can leave the old trace on disk.
+        # Consume this recovery in the same transaction as the reset.
+        db.execute(FORK_NOT_SENT_SCHEMA)
+        db.execute("INSERT INTO lead_fork_not_sent_recovery VALUES(?,?,?)", (current["lease"], revision, at))
+        db.execute("UPDATE lead_job SET phase='ready',commit_sha=NULL,message=NULL WHERE lease=?", (current["lease"],))
+        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
+
+
+def jobs(work, now=None, *, include_publication_read_blocks=False):
+    """List live operational jobs; Main's publication owner can also select historical read blocks."""
     with _reader(work) as db:
         if db is None or not _has_table(db):
             return []
@@ -619,9 +726,16 @@ def jobs(work, now=None):
             return []
         now = _now(now)
         phases = ",".join("?" for _ in OPERATIONAL)
+        selector, args = f"j.phase IN ({phases})", OPERATIONAL
+        if include_publication_read_blocks:
+            from lifecycle_publish import HISTORICAL_READ_BLOCKS
+            messages = ",".join("?" for _ in HISTORICAL_READ_BLOCKS)
+            selector += (f" OR (j.phase='blocked' AND j.message IN ({messages}) AND j.commit_sha IS NOT NULL"
+                         " AND j.pr IS NULL AND j.reason IS NULL AND j.ready IS NOT NULL)")
+            args += HISTORICAL_READ_BLOCKS
         rows = db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
-                          + f" WHERE j.phase IN ({phases}) AND l.closed IS NULL AND l.expiry>?"
-                            " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*OPERATIONAL, now))
+                          + f" WHERE ({selector}) AND l.closed IS NULL AND l.expiry>?"
+                            " AND q.lease IS NULL ORDER BY j.submitted_at,l.gap", (*args, now))
         result = []
         for row in rows:
             if _operational_lease(db, row, now, retired):

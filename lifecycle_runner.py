@@ -3,8 +3,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import time
 from time import monotonic
@@ -26,6 +28,12 @@ STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
 PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
 UNCERTAIN = ('push_pending', 'pr_pending')
 LOCAL_FAILURE = (desk.DeskError, OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+CUSTODY_SCHEMA = """CREATE TABLE IF NOT EXISTS runner_check_custody (
+    lease TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, source_sha TEXT NOT NULL,
+    state TEXT, boot TEXT, incident INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (lease, run, revision, source_sha)
+)"""
 
 
 class Runner:
@@ -42,6 +50,104 @@ class Runner:
     @staticmethod
     def _custody_key(job):
         return Path(job['run']).name, str(job['revision']), job['source_sha']
+
+    @staticmethod
+    def _journal_key(job):
+        return job['lease'], job['run'], job['revision'], job['source_sha']
+
+    def _record_custody(self, job, state, boot=None):
+        with desk._local_writer(self.work) as db:
+            db.execute(CUSTODY_SCHEMA)
+            db.execute('''INSERT INTO runner_check_custody (lease,run,revision,source_sha,state,boot)
+                          VALUES (?,?,?,?,?,?)
+                          ON CONFLICT (lease,run,revision,source_sha)
+                          DO UPDATE SET state=excluded.state,boot=excluded.boot,incident=0''',
+                       (*self._journal_key(job), state, boot))
+
+    def _read_custody(self, job):
+        with lifecycle._reader(self.work) as db:
+            if db is None or not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='runner_check_custody'").fetchone():
+                return None
+            return db.execute('''SELECT state,boot,incident FROM runner_check_custody
+                                 WHERE lease=? AND run=? AND revision=? AND source_sha=?''',
+                              self._journal_key(job)).fetchone()
+
+    def _mark_custody_incident(self, job):
+        with desk._local_writer(self.work) as db:
+            db.execute(CUSTODY_SCHEMA)
+            changed = db.execute('''INSERT INTO runner_check_custody (lease,run,revision,source_sha,incident)
+                                    VALUES (?,?,?,?,1)
+                                    ON CONFLICT (lease,run,revision,source_sha) DO UPDATE SET incident=1
+                                    WHERE runner_check_custody.incident=0''', self._journal_key(job)).rowcount
+        if changed:
+            self._notice(job, 'checker-custody fault', generation=self._generation(job))
+
+    def _known_no_checker(self, job, record):
+        state, boot, _ = record
+        if state in ('prepared', 'reaped'):
+            return True
+        if state == 'direct':
+            # The uncapped path has no start receipt. Never infer that its
+            # process group is gone on this boot, even if a PID is missing.
+            try:
+                current = BOOT_ID.read_text().strip()
+                return (checker_admission._valid_boot_id(boot)
+                        and checker_admission._valid_boot_id(current) and current != boot)
+            except (OSError, ValueError):
+                return False
+        if state != 'managed':
+            return False
+        # The transient backend fsyncs the exact unit record and every
+        # ancestor before sending any start request. With the runner lock
+        # held and no thread for this job, absence proves it never started.
+        stage = self.stage(job)
+        try:
+            if stage.resolve() != stage:
+                return False
+            try:
+                attempts = list(stage.iterdir())
+            except FileNotFoundError:
+                return True
+            return all(self._reaped_unit(job, attempt) for attempt in attempts
+                       if attempt.name.startswith('attempt.'))
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    @staticmethod
+    def _reaped_unit(job, attempt):
+        if not stat.S_ISDIR(attempt.lstat().st_mode):
+            return False
+        try:
+            with os.fdopen(os.open(attempt / 'check-unit.json',
+                                  os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    return False
+                payload = file.read(4097)
+                unit = json.loads(payload, object_pairs_hook=checker_admission._unique_object)
+        except FileNotFoundError:
+            return True
+        return (len(payload) <= 4096 and checker_admission._valid_custody_record(unit, attempt.name)
+                and unit['source_sha256'] == job['source_sha'] and unit.get('status') == 'reaped'
+                and unit.get('outcome') in ('exited', 'cancelled', 'deadline') and unit.get('fault', '') is None)
+
+    def _verify_with_custody(self, job, control):
+        tracked = control is not None
+        if tracked:
+            backend = 'managed' if control.resources is not None else 'direct'
+            boot = BOOT_ID.read_text().strip() if backend == 'direct' else None
+            if backend == 'direct' and not checker_admission._valid_boot_id(boot):
+                raise OSError('cannot establish local checker boot')
+            self._record_custody(job, backend, boot)
+        try:
+            result = self.publish.verify(self.work, job, self.stage(job), control)
+        except Exception:
+            if tracked and not control.child_running and not control.faulted:
+                self._record_custody(job, 'reaped')
+            raise
+        if tracked and not control.child_running and not control.faulted:
+            self._record_custody(job, 'reaped')
+        return result
 
     @staticmethod
     def _notice(job, topic, **fields):
@@ -75,6 +181,8 @@ class Runner:
         try:
             desk._guard_stop(self.work)
             if job['phase'] == 'queued':
+                if check_control is not None:
+                    self._record_custody(job, 'prepared')
                 if not self.change(job, 'checking'):
                     return
                 job = {**job, 'phase': 'checking'}
@@ -82,7 +190,7 @@ class Runner:
                 self.settle(job, STEP_TERMINAL)
                 return
             desk._guard_stop(self.work)
-            ready = self.publish.verify(self.work, job, self.stage(job), check_control)
+            ready = self._verify_with_custody(job, check_control)
             self.change(job, 'ready', ready=ready, message=None)
         except (desk._UpstreamStopped, publisher.CheckCancelled):
             return
@@ -201,9 +309,16 @@ class Runner:
             if self._can_write_remote(db, job) is None or not self.change(job, 'push_pending', commit_sha=commit):
                 return
         pending = {**job, 'phase': 'push_pending', 'commit_sha': commit}
+        trace = publisher.ForkPushTrace()
         try:
-            desk._guard_stop(self.work)
-            self.publish.push(self.work, pending, commit)
+            try:
+                desk._guard_stop(self.work)
+                self.publish.push(self.work, pending, commit, trace=trace)
+            finally:
+                try:
+                    publisher.record_fork_push(self.work, stage, pending, trace)
+                except (OSError, publisher.PublishError):
+                    self._notice(pending, 'fork-push-diagnostic-unavailable')
         except desk._UpstreamStopped:
             self._mark_pending(pending, 'Stopped after push reservation; checking only the exact fork ref.')
         except LOCAL_FAILURE:
@@ -242,12 +357,31 @@ class Runner:
         except LOCAL_FAILURE:
             self._mark_pending(pending, 'PR operation not verified; finding its exact head without another POST.')
 
+    def _reconcile_push(self, job):
+        commit = job['commit_sha']
+        if self.publish.find_push(self.work, job, commit):
+            self.change(job, 'pushed', message=None)
+            return
+        # Absence alone is never authority to retry. The same guarded path as
+        # Main's command checks the trace, confirms absence, and consumes its
+        # one-use reset. Any subsequent write gets a normal publication turn.
+        when = {} if self.clock is time.time else {'now': self.clock()}
+        try:
+            lifecycle.recover_unsent_push(self.work, Path(job['run']), job['revision'],
+                                          job['source_sha'], commit, **when)
+        except desk._UpstreamStopped:
+            raise
+        except (desk.DeskError, publisher.PublishError):
+            self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
+        else:
+            self._notice(job, 'candidate-ready', recovery='unsent-fork', commit_sha=commit, fork_readback='absent')
+
     def advance(self, job):
         state = desk.status(self.work, self.clock())
         if state['authority'] != 'authorized':
             return
         phase = job['phase']
-        if phase not in UNCERTAIN and not state['intake_armed']:
+        if phase not in (*UNCERTAIN, 'blocked') and not state['intake_armed']:
             if state['upstream_stop']:
                 desk._observe_stop(self.work)
             return
@@ -261,16 +395,20 @@ class Runner:
             elif phase == 'pr_wait':
                 self._create(job, state)
             elif phase == 'push_pending':
-                if self.publish.find_push(self.work, job, job['commit_sha']):
-                    self.change(job, 'pushed', message=None)
-                else:
-                    self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
+                self._reconcile_push(job)
             elif phase == 'pr_pending':
                 number = job['pr'] or self.publish.find_pr(self.work, job, job['commit_sha'])
                 if number is not None:
                     self._confirm(job, number)
                 else:
                     self._mark_pending(job, 'No exact upstream PR found. No automatic retry; Main must reconcile.')
+            elif phase == 'blocked':
+                # A guarded readback may journal 'pushed' while disarmed;
+                # it cannot reserve or perform the next write.
+                when = {} if self.clock is time.time else {'now': self.clock()}
+                lifecycle.reconcile_blocked_push(self.work, Path(job['run']), job['revision'],
+                                                 job['source_sha'], job['commit_sha'], **when)
+                self._notice(job, 'fork-confirmed')
         except desk._UpstreamStopped:
             return
         except publisher.Settled as exc:
@@ -281,7 +419,11 @@ class Runner:
         except LOCAL_FAILURE as exc:
             if phase in UNCERTAIN:
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
-            else:
+            elif phase in ('ready', 'pr_wait') and isinstance(exc, publisher.ReadUnavailable):
+                # Post-reservation failures are handled inside _push and _create.
+                self._mark_pending(job, str(exc))
+                return True  # Defer this exact read without holding the publication slot.
+            elif phase != 'blocked':
                 cause = str(exc) if isinstance(exc, publisher.PublishError) else 'Publication infrastructure or local state failed.'
                 self.change(job, 'blocked', message=cause)
 
@@ -307,6 +449,10 @@ class Runner:
     @staticmethod
     def _check_identity(job):
         return job['run'], job['revision'], job['source_sha']
+
+    @classmethod
+    def _publication_key(cls, job):
+        return cls._journal_key(job), job['phase']
 
     def _terminal_notice(self, job, *, checker_reaped=False):
         self._notice(job, 'terminal', release='queued', evidence='desk/step HTTP 200 exact gap not_open',
@@ -349,7 +495,12 @@ class Runner:
             owned = checking.get(lease)
             if owned is not None and owned[0] == identity:
                 owned[1].requested.set()
-            elif reaped.get(lease) == identity:
+                if owned[1].faulted and owned[1].child_running:
+                    self._mark_custody_incident(job)
+                continue
+            record = self._read_custody(job)
+            if (reaped.get(lease) == identity
+                    or (record is not None and self._known_no_checker(job, record))):
                 if lifecycle.finish_check_cancel(self.work, job, now=self.clock()):
                     if job['reason'] == 'other':
                         self._terminal_notice(job, checker_reaped=True)
@@ -357,6 +508,8 @@ class Runner:
                         self._notice(job, 'repair')
                 else:
                     pending[lease] = identity
+            elif record is None or not record['incident']:
+                self._mark_custody_incident(job)
         return pending
 
     @staticmethod
@@ -400,14 +553,16 @@ class Runner:
                                           {'reason': 'unresolved prior verifier unit; new checks held'})
                 while True:
                     for lease, (identity, control, future) in tuple(checking.items()):
-                        if future.done() and (admission is None or not control.child_running):
+                        if future.done() and not control.child_running:
                             future.result()
                             if not control.child_running and not control.faulted:
                                 reaped[lease] = identity
                             del checking[lease]
                             reservations.pop(lease, None)
-                    if publication is not None and publication.done():
-                        publication.result()
+                    if publication is not None and publication[1].done():
+                        key, future = publication
+                        if future.result():
+                            recovery[key] = self.clock() + RECOVERY_INTERVAL
                         publication = None
                     ended = self._cancel_ended_checks(ended, checking, reaped, self.clock())
                     # Consume each positive reply before the next lookup. No desk
@@ -427,7 +582,7 @@ class Runner:
                     # Read after reaping so a completed check cannot be relaunched
                     # from a snapshot taken before its final journal transition.
                     now = self.clock()
-                    jobs = lifecycle.jobs(self.work, now=now)
+                    jobs = lifecycle.jobs(self.work, now=now, include_publication_read_blocks=True)
                     if prior_faults:
                         current = []
                         for job in jobs:
@@ -445,11 +600,12 @@ class Runner:
                             key = self._custody_key(job)
                             if key in prior_cancelled:
                                 lease = job['lease']
-                                if lease not in checking:
+                                record = self._read_custody(job)
+                                if lease not in checking and (record is None or record['state'] is None):
                                     reaped[lease] = self._check_identity(job)
                                 prior_cancelled.remove(key)
                     reaped = self._cancel_requested_checks(jobs, checking, reaped)
-                    active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
+                    active = {self._publication_key(job) for job in jobs}
                     recovery = {key: until for key, until in recovery.items() if key in active}
                     state = desk.status(self.work, now) if jobs else {}
                     stopped = state.get('upstream_stop')
@@ -475,6 +631,13 @@ class Runner:
                         for job in jobs:
                             if job['phase'] not in decoder or job['lease'] in checking:
                                 continue
+                            if job['phase'] == 'checking':
+                                record = self._read_custody(job)
+                                if (record is not None and record['state'] is not None
+                                        and not self._known_no_checker(job, record)):
+                                    if not record['incident']:
+                                        self._mark_custody_incident(job)
+                                    continue
                             if admission is None:
                                 if len(checking) >= check_slots:
                                     break
@@ -495,11 +658,11 @@ class Runner:
                     if publication is None:
                         candidates = [
                             job for job in jobs
-                            if (job['phase'] in UNCERTAIN
-                                and recovery.get(job['lease'], 0) <= now)
-                            or (not stopped and job['phase'] in ('ready', 'pushed', 'pr_wait')
-                                and job['gap'] not in pending and job['lease'] not in checking
-                                and not self._parked(job))
+                            if recovery.get(self._publication_key(job), 0) <= now
+                            and (job['phase'] in UNCERTAIN
+                                 or (not stopped and job['phase'] in ('ready', 'pushed', 'pr_wait', 'blocked')
+                                     and job['gap'] not in pending and job['lease'] not in checking
+                                     and not self._parked(job)))
                         ]
                         current_publications = {self._check_identity(job) for job in jobs}
                         publication_turns = {key: turn for key, turn in publication_turns.items()
@@ -509,9 +672,10 @@ class Runner:
                                       publication_turns.get(self._check_identity(item), -1))
                             publication_sequence += 1
                             publication_turns[self._check_identity(job)] = publication_sequence
-                            if job['phase'] in UNCERTAIN:
-                                recovery[job['lease']] = now + RECOVERY_INTERVAL
-                            publication = pool.submit(self.advance, job)
+                            key = self._publication_key(job)
+                            if job['phase'] in (*UNCERTAIN, 'blocked'):
+                                recovery[key] = now + RECOVERY_INTERVAL
+                            publication = key, pool.submit(self.advance, job)
                     if admission is not None:
                         resources = admission.state(reservations.values())
                         if resources != last_resources:
@@ -555,6 +719,16 @@ def main():
     resolve = sub.add_parser('resolve-no-effect', help='record affirmative no-write evidence without replay')
     resolve.add_argument('run', type=Path)
     resolve.add_argument('--evidence', required=True)
+    reconcile = sub.add_parser('reconcile-blocked-push', help='read back one exact blocked fork ref (Main only)')
+    reconcile.add_argument('run', type=Path)
+    reconcile.add_argument('--revision', required=True, type=int)
+    reconcile.add_argument('--sha256', required=True, help='SHA-256 of the frozen candidate')
+    reconcile.add_argument('--commit', required=True, help='full recorded publication commit SHA')
+    unsent = sub.add_parser('recover-unsent-push', help='restore one proven unsent fork reservation to ready (Main only)')
+    unsent.add_argument('run', type=Path)
+    unsent.add_argument('--revision', required=True, type=int)
+    unsent.add_argument('--sha256', required=True, help='SHA-256 of the frozen candidate')
+    unsent.add_argument('--commit', required=True, help='full reserved publication commit SHA')
     args = p.parse_args()
     try:
         if args.command == 'check-runtime':
@@ -584,6 +758,14 @@ def main():
         if args.command == 'cancel-check':
             print(json.dumps(lifecycle.request_check_cancel(desk.WORK, args.run, args.revision, args.sha256,
                                                             args.evidence)))
+            return
+        if args.command == 'reconcile-blocked-push':
+            print(json.dumps(lifecycle.reconcile_blocked_push(desk.WORK, args.run, args.revision,
+                                                               args.sha256, args.commit)))
+            return
+        if args.command == 'recover-unsent-push':
+            print(json.dumps(lifecycle.recover_unsent_push(desk.WORK, args.run, args.revision,
+                                                           args.sha256, args.commit)))
             return
         runner = Runner(desk.WORK)
         if args.command == 'resolve-no-effect':
