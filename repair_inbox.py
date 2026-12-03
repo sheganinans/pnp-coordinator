@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS feedback_hint_cursor (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1), seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback_hint (
     pr INTEGER PRIMARY KEY, seq INTEGER NOT NULL, attempted INTEGER, wrapped INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS feedback_hint_source (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), path TEXT NOT NULL);
 """
 FEEDBACK_DECISIONS = ('no-action', 'settled', 'clarification', 'routed')
 
@@ -490,6 +492,24 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
     return dict(pending=notices, withheld=withheld, runs_considered=considered, bounded=limited, issues=issues)
 
 
+def _feedback_alert_state(work, configured):
+    with open_inbox(work) as db, db:
+        db.executescript(FEEDBACK_SCHEMA)
+        saved = db.execute('SELECT path FROM feedback_hint_source WHERE singleton=1').fetchone()
+        if not configured:
+            return Path(saved[0]) if saved else None
+        path = Path(configured).absolute()
+        if saved is None or saved[0] != str(path):
+            db.execute('''INSERT INTO feedback_hint_source VALUES (1,?)
+                ON CONFLICT(singleton) DO UPDATE SET path=excluded.path''', (str(path),))
+            # The first explicit launch may be upgrading an existing watcher.
+            # Only a known change of source invalidates its sequence and hints.
+            if saved is not None:
+                db.execute('DELETE FROM feedback_hint_cursor')
+                db.execute('DELETE FROM feedback_hint')
+        return path
+
+
 def _import_feedback_hints(db, path, now):
     saved = db.execute('SELECT seq FROM feedback_hint_cursor WHERE singleton=1').fetchone()
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as source:
@@ -766,8 +786,7 @@ def main(argv=None):
             seen, emitted = {}, set()
             latest, feedback_issues = 0, ()
             colocated_alerts = WORK / 'github-alerts' / 'inbox.sqlite3'
-            configured_alerts = os.environ.get('PNP_GITHUB_ALERT_STATE')
-            external_alerts = Path(configured_alerts) if configured_alerts else None
+            external_alerts = _feedback_alert_state(WORK, os.environ.get('PNP_GITHUB_ALERT_STATE'))
             print('repair inbox ready', flush=True)
             latest = _feedback_wakeup(WORK, latest)
             while True:

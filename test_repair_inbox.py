@@ -404,6 +404,25 @@ class RepairInbox(unittest.TestCase):
             self.assertEqual(inbox.feedback_scan(self.work, clock=lambda: now + 180, alert_state=alerts), [])
             self.assertEqual(reads, [619, 618, 617])
 
+    def test_watch_remembers_separate_alert_journal_across_launches(self):
+        alerts = self.feedback_alerts()
+        with inbox.open_inbox(self.work) as db, db:
+            db.executescript(inbox.FEEDBACK_SCHEMA)
+            db.execute('INSERT INTO feedback_hint_cursor VALUES (1,789)')
+        with (patch.object(inbox, 'WORK', self.work),
+              patch.object(inbox.time, 'sleep', side_effect=KeyboardInterrupt),
+              patch.object(inbox, 'scan', return_value=dict(pending=[], issues=[], withheld=[])),
+              patch.object(inbox, 'feedback_scan', return_value=[]) as scan,
+              redirect_stdout(StringIO())):
+            with patch.dict(inbox.os.environ, {'PNP_GITHUB_ALERT_STATE': str(alerts)}):
+                self.assertEqual(inbox.main(['watch']), 0)
+            with patch.dict(inbox.os.environ):
+                inbox.os.environ.pop('PNP_GITHUB_ALERT_STATE', None)
+                self.assertEqual(inbox.main(['watch']), 0)
+            self.assertEqual([call.kwargs['alert_state'] for call in scan.call_args_list], [alerts, alerts])
+        with inbox.open_inbox(self.work) as db:
+            self.assertEqual(db.execute('SELECT seq FROM feedback_hint_cursor').fetchone(), (789,))
+
     def test_changed_pr_stays_prioritized_until_feedback_pages_wrap(self):
         now = int(datetime.fromisoformat(STARTED).timestamp())
         pull = f'{inbox.WEB}/pull/'
