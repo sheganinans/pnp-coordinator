@@ -159,7 +159,7 @@ class DispatchSweep(unittest.TestCase):
         self.assertEqual(self.native('record', *key, 'NativeJob', 'NativeAgent'), receipt)
         self.assertTrue(self.status()['held'][0]['dispatched'])
 
-    def test_scoped_completion_reports_status_and_queues_submission(self):
+    def scoped_completion(self):
         lease = self.grant(1)
         self.arm()
         run = self.work / 'runs' / 'scoped-completion'
@@ -170,17 +170,60 @@ class DispatchSweep(unittest.TestCase):
         self.native('record', run, attempt, 'MainSession', 'ExactJob', 'ExactLead')
         mounted = {}
         with patch.object(lead_tools, 'tool', side_effect=lambda fn, **info: mounted.update(call=fn, **info),
-                          create=True), patch.object(lead_tools._lead_jobs.time, 'time', return_value=NOW):
+                          create=True):
             lead_tools.mount_lead(run, work=self.work)
-            tool = mounted['call']
-            self.assertEqual((tool('status')['gap'], tool('status')['phase']), (GAP, 'working'))
+        return run, mounted['call']
+
+    @contextmanager
+    def hold_completion_writer(self):
+        acquiring = Event()
+        journal = desk._journal
+
+        @contextmanager
+        def trace_writer(directory, **options):
+            with journal(directory, **options) as db:
+                db.set_trace_callback(lambda sql: acquiring.set() if sql == 'BEGIN IMMEDIATE' else None)
+                yield db
+
+        with desk._local_writer(self.work), patch.object(desk, '_journal', new=trace_writer):
+            yield acquiring
+
+    def test_scoped_completion_reports_status_and_queues_submission(self):
+        run, tool = self.scoped_completion()
+        with patch.object(lifecycle.time, 'time', return_value=NOW):
+            status = tool('status')
+            self.assertEqual((status['gap'], status['phase'], status['revision'], status['stale']),
+                             (GAP, 'working', 0, False))
             self.assertIn('error', tool('assist', evidence='Standalone premise.'))
             self.assertIn('error', tool('assist_status'))
             source = b'theorem candidate : True := trivial\n'
             (run / 'scratch' / 'proof.lean').write_bytes(source)
-            self.assertEqual(tool('submit', filename='proof.lean', sha256=sha256(source).hexdigest())['phase'],
-                             'queued')
+            digest = sha256(source).hexdigest()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with self.hold_completion_writer() as acquiring:
+                    result = executor.submit(tool, 'submit', filename='proof.lean', sha256=digest)
+                    self.assertTrue(acquiring.wait(5), 'candidate did not reach the journal writer')
+                    # Keep the real writer busy beyond SQLite's five-second default.
+                    with self.assertRaises(TimeoutError):
+                        result.result(timeout=6)
+                status = result.result(timeout=10)
+            self.assertEqual((status.get('phase'), status.get('revision')), ('queued', 1), status)
             self.assertEqual(tool('status')['revision'], 1)
+
+    def test_scoped_finish_rechecks_expiry_after_writer_wait(self):
+        _, tool = self.scoped_completion()
+        with patch.object(lifecycle.time, 'time', return_value=NOW) as clock:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with self.hold_completion_writer() as acquiring:
+                    result = executor.submit(tool, 'finish', reason='missing_lemma', evidence='Unproved premise.')
+                    self.assertTrue(acquiring.wait(5), 'finish did not reach the journal writer')
+                    clock.return_value = NOW + 300
+                self.assertEqual(result.result(timeout=10), {'error': 'completion lease is not live and dispatched'})
+            status = tool('status')
+        self.assertEqual((status['phase'], status['revision'], status['stale']), ('working', 0, True))
+        with desk._journal(self.work / 'desk') as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM release_queue').fetchone())
 
     def test_native_begin_does_not_cross_disarm_or_an_outstanding_release(self):
         lease = self.grant(1)

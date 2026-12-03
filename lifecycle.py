@@ -417,14 +417,14 @@ def inventory(work, now=None):
         return result
 
 
-def finish(work, capability, reason, evidence, now=None):
+def finish(work, capability, reason, evidence, now=None, *, acquire_timeout_ms: int | None = None):
     """Record an unresolved disposition and queue it without a network lock."""
     cap_hash = _cap_hash(capability)
     desk.require(isinstance(reason, str) and reason in UNRESOLVED, "expected an unresolved release reason")
     desk.require(isinstance(evidence, str) and len(evidence) <= MAX_EVIDENCE and evidence.strip()
                  and "\0" not in evidence and len(evidence.encode("utf-8")) <= MAX_EVIDENCE,
                  "expected short nonempty release evidence")
-    with desk._local_writer(work) as db:
+    with desk._local_writer(work, acquire_timeout_ms=acquire_timeout_ms) as db:
         row = _known(db, cap_hash)
         now = _now(now)
         if row["phase"] == "release":
@@ -475,9 +475,9 @@ def _snapshot(work, run, filename):
     return source
 
 
-def submit(work, capability, filename, sha256, now=None):
+def submit(work, capability, filename, sha256, now=None, *, acquire_timeout_ms: int | None = None):
     """Snapshot a scratch candidate, then commit exactly those bytes as a new revision."""
-    return _submit(work, capability, filename, sha256, now, replacing=None)
+    return _submit(work, capability, filename, sha256, now, replacing=None, acquire_timeout_ms=acquire_timeout_ms)
 
 
 def replace_queued(work, run, revision, previous_sha256, filename, sha256, now=None):
@@ -490,7 +490,7 @@ def replace_queued(work, run, revision, previous_sha256, filename, sha256, now=N
                    replacing=(revision, previous_sha256.lower()))
 
 
-def _submit(work, capability, filename, sha256, now, replacing):
+def _submit(work, capability, filename, sha256, now, replacing, *, acquire_timeout_ms: int | None = None):
     cap_hash = _cap_hash(capability)
     desk.require(isinstance(filename, str) and filename not in ("", ".", "..")
                  and not any(c in filename for c in ("/", "\\", "\0")), "expected a candidate basename")
@@ -507,7 +507,7 @@ def _submit(work, capability, filename, sha256, now, replacing):
     desk.require(hashlib.sha256(source).hexdigest() == digest, "candidate bytes do not match the supplied SHA-256")
     if replacing is not None:
         desk._guard_stop(work)
-    with desk._local_writer(work) as db:
+    with desk._local_writer(work, acquire_timeout_ms=acquire_timeout_ms) as db:
         current = _now(now)
         row, accepted = _candidate_row(work, db, cap_hash, digest, current, replacing)
         if not accepted:

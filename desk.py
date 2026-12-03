@@ -248,11 +248,19 @@ def writer(work, *, blocking=False):
 
 
 @contextmanager
-def _local_writer(work):
+def _local_writer(work, *, acquire_timeout_ms: int | None = None):
     # Local decisions only need a short SQLite transaction. The network lock
     # can be held across transport, after the request transaction has committed.
     with _journal(_desk_directory(work)) as db, db:
+        default_timeout = None
+        if acquire_timeout_ms is not None:
+            default_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+            db.execute(f"PRAGMA busy_timeout={acquire_timeout_ms:d}")
         db.execute("BEGIN IMMEDIATE")
+        # Wait longer only to acquire the writer. Do not extend commit waits
+        # after the caller has checked the current lease.
+        if default_timeout is not None:
+            db.execute(f"PRAGMA busy_timeout={default_timeout:d}")
         yield db
 
 

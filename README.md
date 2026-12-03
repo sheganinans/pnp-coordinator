@@ -397,6 +397,10 @@ Within `Outside`, candidate preparation materializes only the exact import closu
 
 For an exact checked revision blocked before any publication reservation, Main may use `lifecycle.resume_publication(work, run, revision, sha256)` after reconciling its desk requests. It preserves the frozen bytes and readiness rather than rerunning Lean. A commit/PR reservation, uncertain effect, release, expired generation or STOP refuses this shortcut and requires the original publication reconciliation path.
 
+Scoped worker `finish` and `submit` calls allow up to 120 seconds to acquire the local SQLite writer. The normal commit timeout is restored before checking current generation eligibility and expiry; scheduler and other callers retain their existing waits. This is one transaction admission, not a mutation retry or lease extension. An interrupted caller does not prove that its callback stopped: reconcile the exact local phase and revision before any further decision.
+
+For this compatible worker-tool update, refresh the changed dependency functions at a callback-idle boundary in Main's retained Python kernel, then reload `lead_tools.py`. New mounts use the updated wait; existing registered closures are not replaced or remounted. Recover an old closure's refused decision only through the exact original `LeadRecovery` binding. Roll back future mount code first and retain compatible dependency plumbing until closures mounted with the update have settled. No worker drain or proof-service restart is required.
+
 In Main's Python eval load `%load lead_tools.py`. For a `ready` run call `print(mount_lead(RUN))`, mount only that returned name on the corresponding native proof lead, and describe its completion actions:
 
 | Action | Lead input and meaning |
