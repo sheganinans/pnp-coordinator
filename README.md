@@ -105,6 +105,24 @@ The `pnp-ec2-*.service` workers use transient user units. Linger keeps the user 
 
 If the lifecycle unit is already missing, use `bash ops/ec2-workers.sh plan lifecycle` rather than hand-building a transient command. The printed recipe uses the same dedicated runtime PATH and live XDG settings for the preflight and the unit, and stops before any start if preflight fails. Compare it with the owner’s approved drop-ins and apply the same effective overrides to the preflight before using it. The recipe reconstructs only that missing unit, not the rest of the cohort.
 
+**Cold-boot cohort (separate from `plan-restore`):** From the exact deployed checkout and live XDG environment, select the original Main JSONL and the exact root and any other mounts that carry required live state. Select existing prune telemetry independently: Main uses its approved root UUID; an optional archive must not be a proof prerequisite. Use the same arguments for all three commands:
+
+```sh
+bash ops/ec2-workers.sh boot-plan   "$SESSION_FILE" --mount "/=$ROOT_UUID" --prune-storage "/=$ROOT_UUID"
+bash ops/ec2-workers.sh boot-verify "$SESSION_FILE" --mount "/=$ROOT_UUID" --prune-storage "/=$ROOT_UUID"
+bash ops/ec2-workers.sh boot-stage  "$SESSION_FILE" --mount "/=$ROOT_UUID" --prune-storage "/=$ROOT_UUID"
+```
+
+Add `--mount TARGET=UUID` for each additional required filesystem. The stage is owner-only under the live state directory (`pnp/ec2-boot-staged`), outside every active user unit path. It sets no enablement, does not reload the manager, and cannot add a drop-in to a running transient unit even on an unrelated reload.
+
+Only when authorized to enable unattended recovery, run `boot-install` with the same arguments. It enables only `pnp-ec2-boot-activate.service` in the existing user's `default.target.wants`; it does not reload or start anything and never publishes live-name drop-ins. Even if started after an unrelated reload, the trigger refuses the staging kernel boot. After a different kernel boot it automatically validates the staged bundle and refuses to overlay an existing cohort. It publishes the checked worker units and their drop-ins only under `/run/user/$UID/systemd/user`, reloads that manager and queues `pnp-ec2-boot.target`. This requires existing user lingering and access to the exact checkout, stage and pinned Python at user-manager startup; the remaining required filesystems can arrive late. No persistent worker enablement or host/root change is part of this procedure. If needed when the trigger was not enabled, `boot-activate --boot-id "$APPROVED_BOOT_ID"` is the manual fallback on a separately approved different boot before starting any other cohort.
+
+Check `journalctl --user -b -u pnp-ec2-boot-check.service` and individual unit states; queuing the target is not proof of readiness. The storage gate waits up to 120 seconds for absent exact mounts (systemd caps the entire gate at 130 seconds), refuses a wrong UUID, and then checks the existing private authority and journal without opening SQLite. It never mounts a substitute, creates or copies a ledger, clears STOP, or changes the durable arm/drain state. If the deadline expires, correct the mount and explicitly start the cohort target again on this approved boot; do not initialize anything. Do not detach an in-use live filesystem.
+
+The desk resumes its deployed `schedule --proof-default` selector and durable pause/STOP state. Desk renewal and release do not depend on lifecycle admission. Current-boot checker qualification still requires live slice bounds and approved diagnostic placement; after qualifying and atomically publishing the approved policy, run `bash ops/ec2-workers.sh boot-checkers` and start only `pnp-ec2-lifecycle.service`. Recover original held Main sessions and verify actual tool bindings/receipts first; do not duplicate dispatch or fresh-arm a deliberate pause.
+
+`boot-rollback` removes only the checked future-boot trigger/enablement and offline stage; it does not touch active units and needs no drain, reload, worker restart or journal write. After activation, retain the recovery cohort unless a stopped-owner rollback is authorized. At that boundary, reconcile held effects, gracefully close lifecycle, and stop the activated units and target. Then use `boot-deactivate --boot-id "$APPROVED_BOOT_ID"` to remove only matching volatile definitions and reload. It will not stop a service or remove existing persistent worker overrides. Resume only the reviewed transient commands for missing units; never run both cohorts.
+
 **Staged Omp return:** Proof Ops runs the following on the authorized EC2 owner, from the exact deployed coordinator checkout and dedicated live XDG environment, to print the limited restore recipe:
 
 ```sh

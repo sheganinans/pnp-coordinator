@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only inventory and recovery recipe for the isolated EC2 worker cohort.
+# Inventory, printed recovery recipes, and explicitly gated cold-boot recovery.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 state=${XDG_STATE_HOME:-$HOME/.local/state}/pnp
@@ -18,10 +18,25 @@ workers=(
 )
 
 usage() {
-    printf 'Usage: bash ops/ec2-workers.sh status | plan [WORKER] | plan-restore [solid|warmup]\nWorkers:' >&2
+    printf 'Usage: bash ops/ec2-workers.sh status | plan [WORKER] | plan-restore [solid|warmup]\n' >&2
+    printf '       bash ops/ec2-workers.sh boot-{plan,verify,stage,install} SESSION --mount TARGET=UUID [--mount ...] --prune-storage TARGET=UUID\n' >&2
+    printf '       bash ops/ec2-workers.sh boot-{activate,deactivate} --boot-id APPROVED_BOOT_ID\n' >&2
+    printf '       bash ops/ec2-workers.sh boot-rollback | boot-checkers\n' >&2
     printf ' %s' "${units[@]%.service}" >&2
     printf '\nUse the worker suffix (e.g. desk) with plan. Both plans only print commands.\n' >&2
     exit 2
+}
+
+set_worker_path() {
+    local name
+    local -a paths=()
+    for name in python git node gh omp npm uv tmux binutils bubblewrap patchelf yosys; do
+        paths+=("$runtime/$name/bin")
+    done
+    paths+=(/run/wrappers/bin "$HOME/.nix-profile/bin" /nix/profile/bin
+            "$HOME/.local/state/nix/profile/bin" "/etc/profiles/per-user/$(id -un)/bin"
+            /nix/var/nix/profiles/default/bin /run/current-system/sw/bin)
+    worker_path=$(IFS=:; printf '%s' "${paths[*]}")
 }
 
 units=()
@@ -34,6 +49,12 @@ case ${1:-status} in
         exec systemctl --user show --property=Id,LoadState,ActiveState,SubState,MainPID,NRestarts,Transient,FragmentPath \
             -- "${units[@]}"
         ;;
+    boot-plan|boot-verify|boot-stage|boot-install|boot-activate|boot-deactivate|boot-rollback|boot-checkers)
+        set_worker_path
+        python=$runtime/python/bin/python3
+        [[ -x $python ]] || python=python3
+        exec env "PNP_BOOT_WORKER_PATH=$worker_path" "$python" -B "$root/ec2_boot.py" "$@"
+        ;;
     plan|plan-restore)
         (( $# <= 2 )) || usage
         restore_level=
@@ -41,14 +62,7 @@ case ${1:-status} in
             restore_level=${2-solid}
             case $restore_level in solid|warmup) ;; *) usage ;; esac
         fi
-        paths=()
-        for name in python git node gh omp npm uv tmux binutils bubblewrap patchelf yosys; do
-            paths+=("$runtime/$name/bin")
-        done
-        paths+=(/run/wrappers/bin "$HOME/.nix-profile/bin" /nix/profile/bin
-                "$HOME/.local/state/nix/profile/bin" "/etc/profiles/per-user/$(id -un)/bin"
-                /nix/var/nix/profiles/default/bin /run/current-system/sw/bin)
-        worker_path=$(IFS=:; printf '%s' "${paths[*]}")
+        set_worker_path
         worker_env=(OMP_PROFILE=pnp-live "PATH=$worker_path")
         preflight=0
         if [[ -n $restore_level || ${2:-} == lifecycle ]]; then
