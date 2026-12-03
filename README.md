@@ -217,6 +217,10 @@ Set `PNP_PYSAT_PYTHON` to the exact approved absolute venv `bin/python` path in 
 
 On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `bash ops/provision-proof-tools.sh` after the SAT setup above. It GC-roots the pinned packages in `.workdir/search-tools/nix-21a67dc47014/roots`, reuses the installed Yosys/ABC when present, and exposes `bin/` only after running solver, canonicalization, synthesis and certificate smoke checks. No executable is copied into a proof worktree.
 
+**Optional solver Python:** After provisioning `PROOF_TOOLS_BIN`, the Main owner can run `CC=/path/to/pinned/cc bash ops/provision-solver-python.sh .workdir/search-tools` on the pinned Linux x86-64 CPython 3.12 runtime. The script hash-checks the shared package set, builds only `pycosat` from source, and exercises the actual backends before exposing `"$PROOF_TOOLS_BIN/solver-python"`. The lock is generated with `uv pip compile --generate-hashes --python-platform x86_64-manylinux_2_28 --no-header --no-annotate ops/solver-python.in`. The published interpreter uses a separate versioned workspace and leaves default Python, `PYSAT_PYTHON`, and the trusted checker unchanged.
+
+Use `"$PROOF_TOOLS_BIN/solver-python" search.py` from assigned scratch for SymPy/FLINT, NetworkX, NumPy/SciPy, HiGHS, PySAT, pycosat, Z3/cvc5 bindings, and OR-Tools. The launcher sets BLAS/OpenMP threads to one; set solver-specific thread counts explicitly and still bound wall time, memory and output. Do not install packages from proof workspaces. Store scripts and results in the run's scratch, not the shared environment. To withdraw the tool, remove only the `solver-python` symlink; keep the exact environment while any process or retained replay references it.
+
 | In `PROOF_TOOLS_BIN` | Use when |
 |---|---|
 | `yosys`, `yosys-abc` | A mapped Boolean circuit might improve an upper bound. Re-evaluate it under the posted gate basis, semantics and counting rule. |
@@ -614,7 +618,7 @@ Pyright serves the coordinator's root Python files; `pyrightconfig.json` exclude
 | `.workdir/verify/performance/` | Main-owned aggregate reports and isolated build probes. Retain the measured result and relevant logs; remove completed disposable artifact trees only after active references and evidence are reconciled. |
 | `.workdir/build-queue/`, `.workdir/mathlib-cache/` | Shared by this coordinator's trees. Keep live slots; unused cache/artifacts are rebuildable. Check free space before spawning builds. |
 | `.workdir/python-lsp/` | Repo-local Pyright installation. Rebuild with the command above; remove only while its language server is stopped. |
-| `.workdir/search-tools/` | Versioned PySAT/CaDiCaL and Nix-rooted proof tools. Rebuild via [shared search setup](#shared-search-tools); retain published paths while a lead or replay uses them. Proof inputs, logs and certificates stay in task scratch. |
+| `.workdir/search-tools/` | Versioned PySAT/CaDiCaL, optional `solver-python-cp312.*` environments, and Nix-rooted proof tools. Rebuild via [shared search setup](#shared-search-tools); retain published paths while a lead or replay uses them. Proof inputs, logs and certificates stay in task scratch. |
 | `.workdir/runtime` and its `.workdir/runtime-install.*/` target | This coordinator's private Elan installation, pinned packages and Nix GC roots. Keep both at their registered paths. A published install is not disposable staging; never prune it like a build cache. |
 | `.workdir/lifecycle-bwrap` | Coordinator's Nix GC root for the credential-free verifier sandbox. Re-register after relocation; do not prune while configured. |
 | Predecessor checkouts and their verified local handoff archive | Source folders belong to the outgoing owner until explicitly retired. The private archive in `.workdir/` is historical evidence, not runnable instructions. Retain it, including old Git refs, unsubmitted cuts and failure evidence, after old folders go away. |
