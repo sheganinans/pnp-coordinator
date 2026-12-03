@@ -560,6 +560,11 @@ def brief(args):
             "Close the exact posted statement and mode with a complete one-file Lean candidate. "
             "Prefer an applicable checked proof or a direct construction. Test the first changed hypothesis, "
             "input or bound before formalizing. Keep reusable helpers in the assigned file, not in unleased PRs.",
+            "Start the file with plain `import MODULE` lines, one allowed module per line, and no comments "
+            "before or among them. After those lines, do not use the standalone word `import`, even in a comment. "
+            f"Put any helpers inside `namespace {gap['module']}` … `end {gap['module']}` on separate, "
+            f"unindented lines. Close that block before the final top-level `theorem {gap['module']} ...`. "
+            "Use its full name and put no commands after its proof.",
             "Use a partial result only to reach the full proof: identify the missing bridge, and switch routes "
             "if the first premise fails and a viable alternative exists. Scale effort with leased points and "
             "the chance the next check will close the proof, not with tool use or time spent.",
