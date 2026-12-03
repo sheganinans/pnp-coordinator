@@ -477,6 +477,8 @@ If the candidate reached readiness but a newer accepted pin made it incompatible
 
 If the exact head/ref lookup returns absent after interruption, keep the reservation until Main has independent evidence that the write did not occur. Stop the lifecycle runner after reconciling its active work and run `python3 lifecycle_runner.py resolve-no-effect "$RUN" --evidence 'OBSERVED INDICATION'` for that exact run. It checks the exact remote state again and moves the reservation to `blocked` for operator disposition. It does not requeue the candidate, create a PR, or release the lease.
 
+New fork invocations atomically retain a private `fork-push-outcome.json` in the exact verifier revision directory. It binds the run, revision, frozen digest and publication commit to the fixed command stage, exit/reap state and exact ref observations. An invocation that never sends, an exact receive-pack rejection, and an ambiguous transport outcome are distinct; raw command output, remote error text and credentials are not recorded. An absent ref does not upgrade an ambiguous outcome. The file is diagnostic evidence only: neither it nor its absence clears a reservation or authorizes a retry, release or PR.
+
 If an exact `not_open` arrives after the fork write, the runner parks `pr_wait` without POSTing or dropping the fence. Use the same no-effect command only after establishing exact upstream PR absence and reconciling the known fork write; the frozen commit and other evidence are retained.
 
 ### Measuring throughput

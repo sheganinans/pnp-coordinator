@@ -344,14 +344,49 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
         self.authority(work, GAP + '0')
         ref = f'refs/heads/{BRANCH}'
         absent = (2, b'', b'')
+        trace = publish.ForkPushTrace()
         ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
         with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
-            publish.push(work, candidate(), COMMIT)
+            publish.push(work, candidate(), COMMIT, trace=trace)
         self.assertNotIn('private transport diagnostic', str(exc.exception))
+        self.assertEqual((trace.outcome, trace.final_ref), ('ambiguous', 'absent'))
         read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
-        write = call(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
-                     f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH)
+        write = call(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify', '--no-follow-tags',
+                     publish.FORK_SSH, f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH, fork_trace=trace)
         self.assertEqual(ssh.call_args_list, [read, write, read])
+
+    @patch.object(publish, '_assert_commit')
+    def test_local_fork_rejection_and_spawn_failure_are_distinct_from_absent_readback(self, _assert_commit):
+        work = self.work()
+        self.authority(work, GAP + '0')
+        client, fork = work / 'client', work / 'fork'
+        git = shutil.which('git')
+        subprocess.run([git, 'init', '-q', str(client)], check=True)
+        subprocess.run([git, 'init', '-q', '--bare', str(fork)], check=True)
+        subprocess.run([git, '-C', str(client), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '-q', '--allow-empty', '-m', 'fixture'], check=True)
+        commit = subprocess.check_output([git, '-C', str(client), 'rev-parse', 'HEAD'], text=True).strip()
+        hook = fork / 'hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nprintf "private remote rejection reason\\n" >&2\nexit 1\n')
+        hook.chmod(0o700)
+
+        def local_transport(_work, *args, deadline, fork_trace=None):
+            command = str(work / 'nonexistent-git') if missing and fork_trace is not None else git
+            local = [str(fork) if arg == publish.FORK_SSH else arg for arg in args]
+            return publish._exec([command, '-C', str(client), *local], 'local fork', publish._git_env(),
+                                 deadline=deadline, fork_trace=fork_trace)
+
+        with patch.object(publish, '_ssh_git', side_effect=local_transport):
+            for missing, expected in ((False, ('remote_rejected', 'exited', 1, True)),
+                                      (True, ('not_sent', 'start_failed', None, None))):
+                with self.subTest(missing=missing):
+                    trace = publish.ForkPushTrace()
+                    with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
+                        publish.push(work, candidate(), commit, trace=trace)
+                    self.assertEqual((trace.stage, trace.preflight_ref, trace.final_ref),
+                                     ('post_push_read', 'absent', 'absent'))
+                    self.assertEqual((trace.outcome, trace.command, trace.exit_status, trace.reaped), expected)
+                    self.assertNotIn('private remote rejection reason', str(exc.exception))
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')

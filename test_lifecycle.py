@@ -211,6 +211,7 @@ class Lifecycle(unittest.TestCase):
             200, None, json.dumps({"lease": {"id": lease, "expires_at": expiry}}).encode())
         runner = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
         runner.verify(self.job())
+        runner.stage(self.job()).mkdir(mode=0o700, parents=True)
         if ready_only:
             self.assertEqual(self.inspect(cap)["phase"], "ready")
             return runner, calls, lease, cap
@@ -252,7 +253,7 @@ class Lifecycle(unittest.TestCase):
 
         calls.verify.side_effect = verify
         calls.make_commit.return_value = "b" * 40
-        calls.push.side_effect = lambda *_: published.set()
+        calls.push.side_effect = lambda *_, trace: published.set()
         runner = Runner(self.work, clock=lambda: self.now, publish=calls)
         with patch("lifecycle_runner.time.sleep", side_effect=InterruptedError):
             with self.assertRaises(InterruptedError):
@@ -423,6 +424,39 @@ class Lifecycle(unittest.TestCase):
         calls.beat.assert_not_called()
         calls.create_pr.assert_not_called()
         self.assertEqual(self.inspect(cap)["phase"], "submitted")
+
+    def test_runner_retains_typed_push_timeout_without_replay_or_clearing_reservation(self):
+        runner, calls, _, cap = self.ready_runner(ready_only=True)
+        ready = self.job()
+        stage = runner.stage(ready)
+        outcome_path = stage / "fork-push-outcome.json"
+
+        def transport(_work, *args, deadline, fork_trace=None):
+            if args[0] == "ls-remote":
+                return 2, b"", b""
+            return publisher._exec(
+                [sys.executable, "-c", "import time; time.sleep(30)", "private transport argument"],
+                "fixture fork", {}, deadline=0.05, fork_trace=fork_trace)
+
+        calls.push.side_effect = publisher.push
+        calls.find_push.side_effect = publisher.find_push
+        with patch.object(publisher, "_assert_commit"), patch.object(publisher, "_ssh_git", side_effect=transport):
+            runner.advance(ready)
+            original = outcome_path.read_bytes()
+            runner.advance(self.job())
+        self.assertEqual(outcome_path.read_bytes(), original)
+        self.assertNotIn(b"private transport argument", original)
+        self.assertEqual(outcome_path.stat().st_mode & 0o777, 0o600)
+        outcome = json.loads(original)
+        self.assertEqual((outcome["revision"], outcome["source_sha256"], outcome["commit"]),
+                         (ready["revision"], ready["source_sha"], self.job()["commit_sha"]))
+        self.assertEqual((outcome["stage"], outcome["outcome"], outcome["command"], outcome["reaped"],
+                          outcome["final_ref"]), ("post_push_read", "ambiguous", "timed_out", True, "absent"))
+        self.assertLess(outcome["exit_status"], 0)
+        self.assertEqual(self.inspect(cap)["phase"], "push_pending")
+        calls.push.assert_called_once()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
 
     def test_runner_restarts_after_uncertain_pr_without_reposting(self):
         runner, calls, _, cap = self.ready_runner()
