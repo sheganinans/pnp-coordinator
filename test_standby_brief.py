@@ -110,6 +110,15 @@ class StandbyBriefTests(unittest.TestCase):
             self.assertIn("**Alternate-witness lead:**", table)
             self.assertEqual(anchors, set())
 
+            closed_table = ("let ways := fun a b : Fin 3 => a.val + b.val; "
+                            "∀ a b : Fin 3, ways a b = ([0, 1, 2, 1, 2, 3, 2, 3, 4] : List Nat).getD "
+                            "(3 * a.val + b.val) 0")
+            finite, anchors = render(closed_table, imports=["Mathlib"])
+            self.assertIn("**Finite table lead:**", finite)
+            self.assertIn("use `decide` on the closed equalities", finite)
+            self.assertNotIn("## Optional pair-promise witness replay", finite)
+            self.assertEqual(anchors, set())
+
             for statement, fields in (
                 ("True", {}),
                 (f"({PAIR}) ∨ True", {}),
@@ -117,9 +126,13 @@ class StandbyBriefTests(unittest.TestCase):
                 (PAIR, {"kind": "refute"}),
                 (PAIR, {"sharded": True, "shard_spec": "fixture range"}),
                 (PAIR, {"imports": ["Mathlib"]}),
+                (closed_table, {"kind": "refute"}),
+                (closed_table, {"sharded": True, "shard_spec": "fixture range"}),
+                ("let x := 1; x = 1", {}),
             ):
                 with self.subTest(statement=statement, fields=fields):
                     other, anchors = render(statement, **fields)
                     self.assertNotIn("**Alternate-witness lead:**", other)
                     self.assertNotIn("**Reduction-first lead:**", other)
+                    self.assertNotIn("**Finite table lead:**", other)
                     self.assertEqual(anchors, set())

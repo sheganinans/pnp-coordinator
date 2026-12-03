@@ -610,6 +610,7 @@ Use the posted statement, not its title or leaderboard credit, to define the fam
 
 - For a finite certificate, regenerate inputs from the exact statement, verify the instance-specific premises and replay the certificate. Do not reuse a certificate merely because another declaration has the same shape.
 - For a transfer argument, check the explicit mapping or restriction, every changed hypothesis and any quantitative bound it must preserve. An isomorphism of a residual instance is not evidence for the cost of reaching it.
+- For a closed table under an outer `let`, reduce the definition and split only the finite inputs before deciding each closed equality. An ordinary brief can flag this route; finite indices do not imply a `Fintype` instance for all natural-valued tables.
 
 Reuse the invariant or certificate construction, not an unrelated conclusion. An exactly applicable helper from pinned accepted source can be ported into the assigned file's helper namespace; independent reimplementation is not required. Port only its necessary dependencies, retain applicable notices, identify adaptations and cite the source commit and path in checker-safe comments. Verify the posted statement and dependency list through the pinned checker. Preserve generators, replay commands, per-instance assumptions, bounds and failure evidence outside the PR. Value submissions are a separate upstream mode and not supported by this ordinary-proof loop.
 

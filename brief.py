@@ -584,6 +584,13 @@ def brief(args):
         )
         if route is not None:
             sections.append(route)
+        if ordinary and re.match(r"\s*let\s", statement) and re.search(r"\b(?:Fin\s+\d+|Bool)\b", statement):
+            sections.append(
+                "**Finite table lead:** If the outer `let` defines a closed table or count, reduce it with "
+                "`dsimp only` (or introduce and unfold the let-bound name). Split small `Fin` or `Bool` "
+                "arguments with `fin_cases`, then use `decide` on the closed equalities. Finite indices "
+                "do not make the entire `ℕ`-valued function or matrix a finite type."
+            )
     if args.evidence:
         with args.evidence.open("rb") as src:
             data = src.read(65537)
