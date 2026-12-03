@@ -30,6 +30,14 @@ def _native_endings(path):
             raise ValueError('expected an owner-held regular Main transcript')
         first = file.readline(16 * 1024)
         header = json.loads(first) if first.endswith(b'\n') else None
+        if isinstance(header, dict) and header.get('type') == 'title':
+            # Omp writes a single optional title slot immediately before the header.
+            if (type(header.get('v')) is not int or header['v'] != 1
+                    or not all(isinstance(header.get(key), str) for key in ('title', 'updatedAt', 'pad'))
+                    or header.get('source', 'auto') not in ('auto', 'user')):
+                raise ValueError('invalid Main transcript title slot')
+            second = file.readline(16 * 1024)
+            header = json.loads(second) if second.endswith(b'\n') else None
         session = header.get('id') if isinstance(header, dict) and header.get('type') == 'session' else None
         if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
             raise ValueError('expected an exact Main session header')

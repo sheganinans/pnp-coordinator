@@ -114,7 +114,11 @@ class PhaseAlerts(unittest.TestCase):
                         ('a', '/private/run42', 'pin', attempt, session, 'dispatched', 'exact-job', 'exact-agent'))
         self.db.commit()
         transcript = self.work / 'main.jsonl'
-        header = {'type': 'session', 'id': session}
+        header = {'type': 'session', 'version': 3, 'id': session, 'cwd': '/fixture/home'}
+        title = {'type': 'title', 'v': 1, 'title': 'Private fixture title', 'source': 'user',
+                 'updatedAt': '2026-12-01T00:00:00.000Z', 'pad': ''}
+        title['pad'] = ' ' * (255 - len(json.dumps(title, separators=(',', ':'))))
+        self.assertEqual(len(json.dumps(title, separators=(',', ':'))) + 1, 256)
 
         def delivery(at, *, job='exact-job', agent='exact-agent', status='completed'):
             return {'type': 'custom_message', 'customType': 'async-result', 'attribution': 'agent',
@@ -124,7 +128,7 @@ class PhaseAlerts(unittest.TestCase):
                                 'jobs': [{'type': 'task', 'status': status, 'jobId': job, 'agentId': agent}]}}
 
         def write_rows(*rows):
-            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            transcript.write_text(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in rows))
 
         old = delivery(now - 1)
         wrong_job = delivery(now + 1, job='different-job')
@@ -137,7 +141,11 @@ class PhaseAlerts(unittest.TestCase):
         self.assertEqual(observer.snapshot(self.work, now, transcript), [])
         write_rows(dict(header, id='20000000-0000-0000-0000-000000000000'), ended)
         self.assertEqual(observer.snapshot(self.work, now, transcript), [])
-        write_rows(header, ended)
+        for prefix in ([dict(title, v=2)], [title, title], [{'type': 'message'}]):
+            write_rows(*prefix, header, ended)
+            event, = observer.snapshot(self.work, now, transcript)
+            self.assertEqual(event['phase'], 'worker-observer-fault')
+        write_rows(title, header, ended)
         command = [sys.executable, str(SCRIPT), '--work', str(self.work), '--state', str(self.state),
                    '--native-session', str(transcript)]
         page = json.loads(subprocess.check_output([*command, 'wait'], text=True, timeout=3))
