@@ -1,11 +1,13 @@
 """Private lease-generation completion journal. Only Main consumes publication jobs."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
 import time
@@ -620,100 +622,117 @@ def resume_publication(work, run, revision, sha256, now=None):
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
-def reconcile_blocked_push(work, run, revision, sha256, commit, now=None):
-    """Main only: recover one historical read failure by confirming its exact fork ref."""
+@dataclass(frozen=True, slots=True)
+class _ForkRecovery:
+    work: Path
+    observed: sqlite3.Row
+    trace: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ForkReadback:
+    recovery: _ForkRecovery
+    present: bool
+
+
+def _fork_recovery_row(db, work, run, revision, digest, commit, unsent, at):
+    import lifecycle_publish as publisher
+
+    phase = "push_pending" if unsent else "blocked"
+    row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
+                      + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
+                        " AND j.phase=? AND j.pr IS NULL",
+                      (str(run), revision, digest, commit, phase)).fetchone() if _has_table(db) else None)
+    if unsent:
+        desk.require(row is not None, "expected the exact pending fork reservation")
+    else:
+        desk.require(row is not None and row["message"] in publisher.HISTORICAL_READ_BLOCKS,
+                     "expected an exact blocked publication read without a PR reservation")
+    authority = desk.require_unfenced_publication(work, row["gap"])
+    desk.require(_operational_lease(db, row, at, authority["retired"]) and row["reason"] is None,
+                 "expected a live publication job without a release decision")
+    if desk._latched_stop(db):
+        raise desk._UpstreamStopped(desk._STOPPED)
+    desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
+    if unsent and db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_fork_not_sent_recovery'").fetchone():
+        desk.require(not db.execute("SELECT 1 FROM lead_fork_not_sent_recovery WHERE lease=? AND revision=?",
+                                    (row["lease"], revision)).fetchone(),
+                     "unsent fork recovery already used for this revision; keep the push fenced")
+    return row
+
+
+def _prepare_fork_recovery(work, run, revision, sha256, commit, *, unsent, now=None):
     import lifecycle_publish as publisher
 
     work, run = _run_paths(work, run)
-    desk.require(type(revision) is int and revision > 0, "expected the exact positive blocked revision")
+    desk.require(type(revision) is int and revision > 0,
+                 "expected the exact positive publication revision" if unsent else "expected the exact positive blocked revision")
     desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
     desk.require(isinstance(commit, str) and BASE_SHA.fullmatch(commit), "expected the recorded publication commit")
-
-    def eligible(db, at):
-        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
-                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
-                            " AND j.phase='blocked' AND j.pr IS NULL",
-                          (str(run), revision, sha256.lower(), commit)).fetchone() if _has_table(db) else None)
-        desk.require(row is not None and row["message"] in publisher.HISTORICAL_READ_BLOCKS,
-                     "expected an exact blocked publication read without a PR reservation")
-        authority = desk.require_unfenced_publication(work, row["gap"])
-        desk.require(_operational_lease(db, row, at, authority["retired"]) and row["reason"] is None,
-                     "expected a live publication job without a release decision")
-        if desk._latched_stop(db):
-            raise desk._UpstreamStopped(desk._STOPPED)
-        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
-        return row
-
     desk._guard_stop(work)
     with _reader(work) as db:
-        observed = eligible(db, _now(now))
+        observed = _fork_recovery_row(db, work, run, revision, sha256.lower(), commit, unsent, _now(now))
     _checked_publication_ready(observed, publisher)
-    desk.require(publisher.find_push(work, observed, commit), "exact fork ref absent; keep the push fenced")
-    # This records an observed effect only. A fresh fetch, final beat and all
-    # other write gates belong to the normal downstream publication path.
+    trace = publisher.fork_not_sent_trace(work, observed) if unsent else None
+    return _ForkRecovery(work, observed, trace)
+
+
+def _read_fork_recovery(recovery):
+    import lifecycle_publish as publisher
+
+    row = recovery.observed
+    return _ForkReadback(recovery, publisher.find_push(recovery.work, row, row["commit_sha"], prefer_rest=True))
+
+
+def _fork_readback_present(recovery, result):
+    desk.require(isinstance(result, _ForkReadback) and result.recovery is recovery and type(result.present) is bool,
+                 "fork readback does not belong to the exact recovery snapshot")
+    return result.present
+
+
+def _apply_fork_recovery(recovery, result, now=None):
+    import lifecycle_publish as publisher
+
+    present = _fork_readback_present(recovery, result)
+    work, observed, trace = recovery.work, recovery.observed, recovery.trace
+    unsent = trace is not None
+    if unsent:
+        desk.require(not present, "exact fork ref is present; reconcile the confirmed push instead")
+    else:
+        desk.require(present, "exact fork ref absent; keep the push fenced")
     desk._guard_stop(work)
     with desk._local_writer(work) as db:
         at = _now(now)
-        current = eligible(db, at)
-        desk.require(all(current[key] == observed[key] for key in
-                         ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready",
-                          "cap_hash", "dispatched", "message")),
-                     "exact blocked generation changed during fork readback")
-        db.execute("UPDATE lead_job SET phase='pushed',message=NULL WHERE lease=?", (current["lease"],))
+        current = _fork_recovery_row(db, work, observed["run"], observed["revision"], observed["source_sha"],
+                                     observed["commit_sha"], unsent, at)
+        fields = ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready", "cap_hash", "dispatched")
+        if not unsent:
+            fields += ("message",)
+        desk.require(all(current[key] == observed[key] for key in fields),
+                     f"exact {'pending' if unsent else 'blocked'} generation changed during fork readback")
+        if unsent:
+            desk.require(publisher.fork_not_sent_trace(work, current, archive=True) == trace,
+                         "fork push trace changed during readback")
+            # Consume the one-use proof in the reset transaction.
+            db.execute(FORK_NOT_SENT_SCHEMA)
+            db.execute("INSERT INTO lead_fork_not_sent_recovery VALUES(?,?,?)",
+                       (current["lease"], current["revision"], at))
+            db.execute("UPDATE lead_job SET phase='ready',commit_sha=NULL,message=NULL WHERE lease=?", (current["lease"],))
+        else:
+            db.execute("UPDATE lead_job SET phase='pushed',message=NULL WHERE lease=?", (current["lease"],))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
+
+
+def reconcile_blocked_push(work, run, revision, sha256, commit, now=None):
+    """Main only: recover one historical read failure by confirming its exact fork ref."""
+    recovery = _prepare_fork_recovery(work, run, revision, sha256, commit, unsent=False, now=now)
+    return _apply_fork_recovery(recovery, _read_fork_recovery(recovery), now)
 
 
 def recover_unsent_push(work, run, revision, sha256, commit, now=None):
     """Main only: clear one exact fork reservation proven never to have started."""
-    import lifecycle_publish as publisher
-
-    work, run = _run_paths(work, run)
-    desk.require(type(revision) is int and revision > 0, "expected the exact positive publication revision")
-    desk.require(isinstance(sha256, str) and SOURCE_SHA.fullmatch(sha256), "expected the frozen candidate SHA-256")
-    desk.require(isinstance(commit, str) and BASE_SHA.fullmatch(commit), "expected the recorded publication commit")
-
-    def eligible(db, at):
-        row = (db.execute("SELECT j.source," + JOB_FIELDS + JOB_FROM
-                          + " WHERE j.run=? AND j.revision=? AND j.source_sha=? AND j.commit_sha=?"
-                            " AND j.phase='push_pending' AND j.pr IS NULL",
-                          (str(run), revision, sha256.lower(), commit)).fetchone() if _has_table(db) else None)
-        desk.require(row is not None, "expected the exact pending fork reservation")
-        authority = desk.require_unfenced_publication(work, row["gap"])
-        desk.require(_operational_lease(db, row, at, authority["retired"]) and row["reason"] is None,
-                     "expected a live publication job without a release decision")
-        if desk._latched_stop(db):
-            raise desk._UpstreamStopped(desk._STOPPED)
-        desk.require(not _pending_job_request(db, row), "reconcile the same-generation desk request first")
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_fork_not_sent_recovery'").fetchone():
-            desk.require(not db.execute("SELECT 1 FROM lead_fork_not_sent_recovery WHERE lease=? AND revision=?",
-                                        (row["lease"], revision)).fetchone(),
-                         "unsent fork recovery already used for this revision; keep the push fenced")
-        return row
-
-    desk._guard_stop(work)
-    with _reader(work) as db:
-        observed = eligible(db, _now(now))
-    _checked_publication_ready(observed, publisher)
-    trace = publisher.fork_not_sent_trace(work, observed)
-    desk.require(publisher.find_push(work, observed, commit) is False,
-                 "exact fork ref is present; reconcile the confirmed push instead")
-
-    desk._guard_stop(work)
-    with desk._local_writer(work) as db:
-        at = _now(now)
-        current = eligible(db, at)
-        desk.require(all(current[key] == observed[key] for key in
-                         ("lease", "gap", "receipt", "base", "source", "submitted_at", "ready",
-                          "cap_hash", "dispatched")),
-                     "exact pending generation changed during fork readback")
-        desk.require(publisher.fork_not_sent_trace(work, current, archive=True) == trace,
-                     "fork push trace changed during readback")
-        # A crash after the next reservation can leave the old trace on disk.
-        # Consume this recovery in the same transaction as the reset.
-        db.execute(FORK_NOT_SENT_SCHEMA)
-        db.execute("INSERT INTO lead_fork_not_sent_recovery VALUES(?,?,?)", (current["lease"], revision, at))
-        db.execute("UPDATE lead_job SET phase='ready',commit_sha=NULL,message=NULL WHERE lease=?", (current["lease"],))
-        return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (current["lease"],)).fetchone(), at)
+    recovery = _prepare_fork_recovery(work, run, revision, sha256, commit, unsent=True, now=now)
+    return _apply_fork_recovery(recovery, _read_fork_recovery(recovery), now)
 
 
 def jobs(work, now=None, *, include_publication_read_blocks=False):
@@ -756,7 +775,9 @@ def _current_job(db, work, job, now):
                      (job["lease"], job["phase"], job["revision"])).fetchone()
     if row is None or not _operational_lease(db, row, now, _authorization(work)):
         return None
-    if row["dispatched"] is None and any(row[key] != job[key] for key in ("run", "base", "source_sha", "receipt")):
+    if any(row[key] != job[key] for key in ("gap", "run", "base", "source_sha", "receipt")):
+        return None
+    if job["phase"] in PUBLICATION_PHASES and any(row[key] != job[key] for key in ("commit_sha", "pr")):
         return None
     return row
 

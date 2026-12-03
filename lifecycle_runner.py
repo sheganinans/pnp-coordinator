@@ -1,6 +1,7 @@
 """Run the trusted side of lead completion; no proof lead receives network credentials."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -21,6 +22,8 @@ import own_publication
 # More than one GitHub create timeout plus time to journal its result.
 CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
+READ_RETRY_INTERVAL = 15
+PUBLICATION_READ_SLOTS = 2
 TERMINAL_INTERVAL = 30
 CHECK_SLOTS = checker_admission.CHECKER_ONLY_SLOTS
 MAX_CHECK_SLOTS = 5
@@ -223,10 +226,12 @@ class Runner:
         current = db.execute(
             'SELECT l.expiry FROM lease l JOIN lead_job j ON j.lease=l.id '
             'WHERE l.id=? AND l.gap=? AND l.closed IS NULL AND l.expiry>? '
-            'AND j.revision=? AND j.phase=? AND NOT EXISTS '
+            'AND j.run=? AND j.revision=? AND j.source_sha=? AND j.base=? AND j.phase=? '
+            'AND j.commit_sha IS ? AND j.pr IS ? AND NOT EXISTS '
             '(SELECT 1 FROM release_queue WHERE lease=l.id) AND NOT EXISTS '
             '(SELECT 1 FROM request WHERE lease=l.id AND outcome IS NULL)',
-            (job['lease'], job['gap'], self.clock() + reserve, job['revision'], job['phase']),
+            (job['lease'], job['gap'], self.clock() + reserve, job['run'], job['revision'], job['source_sha'],
+             job['base'], job['phase'], job['commit_sha'], job['pr']),
         ).fetchone()
         if current is None or job['lease'] in a['retired']:
             return None
@@ -276,111 +281,192 @@ class Runner:
         if message != job['message'] and self.change(job, job['phase'], message=message):
             self._notice(job, 'reconcile', phase=job['phase'])
 
-    def _confirm(self, job, number, *, checked=False):
-        if not checked:
-            self.publish.confirm_pr(self.work, job, job['ready'], job['commit_sha'], number)
+    def _confirm(self, job, number):
         if lifecycle.submitted(self.work, job, number, now=self.clock()):
             print(f'lifecycle submitted {job["gap"]} PR #{number}; release queued', flush=True)
         else:
             print(f'lifecycle confirmed {job["gap"]} PR #{number}; release not queued (inspect lease)', flush=True)
 
-    def _push(self, job):
-        stage = self.stage(job)
-        self.publish.preflight(self.work, job, job['ready'], stage)
+    def _before_write(self, job, read):
+        # A fetch can discover STOP. Only the owner can observe/latch it, even
+        # when the read failed or the preflight found the path already accepted.
+        try:
+            value = yield job, read
+        except LOCAL_FAILURE:
+            desk._guard_stop(self.work)
+            raise
         desk._guard_stop(self.work)
+        return value
+
+    def _recheck_preflight(self, job, stage, pin):
+        try:
+            self.publish.recheck_preflight(self.work, job, job['ready'], stage, pin)
+        finally:
+            # Another fetch can discover STOP during the local compatibility
+            # check, including when the assigned path has just landed.
+            desk._guard_stop(self.work)
+
+    def _read_ready(self, job, stage):
+        pin = self.publish.preflight(self.work, job, job['ready'], stage)
         if upstream.terminal_step(job['gap']):
-            self.settle(job, STEP_TERMINAL)
-            return
+            return pin, True, None
         try:
             prior = own_publication.find_open(self.work, job['receipt'])
         except own_publication.Unverified as exc:
             raise publisher.PublishError('Earlier own publication unverified; no fork write attempted.') from exc
+        return pin, False, prior
+
+    def _record_fork_push(self, stage, job, trace):
+        try:
+            publisher.record_fork_push(self.work, stage, job, trace)
+        except (OSError, publisher.PublishError):
+            self._notice(job, 'fork-push-diagnostic-unavailable')
+
+    def _push(self, job):
+        stage = self.stage(job)
+        pin, terminal, prior = yield from self._before_write(job, partial(self._read_ready, job, stage))
+        if terminal:
+            self.settle(job, STEP_TERMINAL)
+            return
+        desk.require_unfenced_publication(self.work, job['gap'])
         if prior is not None:
-            desk._guard_stop(self.work)
-            desk.require_unfenced_publication(self.work, job['gap'])
             self.settle(job, f'Exact earlier own PR #{prior.pr} remains open at {prior.head}; no new fork write.')
             return
-        desk._guard_stop(self.work)
-        desk.require_unfenced_publication(self.work, job['gap'])
         commit = self.publish.make_commit(self.work, job, job['ready'], stage)
-        desk._guard_stop(self.work)
-        # Journal before a potentially ambiguous remote write. A restart only looks up the ref.
+        present = yield from self._before_write(job, partial(self.publish.find_push, self.work, job, commit))
+        if type(present) is not bool:
+            raise publisher.PublishError('fork readback did not establish exact ref status')
+        self._recheck_preflight(job, stage, pin)
+        # Only a successful read can reach reservation. Once reserved, only
+        # this owner turn may send; every restarted turn does readback only.
         with desk._journal(desk._desk_directory(self.work)) as db:
             if self._can_write_remote(db, job) is None or not self.change(job, 'push_pending', commit_sha=commit):
                 return
         pending = {**job, 'phase': 'push_pending', 'commit_sha': commit}
-        trace = publisher.ForkPushTrace()
+        if present:
+            trace = publisher.ForkPushTrace(stage='preflight_read', outcome='confirmed', preflight_ref='present')
+            self._record_fork_push(stage, pending, trace)
+            self.change(pending, 'pushed', message=None)
+            return
+        trace = publisher.ForkPushTrace(stage='pre_send_guard', preflight_ref='absent')
         try:
-            try:
-                desk._guard_stop(self.work)
-                self.publish.push(self.work, pending, commit, trace=trace)
-            finally:
-                try:
-                    publisher.record_fork_push(self.work, stage, pending, trace)
-                except (OSError, publisher.PublishError):
-                    self._notice(pending, 'fork-push-diagnostic-unavailable')
+            with desk._journal(desk._desk_directory(self.work)) as db:
+                if self._can_write_remote(db, pending) is None:
+                    self._mark_pending(pending, 'Publication guard changed after fork reservation; checking only the exact fork ref.')
+                    return
+            self.publish.send_push(self.work, pending, commit, trace=trace)
         except desk._UpstreamStopped:
             self._mark_pending(pending, 'Stopped after push reservation; checking only the exact fork ref.')
+            return
         except LOCAL_FAILURE:
-            self._mark_pending(pending, 'Push outcome uncertain; checking only the exact fork ref.')
-        else:
+            pass  # Only exact readback can discharge the reservation.
+        finally:
+            # Preserve write diagnostics before yielding; cancellation or
+            # restart can discard only the upcoming read, never replay a send.
+            self._record_fork_push(stage, pending, trace)
+        trace.stage = 'post_push_read'
+        trace.final_ref = 'unknown'
+        try:
+            present = yield pending, partial(self.publish.find_push, self.work, pending, commit, prefer_rest=True)
+        except LOCAL_FAILURE:
+            present = None
+        if present is not None:
+            trace.final_ref = 'present' if present else 'absent'
+        if present:
+            trace.outcome = 'confirmed'
+        self._record_fork_push(stage, pending, trace)
+        if present:
             self.change(pending, 'pushed', message=None)
+        else:
+            self._mark_pending(pending, 'Push outcome uncertain; checking only the exact fork ref.')
+            return RECOVERY_INTERVAL
+
+    def _read_pr(self, job):
+        commit = job['commit_sha']
+        number = job['pr'] or self.publish.find_pr(self.work, job, commit)
+        if number is not None:
+            self.publish.confirm_pr(self.work, job, job['ready'], commit, number)
+        return number
+
+    def _read_pr_wait(self, job):
+        pin = self.publish.preflight(self.work, job, job['ready'], self.stage(job))
+        existing = self._read_pr(job)
+        if existing is not None:
+            return pin, existing, False
+        if upstream.terminal_step(job['gap']):
+            return pin, None, True
+        if not self.publish.find_push(self.work, job, job['commit_sha'], prefer_rest=True):
+            raise ValueError('verified ref no longer present on the fork')
+        self.publish.confirm_actor()
+        return pin, None, False
 
     def _create(self, job, state):
         if self._parked(job) or job['gap'] in state.get('pending_on_active', ()):
             return
-        self.publish.preflight(self.work, job, job['ready'], self.stage(job))
-        commit = job['commit_sha']
-        existing = self.publish.find_pr(self.work, job, commit)
+        pin, existing, terminal = yield from self._before_write(job, partial(self._read_pr_wait, job))
         if existing is not None:
-            self.publish.confirm_pr(self.work, job, job['ready'], commit, existing)
             if self.change(job, 'pr_pending', pr=existing):
-                self._confirm({**job, 'phase': 'pr_pending'}, existing, checked=True)
+                self._confirm({**job, 'phase': 'pr_pending', 'pr': existing}, existing)
             return
-        if upstream.terminal_step(job['gap']):
+        if terminal:
             self._mark_pending(job, PARKED_PUBLICATION + STEP_TERMINAL)
             return
-        if not self.publish.find_push(self.work, job, commit):
-            raise ValueError('verified ref no longer present on the fork')
-        self.publish.confirm_actor()
+        self._recheck_preflight(job, self.stage(job), pin)
         if not self._final_beat(job):
-            return
-        pending = {**job, 'phase': 'pr_pending'}
+            return READ_RETRY_INTERVAL
+        pending = {**job, 'phase': 'pr_pending', 'message': None}
         try:
             desk._guard_stop(self.work)
             desk.require_unfenced_publication(self.work, job['gap'])
             number = self.publish.create_pr(self.work, pending, pending['commit_sha'])
             if self.change(pending, 'pr_pending', pr=number):
-                self._confirm(pending, number)
+                pending = {**pending, 'pr': number}
+                confirmed = yield pending, partial(self._read_pr, pending)
+                self._confirm(pending, confirmed)
         except desk._UpstreamStopped:
             self._mark_pending(pending, 'Stopped after PR reservation; checking only the exact upstream head.')
+            return RECOVERY_INTERVAL
         except LOCAL_FAILURE:
             self._mark_pending(pending, 'PR operation not verified; finding its exact head without another POST.')
+            return RECOVERY_INTERVAL
+
+    def _prepare_fork_recovery(self, job, *, unsent):
+        return lifecycle._prepare_fork_recovery(self.work, Path(job['run']), job['revision'],
+                                                job['source_sha'], job['commit_sha'], unsent=unsent, now=self.clock())
 
     def _reconcile_push(self, job):
         commit = job['commit_sha']
-        if self.publish.find_push(self.work, job, commit):
+        try:
+            recovery = self._prepare_fork_recovery(job, unsent=True)
+        except (desk.DeskError, publisher.PublishError):
+            recovery = None
+        if recovery is None:
+            present = yield job, partial(self.publish.find_push, self.work, job, commit, prefer_rest=True)
+        else:
+            result = yield job, partial(lifecycle._read_fork_recovery, recovery)
+            present = lifecycle._fork_readback_present(recovery, result)
+        if present:
             self.change(job, 'pushed', message=None)
             return
-        # Absence alone is never authority to retry. The same guarded path as
-        # Main's command checks the trace, confirms absence, and consumes its
-        # one-use reset. Any subsequent write gets a normal publication turn.
-        when = {} if self.clock is time.time else {'now': self.clock()}
-        try:
-            lifecycle.recover_unsent_push(self.work, Path(job['run']), job['revision'],
-                                          job['source_sha'], commit, **when)
-        except desk._UpstreamStopped:
-            raise
-        except (desk.DeskError, publisher.PublishError):
-            self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
-        else:
-            self._notice(job, 'candidate-ready', recovery='unsent-fork', commit_sha=commit, fork_readback='absent')
+        # Absence is never authority to retry without the exact durable,
+        # one-use not-sent trace and a guarded owner-side compare-and-swap.
+        if recovery is not None:
+            try:
+                lifecycle._apply_fork_recovery(recovery, result, now=self.clock())
+            except desk._UpstreamStopped:
+                raise
+            except (desk.DeskError, publisher.PublishError):
+                pass
+            else:
+                self._notice(job, 'candidate-ready', recovery='unsent-fork', commit_sha=commit, fork_readback='absent')
+                return
+        self._mark_pending(job, 'No exact fork ref found. No automatic retry; Main must reconcile.')
 
-    def advance(self, job):
-        state = desk.status(self.work, self.clock())
+    def _advance(self, job, state):
+        """Owner-only writes, yielding one bounded read and its exact snapshot at a time."""
+        phase = job['phase']
         if state['authority'] != 'authorized':
             return
-        phase = job['phase']
         if phase not in (*UNCERTAIN, 'blocked') and not state['intake_armed']:
             if state['upstream_stop']:
                 desk._observe_stop(self.work)
@@ -389,15 +475,15 @@ class Runner:
             if phase not in UNCERTAIN:
                 desk._guard_stop(self.work)
             if phase == 'ready':
-                self._push(job)
-            elif phase == 'pushed':
+                return (yield from self._push(job))
+            if phase == 'pushed':
                 self.change(job, 'pr_wait')
             elif phase == 'pr_wait':
-                self._create(job, state)
+                return (yield from self._create(job, state))
             elif phase == 'push_pending':
-                self._reconcile_push(job)
+                yield from self._reconcile_push(job)
             elif phase == 'pr_pending':
-                number = job['pr'] or self.publish.find_pr(self.work, job, job['commit_sha'])
+                number = yield job, partial(self._read_pr, job)
                 if number is not None:
                     self._confirm(job, number)
                 else:
@@ -405,9 +491,9 @@ class Runner:
             elif phase == 'blocked':
                 # A guarded readback may journal 'pushed' while disarmed;
                 # it cannot reserve or perform the next write.
-                when = {} if self.clock is time.time else {'now': self.clock()}
-                lifecycle.reconcile_blocked_push(self.work, Path(job['run']), job['revision'],
-                                                 job['source_sha'], job['commit_sha'], **when)
+                recovery = self._prepare_fork_recovery(job, unsent=False)
+                result = yield job, partial(lifecycle._read_fork_recovery, recovery)
+                lifecycle._apply_fork_recovery(recovery, result, now=self.clock())
                 self._notice(job, 'fork-confirmed')
         except desk._UpstreamStopped:
             return
@@ -420,9 +506,8 @@ class Runner:
             if phase in UNCERTAIN:
                 self._mark_pending(job, 'Could not confirm exact remote state; Main must reconcile.')
             elif phase in ('ready', 'pr_wait') and isinstance(exc, publisher.ReadUnavailable):
-                # Post-reservation failures are handled inside _push and _create.
                 self._mark_pending(job, str(exc))
-                return True  # Defer this exact read without holding the publication slot.
+                return READ_RETRY_INTERVAL
             elif phase != 'blocked':
                 cause = str(exc) if isinstance(exc, publisher.PublishError) else 'Publication infrastructure or local state failed.'
                 self.change(job, 'blocked', message=cause)
@@ -453,6 +538,26 @@ class Runner:
     @classmethod
     def _publication_key(cls, job):
         return cls._journal_key(job), job['phase']
+
+    def _publication_step(self, pool, job, steps, recovery, future=None):
+        try:
+            if future is None:
+                snapshot, read = next(steps)
+            else:
+                try:
+                    result = future.result()
+                except LOCAL_FAILURE as exc:
+                    snapshot, read = steps.throw(exc)
+                else:
+                    snapshot, read = steps.send(result)
+        except StopIteration as done:
+            delay = done.value
+            if job['phase'] in (*UNCERTAIN, 'blocked'):
+                delay = max(delay or 0, RECOVERY_INTERVAL)
+            if delay:
+                recovery[self._publication_key(job)] = self.clock() + delay
+            return None
+        return snapshot, steps, pool.submit(read)
 
     def _terminal_notice(self, job, *, checker_reaped=False):
         self._notice(job, 'terminal', release='queued', evidence='desk/step HTTP 200 exact gap not_open',
@@ -529,12 +634,13 @@ class Runner:
                 workers = (checker_admission.CHECKER_ONLY_SLOTS if admission.checker_only
                            else checker_admission.MAX_SLOTS)
                 admission.unresolved_prior_custody = unresolved
-            with ThreadPoolExecutor(workers + 2) as pool:
+            with ThreadPoolExecutor(workers + PUBLICATION_READ_SLOTS + 1) as pool:
                 checking = {}
                 reservations = {}
                 last_resources = None
                 reaped = {}
-                publication = None
+                publication_reads = {}
+                read_not_before = 0
                 ended = set()
                 recovery = {}
                 publication_turns = {}
@@ -559,11 +665,6 @@ class Runner:
                                 reaped[lease] = identity
                             del checking[lease]
                             reservations.pop(lease, None)
-                    if publication is not None and publication[1].done():
-                        key, future = publication
-                        if future.result():
-                            recovery[key] = self.clock() + RECOVERY_INTERVAL
-                        publication = None
                     ended = self._cancel_ended_checks(ended, checking, reaped, self.clock())
                     # Consume each positive reply before the next lookup. No desk
                     # transport, checker or publication slot is used for these GETs.
@@ -613,6 +714,35 @@ class Runner:
                     if stopped and stopped != previous_stop:
                         desk._observe_stop(self.work)
                     previous_stop = stopped
+                    # The owner, not the worker holding this disconnected job
+                    # snapshot, decides whether the exact observation still
+                    # belongs to a live generation and may advance it.
+                    current = {job['lease']: job for job in jobs}
+                    completed = []
+                    for lease, (snapshot, steps, future) in publication_reads.items():
+                        if future.done():
+                            error = future.exception()
+                            throttled = isinstance(error, publisher.ReadUnavailable) and error.retry_after is not None
+                            if throttled:
+                                read_not_before = max(read_not_before,
+                                                      now + max(READ_RETRY_INTERVAL, error.retry_after))
+                            completed.append((lease, snapshot, steps, future, throttled))
+                    for lease, snapshot, steps, future, throttled in completed:
+                        phase = snapshot['phase']
+                        if (current.get(lease) != snapshot or state.get('authority') != 'authorized'
+                                or (phase not in (*UNCERTAIN, 'blocked') and
+                                    (not state['intake_armed'] or snapshot['gap'] in pending))):
+                            del publication_reads[lease]
+                            steps.close()
+                        elif throttled or now >= read_not_before:
+                            resumed = self._publication_step(pool, snapshot, steps, recovery, future)
+                            if resumed is None:
+                                del publication_reads[lease]
+                                # This tick's job snapshot predates the owner
+                                # turn. Never relaunch from it.
+                                del current[lease]
+                            else:
+                                publication_reads[lease] = resumed
                     if admission is not None and admission.refresh():
                         self._resource_notice('checker-resource maintenance fault',
                                               {'reason': 'invalid config; retaining last valid policy if present'})
@@ -655,12 +785,14 @@ class Runner:
                                 reservations[job['lease']] = resources
                             checking[job['lease']] = (self._check_identity(job), control,
                                                       pool.submit(self.verify, job, control))
-                    if publication is None:
+                    if (len(publication_reads) < PUBLICATION_READ_SLOTS and now >= read_not_before
+                            and state.get('authority') == 'authorized'):
                         candidates = [
-                            job for job in jobs
-                            if recovery.get(self._publication_key(job), 0) <= now
+                            job for lease, job in current.items()
+                            if lease not in publication_reads and recovery.get(self._publication_key(job), 0) <= now
                             and (job['phase'] in UNCERTAIN
                                  or (not stopped and job['phase'] in ('ready', 'pushed', 'pr_wait', 'blocked')
+                                     and (state['intake_armed'] or job['phase'] == 'blocked')
                                      and job['gap'] not in pending and job['lease'] not in checking
                                      and not self._parked(job)))
                         ]
@@ -672,10 +804,9 @@ class Runner:
                                       publication_turns.get(self._check_identity(item), -1))
                             publication_sequence += 1
                             publication_turns[self._check_identity(job)] = publication_sequence
-                            key = self._publication_key(job)
-                            if job['phase'] in (*UNCERTAIN, 'blocked'):
-                                recovery[key] = now + RECOVERY_INTERVAL
-                            publication = key, pool.submit(self.advance, job)
+                            started = self._publication_step(pool, job, self._advance(job, state), recovery)
+                            if started is not None:
+                                publication_reads[job['lease']] = started
                     if admission is not None:
                         resources = admission.state(reservations.values())
                         if resources != last_resources:

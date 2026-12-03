@@ -152,9 +152,9 @@ class OwnPublicationTests(unittest.TestCase):
                 api, _ = github(unavailable=unavailable)
                 with (patch.dict(os.environ, {guard.INDEX_ENV: native_index(fixture.work / 'native.json')}),
                       patch.object(guard, 'find_open', functools.partial(guard.find_open, api=api))):
-                    runner.advance(fixture.job())
+                    fixture.advance(runner)
                 calls.make_commit.assert_not_called()
-                calls.push.assert_not_called()
+                calls.send_push.assert_not_called()
                 row = fixture.query('SELECT phase,commit_sha,pr,source FROM lead_job WHERE lease=?', lease)[0]
                 self.assertEqual(tuple(row), ('blocked' if unavailable else 'release', None, None, SOURCE))
                 queue = fixture.query('SELECT reason FROM release_queue WHERE lease=?', lease)

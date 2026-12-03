@@ -1,6 +1,7 @@
 """Privileged publication adapter: no desk calls; only the runner owns action ordering."""
 from dataclasses import asdict, dataclass
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 import json
@@ -117,6 +118,10 @@ class ForkPushTrace:
 
 class ReadUnavailable(PublishError):
     """An exact read command failed; remote state was not established."""
+
+    def __init__(self, message, *, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 FORK_READBACK_UNAVAILABLE = 'could not reconcile the exact fork ref'
@@ -760,6 +765,12 @@ def verify(work, job, stage, check_control=None):
             preparation.close()
 
 
+def _preflight_env():
+    env = _git_env()
+    env['PATH'] = f'{_tool("bash").parent}:{env["PATH"]}'
+    return env
+
+
 def preflight(work, job, ready, stage):
     """Check current accepted main with the trusted race.py compatibility rules."""
     work = Path(work)
@@ -767,18 +778,20 @@ def preflight(work, job, ready, stage):
     _ready(job, ready)
     _, attempt = _verified(stage, ready)
     base = _base(work)
-    env = _git_env()
-    env['PATH'] = f'{_tool("bash").parent}:{env["PATH"]}'
+    env = _preflight_env()
     _require(_git(base, 'remote', 'get-url', 'upstream').strip() == UPSTREAM.encode(),
              'trusted proof checkout upstream is not the fixed public repository')
     label = 'upstream preflight fetch'
     result = _exec([_tool('bash'), work.parent / 'proof.sh', 'fetch'], label, env,
                    deadline=GIT_FETCH, cwd=work.parent)
-    desk._guard_stop(work)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
-    out = _ok(result, label, error=ReadUnavailable)
-    current = _digest(out)
+    current = _digest(_ok(result, label, error=ReadUnavailable))
+    _check_preflight_at(work, job, ready, stage, attempt, current, env)
+    return current
+
+
+def _check_preflight_at(work, job, ready, stage, attempt, current, env):
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
     # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
@@ -796,6 +809,17 @@ def preflight(work, job, ready, stage):
         raise Settled(f'assigned path already exists on accepted main at {current}')
     _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
+
+
+def recheck_preflight(work, job, ready, stage, pin):
+    """Apply trusted compatibility to an accepted advance without fetching again."""
+    current = _digest(_git(_base(work), 'rev-parse', '--verify', UPSTREAM_REF))
+    if current == pin:
+        return
+    stage = _stage(work, stage)
+    _ready(job, ready)
+    _, attempt = _verified(stage, ready)
+    _check_preflight_at(work, job, ready, stage, attempt, current, _preflight_env())
 
 
 def _verified(stage, ready):
@@ -876,26 +900,39 @@ def _ssh_git(work, *args, deadline, fork_trace=None):
 
 
 
-def find_push(work, job, commit):
-    """True only for the exact fork ref; False only for definite ref absence."""
+def _rest_fork_ref(job, commit, ref):
+    observed = _gh_request('GET', f'repos/{FORK}/git/ref/heads/{_branch(job)}')
+    _require(isinstance(observed, dict) and observed.get('ref') == ref,
+             'fork REST readback did not identify the exact ref')
+    obj = observed.get('object')
+    _require(isinstance(obj, dict) and obj.get('type') == 'commit' and obj.get('sha') == commit,
+             'fork ref differs from the checked commit; refusing to overwrite')
+
+
+def find_push(work, job, commit, *, prefer_rest=False):
+    """True only for the exact fork ref; False only for definite SSH ref absence."""
     _assert_commit(work, job, commit)
     ref = f'refs/heads/{_branch(job)}'
+    if prefer_rest:
+        try:
+            _rest_fork_ref(job, commit, ref)
+        except ReadUnavailable as exc:
+            if exc.retry_after is not None:
+                raise
+        else:
+            return True
     code, output, _ = _ssh_git(work, 'ls-remote', '--exit-code', '--refs', FORK_SSH, ref, deadline=GH_TIMEOUT)
     if code == 2 and not output:
         return False
     if code != 0:
-        # Git transport can stall while REST remains healthy. Only a positive,
-        # exact commit observation can discharge uncertainty through this route;
-        # a REST 404 or failure never establishes that a push was not sent.
+        # Only positive exact REST evidence can settle a fork write. Neither a
+        # REST 404 nor a transport failure is authority to retry.
+        if prefer_rest:
+            raise ReadUnavailable(FORK_READBACK_UNAVAILABLE)
         try:
-            observed = _gh_request('GET', f'repos/{FORK}/git/ref/heads/{_branch(job)}')
-        except ReadUnavailable:
-            raise ReadUnavailable(FORK_READBACK_UNAVAILABLE) from None
-        _require(isinstance(observed, dict) and observed.get('ref') == ref,
-                 'fork REST readback did not identify the exact ref')
-        obj = observed.get('object')
-        _require(isinstance(obj, dict) and obj.get('type') == 'commit' and obj.get('sha') == commit,
-                 'fork ref differs from the checked commit; refusing to overwrite')
+            _rest_fork_ref(job, commit, ref)
+        except ReadUnavailable as exc:
+            raise ReadUnavailable(FORK_READBACK_UNAVAILABLE, retry_after=exc.retry_after) from None
         return True
     _require(output.splitlines() == [f'{commit}\t{ref}'.encode()], 'fork ref differs from the checked commit; refusing to overwrite')
     return True
@@ -910,45 +947,19 @@ def _exact_remote_rejection(output, commit, ref):
             statuses[0][2].startswith(b'[remote rejected] (') and statuses[0][2].endswith(b')'))
 
 
-def _final_fork_read(work, job, commit, trace):
-    trace.stage = 'post_push_read'
-    trace.final_ref = 'unknown'
-    present = find_push(work, job, commit)
-    trace.final_ref = 'present' if present else 'absent'
-    if present:
-        trace.outcome = 'confirmed'
-    return present
-
-
-def push(work, job, commit, *, trace=None):
-    """Make one non-force attempt and require the exact remote ref before returning."""
-    if trace is None:
-        trace = ForkPushTrace()
-    trace.stage = 'preflight_read'
-    trace.preflight_ref = 'unknown'
-    present = find_push(work, job, commit)
-    trace.preflight_ref = 'present' if present else 'absent'
-    if present:
-        trace.outcome = 'confirmed'
-        return
-    # A fresh STOP or publication fence observed after readback prevents this command from starting.
+def send_push(work, job, commit, *, trace):
+    """Send one non-force write after the owner reserved it and established SSH absence."""
     trace.stage = 'pre_send_guard'
     desk._guard_stop(work)
     ref = f'refs/heads/{_branch(job)}'
     desk.require_unfenced_publication(work, job['gap'])
     trace.stage = 'push'
     trace.outcome = 'ambiguous'
-    try:
-        result = _ssh_git(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify',
-                          '--no-follow-tags', FORK_SSH, f'{commit}:{ref}', deadline=GIT_FETCH, fork_trace=trace)
-        if trace.command == 'exited' and result[0] == 1 and _exact_remote_rejection(result[1], commit, ref):
-            trace.outcome = 'remote_rejected'
-        _ok(result, 'fixed fork push')
-    except PublishError:
-        if _final_fork_read(work, job, commit, trace):
-            return
-        raise PublishError('push not confirmed; exact fork ref is absent, no retry attempted') from None
-    _require(_final_fork_read(work, job, commit, trace), 'push not confirmed at the exact fork ref')
+    result = _ssh_git(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify',
+                      '--no-follow-tags', FORK_SSH, f'{commit}:{ref}', deadline=GIT_FETCH, fork_trace=trace)
+    if trace.command == 'exited' and result[0] == 1 and _exact_remote_rejection(result[1], commit, ref):
+        trace.outcome = 'remote_rejected'
+    _ok(result, 'fixed fork push')
 
 
 def record_fork_push(work, stage, job, trace):
@@ -998,14 +1009,47 @@ def fork_not_sent_trace(work, job, *, archive=False):
     return raw
 
 
+def _gh_read_body(result, label):
+    _, output, _ = result
+    parts = re.split(rb'\r?\n\r?\n', output, maxsplit=1)
+    lines = parts[0].splitlines() if len(parts) == 2 and parts[0].startswith(b'HTTP/') else ()
+    status = lines[0].split() if lines else ()
+    if len(status) >= 2 and status[1] in (b'403', b'429'):
+        fields = {}
+        for line in lines[1:]:
+            name, colon, value = line.partition(b':')
+            if colon:
+                fields[name.lower()] = value.strip()
+        retry = fields.get(b'retry-after', b'')
+        reset = fields.get(b'x-ratelimit-reset', b'')
+        delay = 60
+        if retry.isdigit():
+            delay = float(retry)
+        elif retry:
+            try:
+                stamp = parsedate_to_datetime(retry.decode('ascii'))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=dt.timezone.utc)
+                delay = stamp.timestamp() - time.time()
+            except (OSError, OverflowError, ValueError):
+                pass
+        if fields.get(b'x-ratelimit-remaining') == b'0' and reset.isdigit():
+            delay = max(delay, float(reset) - time.time())
+        raise ReadUnavailable(f'{label}: rate limited', retry_after=max(0, delay))
+    _ok(result, label, error=ReadUnavailable)
+    _require(len(status) >= 2 and status[1] == b'200', f'{label}: missing successful response status')
+    return parts[1]
+
+
 def _gh_request(method, route, *fields):
     label = f'GitHub {method}'
     argv = [_tool('gh'), 'api', '--hostname', 'github.com', '--method', method, route]
+    if method == 'GET':
+        argv.append('--include')
     for key, value in fields:
         argv += ['-f', f'{key}={value}']
     result = _exec(argv, label, _network_env(github=True), deadline=GH_TIMEOUT, cwd=ROOT)
-    error = ReadUnavailable if method == 'GET' else PublishError
-    return _json(_ok(result, label, error=error), label)
+    return _json(_gh_read_body(result, label) if method == 'GET' else _ok(result, label), label)
 
 
 def _gh(method, route, *fields):

@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext, redirect_stdout
+from functools import partial
 from io import StringIO
 import json
 import os
@@ -213,7 +214,8 @@ class CheckerAdmissionTests(unittest.TestCase):
 
         def submit(fn, *args):
             result = Future()
-            pool.submissions.append((fn.__name__, args, result))
+            name = fn.func.__name__ if isinstance(fn, partial) else fn.__name__
+            pool.submissions.append((name, args, result))
             return result
 
         pool.submit.side_effect = submit
@@ -221,7 +223,8 @@ class CheckerAdmissionTests(unittest.TestCase):
         enter(patch.object(lifecycle_runner, 'ThreadPoolExecutor', return_value=nullcontext(pool)))
         enter(patch.object(lifecycle_runner, 'time', Mock(sleep=tick)))
         enter(patch.object(lifecycle_runner.desk, '_desk_lock', side_effect=lambda *_: nullcontext()))
-        enter(patch.object(lifecycle_runner.desk, 'status', return_value={}))
+        enter(patch.object(lifecycle_runner.desk, 'status', return_value=dict(
+            authority='authorized', intake_armed=True, upstream_stop=None)))
         lifecycle = lifecycle_runner.lifecycle
         enter(patch.object(lifecycle, 'jobs', side_effect=lambda *_, **__: list(jobs)))
         enter(patch.object(lifecycle, 'ended_dispatches', return_value=[]))
@@ -248,10 +251,10 @@ class CheckerAdmissionTests(unittest.TestCase):
             nonlocal steps
             steps += 1
             checks = [(*args, future) for name, args, future in pool.submissions if name == 'verify']
-            publishes = [future for name, _, future in pool.submissions if name == 'advance']
+            publishes = [future for name, _, future in pool.submissions if name == '_read_ready']
             if steps == 1:
                 self.assertFalse(checks)
-                self.assertEqual([name for name, _, _ in pool.submissions], ['terminal_step', 'advance'])
+                self.assertEqual([name for name, _, _ in pool.submissions], ['terminal_step', '_read_ready'])
                 self.replace()
             elif steps == 2:
                 self.assertEqual([control.resources for _, control, _ in checks], [old] * 8)
@@ -306,4 +309,4 @@ class CheckerAdmissionTests(unittest.TestCase):
         pool = self.worker_pool(jobs, Mock(side_effect=InterruptedError))
         with redirect_stdout(StringIO()), self.assertRaises(InterruptedError):
             lifecycle_runner.Runner(self.root).run()
-        self.assertEqual([name for name, _, _ in pool.submissions], ['advance'])
+        self.assertEqual([name for name, _, _ in pool.submissions], ['_read_ready'])
