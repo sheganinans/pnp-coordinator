@@ -34,7 +34,8 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_gate_passes_cwd_environment_arguments_and_lock(self):
         address = 'pnp-diagnostic-test-' + uuid.uuid4().hex
-        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as lock, socket.socket(socket.AF_UNIX) as listener:
+        with (tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as lock,
+              tempfile.TemporaryFile() as stderr, socket.socket(socket.AF_UNIX) as listener):
             listener.bind('\0' + address)
             listener.listen()
             listener.settimeout(5)
@@ -47,23 +48,31 @@ class DiagnosticTests(unittest.TestCase):
                 'assert any(os.stat("/proc/self/fd/" + fd).st_ino == int(os.environ["TEST_INODE"]) '
                 '           for fd in os.listdir("/proc/self/fd") if fd not in ("0", "1", "2") '
                 '           and os.path.exists("/proc/self/fd/" + fd)); '
+                'print("diagnostic stderr intact", file=sys.stderr); '
                 'sys.exit(37)'
             )
             env = {'TEST_CWD': cwd, 'TEST_INODE': str(os.fstat(lock.fileno()).st_ino)}
             request = json.dumps([cwd, env, [sys.executable, '-c', code, 'literal $ % argument']]).encode() + b'\n'
             done = threading.Event()
 
+            invocation = 'b' * 32
+
             def send_request():
                 with listener.accept()[0] as control:
-                    control.sendmsg([b'B'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [lock.fileno()]))])
+                    with control.makefile('rb') as hello:
+                        self.assertEqual(hello.readline(), invocation.encode() + b'\n')
+                    descriptors = array.array('i', [lock.fileno(), stderr.fileno()])
+                    control.sendmsg([b'B'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, descriptors)])
                     control.sendall(request)
                     done.wait(5)
 
             sender = threading.Thread(target=send_request)
             sender.start()
             try:
-                with patch.object(diagnostic, '_require_caps'):
+                with patch.object(diagnostic, '_require_caps'), patch.dict(os.environ, INVOCATION_ID=invocation):
                     self.assertEqual(diagnostic._gate('unit', address, os.getpid()), 37)
+                stderr.seek(0)
+                self.assertEqual(stderr.read(), b'diagnostic stderr intact\n')
             finally:
                 done.set()
                 sender.join()
