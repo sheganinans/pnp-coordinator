@@ -658,9 +658,13 @@ def _git_layout(work, base, tree):
     _require(observed == config or sparse, 'staged Git configuration is not exact')
     if sparse:
         settings = _git(base, 'config', '--file', dotgit / 'config.worktree', '--no-includes', '--null', '--list')[0]
+        prefix = lifecycle_publish.SPARSE_OUTSIDE
+        patterns, _ = _plain(dotgit / 'info/sparse-checkout', limit=len(prefix) + 64 * 1024)
+        paths = patterns[len(prefix):].split(b'\n')
         _require(settings == b'core.sparsecheckout\ntrue\0core.sparsecheckoutcone\nfalse\0'
-                 and _plain(dotgit / 'info/sparse-checkout', limit=4096)[0] ==
-                 b'/*\n!/lean/PEqualNP/Outside/*\n', 'staged sparse checkout configuration is not exact')
+                 and patterns.startswith(prefix) and paths.pop() == b''
+                 and all(lifecycle_publish.OUTSIDE_PATTERN.fullmatch(path) for path in paths)
+                 and paths == sorted(set(paths)), 'staged sparse checkout configuration is not exact')
     else:
         _require(not any((dotgit / name).exists() for name in ('info/sparse-checkout', 'config.worktree')),
                  'unqualified sparse checkout metadata')

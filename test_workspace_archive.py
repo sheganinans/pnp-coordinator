@@ -16,6 +16,7 @@ from unittest.mock import patch
 import checker_unit
 import desk
 import lifecycle
+import lifecycle_publish
 import workspace_archive as archive
 
 scan_references = archive._references
@@ -36,6 +37,9 @@ class WorkspaceArchive(unittest.TestCase):
         (self.base / '.gitignore').write_text('/lean/.lake/\n')
         (self.base / 'lean').mkdir()
         (self.base / 'lean/Fixture.lean').write_text('-- base\n')
+        donor = self.base / 'lean/PEqualNP/Outside/Imported.lean'
+        donor.parent.mkdir(parents=True)
+        donor.write_text('-- pinned import\n')
         self.git(self.base, 'add', '.')
         self.commit(self.base, 'accepted')
         self.pin = self.git(self.base, 'rev-parse', 'HEAD')
@@ -58,7 +62,7 @@ class WorkspaceArchive(unittest.TestCase):
                       'verifier': self.pin, 'path': self.path, 'statement_sha256': 'a' * 64, 'validation': 'pinned-build',
                       'git_blob': hashlib.sha1(b'blob %d\0' % len(self.source) + self.source).hexdigest()}
         candidate = self.base / self.path
-        candidate.parent.mkdir(parents=True)
+        candidate.parent.mkdir(parents=True, exist_ok=True)
         candidate.write_bytes(self.source)
         self.git(self.base, 'add', self.path)
         self.commit(self.base, 'publication')
@@ -194,6 +198,21 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertTrue(completed)
         self.assertIn('run/work.md', self.published[1])
         self.assertNotIn('attempt/check-unit.json', self.published[1])
+
+    def test_sparse_import_projection_reclaims_only_literal_pinned_paths(self):
+        scope, _ = self.attempt_fixture()
+        config = scope.tree / '.git/info/sparse-checkout'
+        prefix = lifecycle_publish.SPARSE_OUTSIDE
+        imported = b'/lean/PEqualNP/Outside/Imported.lean\n'
+        self.save_old(config, prefix + b'/lean/PEqualNP/Outside/L_*.lean\n')
+        self.assertFalse(self.sweep(scope))
+        self.assertTrue(scope.tree.is_dir())
+        subprocess.run(['git', '-C', scope.tree, 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                       input=prefix + imported, check=True, capture_output=True)
+        os.utime(scope.tree, (self.old, self.old))
+        self.assertTrue((scope.tree / 'lean/PEqualNP/Outside/Imported.lean').is_file())
+        self.assertTrue(self.sweep(scope))
+        self.assertFalse(scope.tree.exists())
 
     def test_closed_attempt_restores_every_member_then_removes_only_tree(self):
         scope, _ = self.attempt_fixture()
