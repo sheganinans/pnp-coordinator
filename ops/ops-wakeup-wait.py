@@ -126,7 +126,9 @@ def intake_event(status, service, now, rollout):
         return None
     if service['started'] is None:
         return {**event, 'kind': 'desk-service-missing'}
-    if (not event['available_slots'] or pending or intake['blocker'] is not None
+    if event['available_slots'] and intake['blocker'] == 'pending_request':
+        return {**event, 'kind': 'intake-recovery-blocked'}
+    if (not event['available_slots'] or intake['blocker'] is not None
             or any(at is not None and now < at for at in (intake['reconsider_at'], status['not_before']))
             or (age is not None and age < INTAKE_STALL)):
         return None
@@ -149,7 +151,7 @@ def observe_intake(state, event, now):
         return None, state.pop('intake_ack', None) is not None
     kind = event['kind']
     episode = [kind, event.get('rollout'), event.get('drained_at')]
-    if kind == 'eligible-intake-stalled':
+    if kind in ('eligible-intake-stalled', 'intake-recovery-blocked'):
         episode += [event['service']['MainPID'], event['service']['started'], event['last_next_at']]
     ack = state.get('intake_ack')
     changed = ack is not None and ack != episode
@@ -163,7 +165,7 @@ def observe_intake(state, event, now):
         sample = {'episode': episode, 'since': now}
     sample['at'] = now
     state['intake_sample'] = sample
-    if kind in ('eligible-intake-stalled', 'desk-service-missing') and now - sample['since'] < INTAKE_STALL:
+    if kind in ('eligible-intake-stalled', 'desk-service-missing', 'intake-recovery-blocked') and now - sample['since'] < INTAKE_STALL:
         return None, changed
     return {**event, 'episode': episode, 'observed_since': sample['since']}, changed
 

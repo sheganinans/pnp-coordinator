@@ -83,7 +83,6 @@ class IntakeWake(unittest.TestCase):
             'backoff': {'intake': {'blocker': 'retry_floor', 'reconsider_at': 1200}},
             'STOP': {'upstream_stop': 'stop'},
             'disarmed': {'intake_armed': False},
-            'unknown take with capacity left': {'capacity': {'effective': 3}, 'pending': [{'action': 'next'}]},
             'capacity occupied': {'capacity': {'effective': 1}},
             'renewal due': {'intake': {'blocker': 'renewal_due', 'reconsider_at': None}},
         }

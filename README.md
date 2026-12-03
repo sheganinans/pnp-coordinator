@@ -513,6 +513,8 @@ The desk's authoritative allowance is the top-level nonnegative integer `capacit
 
 With a free slot, the owner-selected local intake timer is 5 seconds from receipt of the last `next` response, ordinary or hard: at most three serialized takes per 15 seconds before request latency or higher-priority servicing. A JSON `retry_after_s` equal to the number `600` retains its separate 60-second timer; other advisory empty-response intervals and `Retry-After` do not set this local timer. Definitive HTTP 429 replies with numeric `retry_after_s` impose shared address-wide transport backpressure on all requests. Renewals and eligible releases retain priority; capacity, STOP and uncertain-effect fences remain unchanged.
 
+The Ops wakeup observer pages after 90 seconds of continuously blocked recovery with available capacity, separately from eligible intake making no progress. Isolated unknown takes still consume capacity but do not hide an otherwise eligible stall. These alerts never clear evidence, replay requests, restart services or override STOP, explicit pauses or upstream backpressure.
+
 ## One assignment, end to end
 
 1. **Intake and renewal.** Only Main and its authorized services operate the desk. When authorized, [reconcile grants, alerts and jobs](#resume-after-compaction), then run the one [supervised scheduler](#launching-the-scheduler). A fresh ledger is disarmed; restarting preserves the saved gate. `python3 desk.py arm` enables scheduled `next` subject to the [effective admission limit](#intake-cadence). For desk calls, `disarm` pauses only scheduled `next`; it cannot undo a sent request, and releases and beats still run. At capacity, neither kind of `next` is sent.
