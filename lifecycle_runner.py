@@ -53,9 +53,12 @@ class Runner:
 
     def change(self, job, phase, **fields):
         changed = lifecycle.transition(self.work, job, phase, now=self.clock(), **fields)
-        if changed and phase != job['phase'] and phase in ('blocked', 'repair', 'ready', 'push_pending'):
-            signal = {'blocked': 'blocked', 'repair': 'repair', 'ready': 'candidate-ready',
-                      'push_pending': 'converting'}[phase]
+        if changed and phase != job['phase'] and phase in (
+                'checking', 'blocked', 'repair', 'ready', 'push_pending', 'pushed', 'pr_wait', 'pr_pending'):
+            signal = {'checking': 'checker-started', 'blocked': 'blocked', 'repair': 'repair',
+                      'ready': 'candidate-ready', 'push_pending': 'converting',
+                      'pushed': 'fork-confirmed', 'pr_wait': 'publication-wait',
+                      'pr_pending': 'pr-reserved'}[phase]
             self._notice(job, signal)
         return changed
 

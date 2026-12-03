@@ -8,6 +8,7 @@ lifecycle repair L-[a-z0-9]+(-[a-z0-9]+)+
 lifecycle stopped:
 lifecycle terminal L-[a-z0-9]+(-[a-z0-9]+)+
 lifecycle grant-ended L-[a-z0-9]+(-[a-z0-9]+)+
+lifecycle (checker-started|candidate-ready|converting|fork-confirmed|publication-wait|pr-reserved|submitted|confirmed|settled) L-[a-z0-9]+(-[a-z0-9]+)+
 (^|: )prune fault:
 alert
 failed
