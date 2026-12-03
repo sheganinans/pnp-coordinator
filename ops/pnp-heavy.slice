@@ -1,0 +1,7 @@
+[Unit]
+Description=PNP bounded heavy proof work
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=100G
+MemorySwapMax=9G

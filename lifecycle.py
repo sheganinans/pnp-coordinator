@@ -24,6 +24,7 @@ OPERATIONAL = ("queued", "checking", CHECK_CANCELLING, *PUBLICATION_PHASES)
 LEAD_PHASES = ("working", "repair")
 _TERMINAL_PHASES = (*LEAD_PHASES, "queued", "checking", "ready", "blocked")
 _TERMINAL_EVIDENCE = "Public /desk/step confirmed not_open for this exact assigned gap."
+_CHECK_FAULT_EVIDENCE = "Trusted checker resource or infrastructure fault; no candidate verdict."
 WORKER_FIELDS = frozenset({"ready", "commit_sha", "pr", "message"})
 BASE_SHA = re.compile(r"[a-f0-9]{40}")
 SOURCE_SHA = re.compile(r"[a-fA-F0-9]{64}")
@@ -567,7 +568,8 @@ def retry_check(work, run, revision, now=None, *, pin=None):
         desk.require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == row["source_sha"],
                      "frozen candidate bytes are missing or do not match their digest")
         db.execute("""UPDATE lead_job SET phase='queued',revision=revision+1,submitted_at=?,message=NULL,
-                      base=?,ready=NULL WHERE lease=?""", (now, pin or row["base"], row["lease"]))
+                      base=?,ready=NULL,evidence=CASE WHEN evidence=? THEN NULL ELSE evidence END WHERE lease=?""",
+                   (now, pin or row["base"], _CHECK_FAULT_EVIDENCE, row["lease"]))
         return _status(db.execute(SELECT_JOB + " WHERE j.lease=?", (row["lease"],)).fetchone(), now)
 
 
@@ -612,6 +614,7 @@ def _current_job(db, work, job, now):
 def _terminal_eligible(db, row, authority, now):
     return (_operational_lease(db, row, now, authority["retired"])
             and row["commit_sha"] is None and row["pr"] is None
+            and not (row["phase"] == "blocked" and row["evidence"] == _CHECK_FAULT_EVIDENCE)
             and not desk._publication_fenced(authority, row["gap"])
             and not db.execute("SELECT 1 FROM request WHERE outcome IS NULL"
                                " AND (lease=? OR (lease IS NULL AND gap=?))",
@@ -788,6 +791,23 @@ def _archive_cancelled_check(db, row, now):
     db.execute("""INSERT INTO lead_cancelled_check
         SELECT lease,revision,source,source_sha,? FROM lead_job WHERE lease=?""", (now, row["lease"]))
     _mark_timing(db, row, "check_finished_at", now)
+
+
+def block_check_fault(work, job, message, now=None):
+    """Fence an exact frozen resource fault even if cancellation already claimed its phase."""
+    with desk._local_writer(work) as db:
+        now = _now(now)
+        row = (db.execute(SELECT_JOB + " WHERE j.lease=? AND l.gap=? AND j.run=? AND j.revision=?"
+                          " AND j.source_sha=? AND j.phase IN (?,?)",
+                          (job["lease"], job["gap"], job["run"], job["revision"], job["source_sha"],
+                           "checking", CHECK_CANCELLING)).fetchone() if _has_table(db) else None)
+        if (row is None or not _operational_lease(db, row, now, _authorization(work))
+                or any(row[field] is not None for field in ("ready", "commit_sha", "pr"))):
+            return False
+        db.execute("UPDATE lead_job SET phase='blocked',reason=NULL,evidence=?,message=? WHERE lease=?",
+                   (_CHECK_FAULT_EVIDENCE, _diagnostic(row, message), row["lease"]))
+        _mark_timing(db, row, "check_finished_at", now)
+        return True
 
 
 def transition(work, job, next_phase, *, now=None, **fields):

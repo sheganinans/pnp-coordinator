@@ -1,0 +1,7 @@
+[Unit]
+Description=PNP bounded proof diagnostics
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=4G
+MemorySwapMax=1G

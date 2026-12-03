@@ -17,6 +17,7 @@ import time
 from threading import Event
 import unicodedata
 
+import checker_unit
 import desk
 from brief import checker_mode, only_core_imports, receipt_fields
 from check import BUILD_TIMEOUT_CAP
@@ -69,9 +70,12 @@ class CheckCancelled(PublishError):
 
 
 class CheckControl:
-    def __init__(self):
+    def __init__(self, *, resources=None):
         self.requested = Event()
         self.child_running = False
+        self.resources = resources
+        self.faulted = False
+        self._verifier_lock = None
 
 
 class Settled(PublishError):
@@ -454,6 +458,7 @@ def _sandbox(work, bwrap, runtime, tree, meta, receipt, backing):
             '--ro-bind', runtime, runtime,
             '--ro-bind', tree, judge, '--bind', tree / 'lean/.lake', judge / 'lean/.lake',
             '--ro-bind', receipt, synthetic]
+    argv += ['--ro-bind', work.parent / 'check.py', '/run/pnp-trusted-checker']
     argv += ['--overlay-src', backing, '--tmp-overlay', judge / 'lean/.lake/build']
     if runtime != work / 'runtime':
         argv += ['--symlink', runtime, work / 'runtime']
@@ -492,16 +497,61 @@ def _rejection(code, log):
     return None
 
 
+def _prior_unit_fault(stage):
+    for custody in stage.glob('attempt.*/check-unit.json'):
+        try:
+            with custody.open('rb') as record:
+                data = json.loads(record.read(8192))
+            if (isinstance(data, dict) and data.get('status') == 'reaped'
+                    and data.get('outcome') in ('exited', 'cancelled', 'deadline')):
+                continue
+        except (OSError, ValueError):
+            pass
+        return True
+    return False
+
+
+def _run_isolated(argv, attempt, work, job, control):
+    if control is None or control.resources is None:
+        return _exec(argv, 'isolated checker', {}, deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt,
+                     timeout_code=None, check_control=control)
+    try:
+        outcome, code, output, diagnostic = checker_unit.run(
+            argv, attempt, work / 'verifier.lock', job['source_sha'], control.resources, control, _tool('env'),
+            deadline=CHECK_TIMEOUT, output_limit=8192, log_limit=LOG_LIMIT)
+    except checker_unit.UnitFault as exc:
+        control.faulted = True
+        diagnostic = _safe_log(exc.diagnostic, work)
+        log = f'{diagnostic}\n{exc}\n'.lstrip('\n').encode()
+        _save(attempt / 'check.log', log)
+        _save(attempt.parent / 'check.log', log)
+        raise PublishError(str(exc)) from None
+    except PublishError:
+        control.faulted = True
+        raise
+    except (OSError, ValueError):
+        control.faulted = True
+        raise PublishError('could not supervise the isolated checker; inspect attempt custody') from None
+    if outcome == 'cancelled':
+        code = CHECK_CANCELLED
+    return code, output, diagnostic
+
+
 def verify(work, job, stage, check_control=None):
     """Run pinned build preflight on frozen bytes, not the upstream kernel replay."""
     work = Path(work)
     stage = _stage(work, stage, create=True)
+    if _prior_unit_fault(stage):
+        if check_control is not None:
+            check_control.faulted = True
+        raise PublishError('previous checker infrastructure fault or unknown custody; see attempt check-unit.json')
     attempt = Path(tempfile.mkdtemp(prefix='attempt.', dir=stage))
     log_path = attempt / 'check.log'
     try:
         bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
-        with (work / 'verifier.lock').open('ab') as lock:
+        lock = (work / 'verifier.lock').open('ab')
+        try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -509,21 +559,28 @@ def verify(work, job, stage, check_control=None):
             start = time.monotonic()
             verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
             desk._guard_stop(work)
-            with tempfile.TemporaryDirectory(prefix='defs.', dir=attempt) as tmp:
-                backing = Path(tmp)
+            backing = Path(tempfile.mkdtemp(prefix='defs.', dir=attempt))
+            try:
                 _defs_backing(_base(work), backing)
                 staged = time.monotonic()
                 if check_control is not None and check_control.requested.is_set():
                     raise CheckCancelled('isolated checker cancelled before sandbox; no verdict')
                 try:
-                    result = _exec(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing), 'isolated checker', {},
-                                   deadline=CHECK_TIMEOUT, output_limit=8192, cwd=attempt, timeout_code=None,
-                                   check_control=check_control)
+                    result = _run_isolated(_sandbox(work, bwrap, runtime, tree, meta, receipt, backing),
+                                           attempt, work, job, check_control)
                 finally:
                     _save_json(attempt / 'check-timings.json', {
                         'staging_s': round(staged - start, 3),
                         'sandbox_s': round(time.monotonic() - staged, 3),
                     })
+            finally:
+                if check_control is None or not check_control.child_running:
+                    shutil.rmtree(backing)
+        finally:
+            if check_control is not None and check_control.child_running:
+                check_control._verifier_lock = lock
+            else:
+                lock.close()
         code, output, stderr = result
         log = _safe_log(stderr, work)
         _save(log_path, log.encode())
@@ -554,9 +611,9 @@ def verify(work, job, stage, check_control=None):
             line = (msg + '\n').encode()
             _save(log_path, line)
             _save(stage / 'check.log', line)
-        # The retained candidate digest and log suffice to diagnose or retry a
-        # failed check. This is a newly allocated attempt, not a worker tree.
-        shutil.rmtree(attempt / 'tree', ignore_errors=True)
+        # Do not remove anything mounted by an ambiguously live service.
+        if check_control is None or not check_control.child_running:
+            shutil.rmtree(attempt / 'tree', ignore_errors=True)
         if isinstance(exc, OSError):
             raise PublishError('could not prepare or preserve isolated verification; see check.log') from None
         raise

@@ -1,4 +1,5 @@
 from argparse import Namespace
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -171,6 +172,82 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
                 publish.verify(work, candidate(), stage)
             self.assertNotIsInstance(result.exception, publish.CheckTimedOut)
             self.assertFalse((stage / 'publisher-ready.json').exists())
+
+    def test_opt_in_runs_exact_sandbox_then_validates_pinned_readiness(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        stage = work / 'verify' / 'capped-ready'
+        job = candidate()
+        control = publish.CheckControl()
+        control.resources = (16 * 1024**3, 0)
+        sandbox = ['/trusted/bwrap', '--clearenv', '--', '/trusted/verifier']
+        ready = readiness() | {'validation': 'pinned-build'}
+
+        def prepare(_work, attempt, *_args):
+            tree = attempt / 'tree'
+            source = tree / PATH
+            source.parent.mkdir(parents=True)
+            source.write_bytes(SOURCE)
+            return PIN, tree, None, None
+
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', side_effect=prepare),
+              patch.object(publish, '_sandbox', return_value=sandbox),
+              patch.object(publish, '_tool', return_value='/trusted/env') as tool,
+              patch.object(publish, '_exec') as uncapped,
+              patch.object(publish.checker_unit, 'run',
+                           return_value=('exited', 0, json.dumps(ready).encode(), b'diagnostic')) as capped):
+            self.assertEqual(publish.verify(work, job, stage, control), ready)
+        uncapped.assert_not_called()
+        tool.assert_called_once_with('env')
+        args = capped.call_args.args
+        self.assertEqual(args[:1], (sandbox,))
+        self.assertEqual(args[2:], (work / 'verifier.lock', job['source_sha'], control.resources, control, '/trusted/env'))
+        self.assertEqual((stage / 'check.log').read_text(), 'diagnostic')
+        self.assertTrue((stage / 'publisher-ready.json').is_file())
+
+    def test_capped_uncertainty_retains_mount_inputs_lock_and_revision_fence(self):
+        work = self.work()
+        (work / 'proofs/.git').mkdir(parents=True)
+        stage = work / 'verify' / 'capped-unknown'
+        job = candidate()
+        control = publish.CheckControl()
+        control.resources = (16 * 1024**3, 0)
+
+        def prepare(_work, attempt, *_args):
+            tree = attempt / 'tree'
+            source = tree / PATH
+            source.parent.mkdir(parents=True)
+            source.write_bytes(SOURCE)
+            return PIN, tree, None, None
+
+        def fail(_argv, attempt, _lock, source_sha, _resources, control, _env, **_kwargs):
+            (attempt / 'check-unit.json').write_text(json.dumps({'status': 'pending', 'source_sha256': source_sha}))
+            control.child_running = True
+            raise publish.checker_unit.UnitFault('exact unit reaping is unproved', b'REJECTED (test): not a verdict')
+
+        with (patch.object(publish, '_sandbox_runtime', return_value=(None, None)),
+              patch.object(publish, '_prepare', side_effect=prepare) as staged,
+              patch.object(publish, '_sandbox', return_value=['/trusted/bwrap']),
+              patch.object(publish, '_tool', return_value='/trusted/env'),
+              patch.object(publish.checker_unit, 'run', side_effect=fail) as capped):
+            with self.assertRaisesRegex(publish.PublishError, 'reaping is unproved') as result:
+                publish.verify(work, job, stage, control)
+            self.assertNotIsInstance(result.exception, (publish.Rejected, publish.CheckTimedOut, publish.CheckCancelled))
+            with self.assertRaisesRegex(publish.PublishError, 'previous checker infrastructure fault'):
+                publish.verify(work, job, stage)  # Even a restarted unconfigured process must not relaunch it.
+        self.addCleanup(control._verifier_lock.close)
+        self.assertTrue(control.child_running)
+        self.assertTrue(control.faulted)
+        capped.assert_called_once()
+        staged.assert_called_once()
+        (attempt,) = stage.glob('attempt.*')
+        self.assertEqual((attempt / 'tree' / PATH).read_bytes(), job['source'])
+        self.assertTrue(list(attempt.glob('defs.*')))
+        self.assertFalse((stage / 'publisher-ready.json').exists())
+        self.assertIn('reaping is unproved', (stage / 'check.log').read_text())
+        with (work / 'verifier.lock').open('ab') as lock, self.assertRaises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):

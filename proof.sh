@@ -113,9 +113,24 @@ case ${1:-help} in
     attach "$tree"
     case $action in
       attach) echo 'Pinned packages attached.';;
-      build) verifier_lock -s; cd "$tree/lean"; exec "$base/tools/build.sh" "$@";;
-      serve) cd "$tree/lean"; exec "$PEQUALNP_REAL_LAKE" serve;;
-      check) [[ $# == 3 ]] || fail 'check needs proof file, exact statement file, and check|refute|reduce'; verifier_lock -s; export PEQUALNP_REPO_ROOT="$tree"; exec node "$base/tools/check-lean.mjs" "$(realpath -e "$1")" "$(realpath -e "$2")" "$3";;
+      build|serve|check)
+        if [[ $action == check && $# != 3 ]]; then
+          fail 'check needs proof file, exact statement file, and check|refute|reduce'
+        fi
+        verifier_lock -s
+        case $action in
+          build) cd "$tree/lean"; set -- "$base/tools/build.sh" "$@";;
+          serve) cd "$tree/lean"; set -- "$PEQUALNP_REAL_LAKE" serve;;
+          check)
+            export PEQUALNP_REPO_ROOT="$tree"
+            set -- node "$base/tools/check-lean.mjs" "$(realpath -e "$1")" "$(realpath -e "$2")" "$3";;
+        esac
+        # The trusted checker jail already runs inside the capped checker unit.
+        # Its read-only root marker is not an environment-variable bypass.
+        if [[ -f /run/pnp-trusted-checker && ! -w /run/pnp-trusted-checker ]]; then
+          exec "$@"
+        fi
+        exec python3 -I "$root/proof_diagnostic.py" "$@";;
     esac;;
   help) printf '%s\n' 'bash proof.sh prepare [source [ref]] | fetch | compatible OLD NEW | verifier [SHA]' 'bash proof.sh attach | build MODULE | serve | check FILE STATEMENT MODE' 'PNP_TREE selects a prepared task worktree; the runtime is always local.';;
   *) fail 'unknown command; see bash proof.sh help';;

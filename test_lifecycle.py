@@ -47,7 +47,8 @@ class Lifecycle(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory(dir=scratch, prefix="lifecycle-test.")
         self.addCleanup(fixture.cleanup)
         self.work = Path(fixture.name)
-        self.auth = dict(handle=desk.HANDLE, not_before=0, retired=[], handoff="offline lifecycle fixture")
+        self.auth = dict(handle=desk.HANDLE, not_before=0, retired=[], handoff="offline lifecycle fixture",
+                         worker_slots=5)
         authority = self.work / "authority.json"
         authority.write_text(json.dumps(self.auth))
         authority.chmod(0o600)
@@ -734,6 +735,131 @@ with (root / 'child.lock').open('ab') as f:
         calls.make_commit.assert_not_called()
         calls.push.assert_not_called()
 
+    def _write_checker_custody(self, runner, job, **fields):
+        attempt = runner.stage(job) / "attempt.example"
+        attempt.mkdir(parents=True, exist_ok=True)
+        unit = "pnp-trusted-checker-" + "a" * 32 + ".service"
+        record = dict(unit=unit, boot_id="595bbf8c-7abd-4ac9-bdcf-de2f114995cc",
+                      source_sha256=job["source_sha"], owner_invocation="c" * 32, attempt=attempt.name,
+                      memory_bytes=12 * (1 << 30), swap_bytes=0,
+                      cgroup=f"/user.slice/pnp-heavy-checkers.slice/{unit}") | fields
+        journal = attempt / "check-unit.json"
+        journal.write_text(json.dumps(record))
+        return journal
+
+    def _restart_checker_once(self, runner):
+        with (patch.object(lifecycle_runner, "time", Mock(sleep=Mock(side_effect=InterruptedError))),
+              self.assertRaises(InterruptedError)):
+            runner.run()
+
+    def test_restart_finishes_exact_durably_reaped_cancellation_without_replaying(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertTrue(self.transition(self.job(), "checking"))
+        checking = self.job()
+        target, = lifecycle.terminal_targets(self.work, now=self.now)
+        self.assertFalse(lifecycle.apply_terminal(self.work, target, owned_check=True, now=self.now))
+        self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
+        calls = Mock(spec=publisher)
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        fields = dict(status="reaped", outcome="cancelled", fault=None)
+        self._write_checker_custody(runner, checking, **(fields | {"source_sha256": "f" * 64}))
+        self._restart_checker_once(runner)
+        self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+
+        journal = self._write_checker_custody(runner, checking, **fields)
+        record = journal.read_bytes()
+        self._restart_checker_once(runner)
+        self.assertEqual(journal.read_bytes(), record)
+        self.assertEqual(self.inspect(cap)["phase"], "release")
+        self.assertEqual([tuple(r) for r in self.query("SELECT lease,reason FROM release_queue")], [(lease, "other")])
+        archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
+        self.assertEqual(tuple(archived), (lease, 1, SOURCE, checking["source_sha"]))
+        calls.verify.assert_not_called()
+        calls.push.assert_not_called()
+
+    def test_reboot_converts_pending_custody_to_exact_no_verdict_without_global_fence(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertTrue(self.transition(self.job(), "checking"))
+        checking = self.job()
+        other_gap = "L-meta-43"
+        other_lease, _ = self.grant(2, gap=other_gap)
+        other_run = self.run_dir("other")
+        other_cap = lifecycle.issue(self.work, other_gap, other_lease, other_run, BASE, now=self.now)
+        self.ack(other_run, other_gap)
+        self.write_candidate(other_run)
+        self.submit(other_cap)
+        calls = Mock(spec=publisher)
+        calls.verify.side_effect = publisher.Rejected("fixture checker rejected")
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self._write_checker_custody(runner, checking, status="pending", boot_id=boot)
+        self._restart_checker_once(runner)
+        self.assertEqual(self.inspect(cap)["phase"], "checking")
+        self.assertEqual(self.inspect(other_cap)["phase"], "queued")
+        calls.verify.assert_not_called()
+
+        old_boot = ("f" if boot[0] == "0" else "0") + boot[1:]
+        journal = self._write_checker_custody(runner, checking, status="pending", boot_id=old_boot)
+        record = journal.read_bytes()
+        self._restart_checker_once(runner)
+        self.assertEqual(journal.read_bytes(), record)
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        self.assertIn("no verdict", self.inspect(cap)["message"])
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        calls.verify.assert_called_once()
+        self.assertEqual(calls.verify.call_args.args[1]["run"], str(other_run))
+
+    def _assert_resource_fault_wins_over_terminal_cancel(self, *, restart):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        self.assertTrue(self.transition(self.job(), "checking"))
+        checking = self.job()
+        target, = lifecycle.terminal_targets(self.work, now=self.now)
+        self.assertFalse(lifecycle.apply_terminal(self.work, target, owned_check=True, now=self.now))
+        cancelling = self.job()
+        self.assertEqual(cancelling["phase"], lifecycle.CHECK_CANCELLING)
+        message = "Verifier resource limit: memory OOM; exact candidate retained."
+        self.assertFalse(lifecycle.block_check_fault(
+            self.work, dict(checking, source_sha="f" * 64), message, now=self.now))
+        calls = Mock(spec=publisher)
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        if restart:
+            self._write_checker_custody(runner, checking, status="reaped", outcome="fault", fault=message)
+            self._restart_checker_once(runner)
+            calls.verify.assert_not_called()
+        else:
+            def fault(_work, job, _stage, control):
+                self.assertEqual(job["source"], SOURCE)
+                control.faulted = True
+                raise publisher.PublishError(message)
+
+            calls.verify.side_effect = fault
+            runner.verify(checking, publisher.CheckControl())
+            calls.verify.assert_called_once()
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        self.assertEqual(self.inspect(cap)["message"], message)
+        self.assertFalse(lifecycle.finish_check_cancel(self.work, cancelling, now=self.now))
+        self.assertFalse(lifecycle.apply_terminal(self.work, target, owned_check=False, now=self.now))
+        self.assertEqual(lifecycle.terminal_targets(self.work, now=self.now), [])
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        (source, digest), = self.query("SELECT source, source_sha FROM lead_job")
+        self.assertEqual((source, digest), (SOURCE, sha256(SOURCE).hexdigest()))
+        result = lifecycle.retry_check(self.work, run, checking["revision"], now=self.now)
+        self.assertEqual((result["phase"], result["revision"]), ("queued", checking["revision"] + 1))
+        self.assertEqual(self.job()["source"], SOURCE)
+
+    def test_resource_fault_fences_terminal_cancel_and_retains_frozen_revision(self):
+        self._assert_resource_fault_wins_over_terminal_cancel(restart=False)
+
+    def test_reaped_resource_fault_recovered_before_stock_runner_admission(self):
+        self._assert_resource_fault_wins_over_terminal_cancel(restart=True)
+
     def test_checker_retry_replays_frozen_bytes_and_measures_new_attempt(self):
         _, _, run, cap = self.issue()
         candidate = self.write_candidate(run)
@@ -1164,10 +1290,12 @@ with (root / 'child.lock').open('ab') as f:
         def release(action, params):
             self.assertEqual((action, params["lease"], params["reason"]), ("release", lease, "missing_lemma"))
             self.assertEqual(self.finish(cap)["release"], "pending")
-            self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+            queued, = self.query("SELECT lease,reason,program FROM release_queue")
+            self.assertEqual(tuple(queued), (lease, "missing_lemma", None))
             return desk.Reply(200, None, json.dumps({"released": GAP, "reason": "missing_lemma"}).encode())
 
         self.assertEqual(self.dispatch("release", release, reason="missing_lemma", program=None), (0, "released"))
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
         self.assertEqual(lifecycle.mount_token(self.work, run), cap)
         self.assertEqual(self.finish(cap)["release"], "confirmed")
         replacement, _ = self.grant(2)

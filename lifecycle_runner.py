@@ -10,6 +10,7 @@ import time
 from time import monotonic
 
 import _upstream_controls as upstream
+import checker_admission
 import desk
 import lifecycle
 import lifecycle_publish as publisher
@@ -19,7 +20,7 @@ import own_publication
 CREATE_RESERVE = 45
 RECOVERY_INTERVAL = 60
 TERMINAL_INTERVAL = 30
-CHECK_SLOTS = 2
+CHECK_SLOTS = checker_admission.CHECKER_ONLY_SLOTS
 MAX_CHECK_SLOTS = 5
 STEP_TERMINAL = 'desk step status confirmed not_open for the exact assigned gap'
 PARKED_PUBLICATION = 'Terminal after confirmed fork write; reconcile exact PR before disposition: '
@@ -33,9 +34,14 @@ class Runner:
         self.clock = clock
         self.transport = transport
         self.publish = publish
+        self.checker_resources = None
 
     def stage(self, job):
         return self.work / 'verify' / 'lifecycle' / Path(job['run']).name / str(job['revision'])
+
+    @staticmethod
+    def _custody_key(job):
+        return Path(job['run']).name, str(job['revision']), job['source_sha']
 
     @staticmethod
     def _notice(job, topic, **fields):
@@ -86,9 +92,18 @@ class Runner:
             if lifecycle.check_timed_out(self.work, job, str(exc), now=self.clock()):
                 self._notice(job, 'check-timeout')
         except publisher.PublishError as exc:
-            self.change(job, 'blocked', message=str(exc))
+            if check_control is not None and check_control.faulted:
+                self._block_checker_fault(job, str(exc))
+            else:
+                self.change(job, 'blocked', message=str(exc))
         except LOCAL_FAILURE:
             self.change(job, 'blocked', message='Verifier infrastructure or local state failed; inspect the stage check log.')
+
+    def _block_checker_fault(self, job, message):
+        if lifecycle.block_check_fault(self.work, job, message, now=self.clock()):
+            self._notice(job, 'blocked')
+            return True
+        return False
 
     def _can_write_remote(self, db, job, reserve=0):
         a = desk.require_unfenced_publication(self.work, job['gap'])
@@ -334,10 +349,27 @@ class Runner:
                     pending[lease] = identity
         return pending
 
+    @staticmethod
+    def _resource_notice(topic, payload):
+        try:
+            print(f'lifecycle {topic} ' + json.dumps(payload, separators=(',', ':')), flush=True)
+        except OSError:
+            pass  # Checker admission must not depend on notice delivery.
+
     def run(self, check_slots=CHECK_SLOTS):
         with desk._desk_lock(self.work, 'lifecycle.lock', 'another lifecycle runner is active'):
-            with ThreadPoolExecutor(check_slots + 2) as pool:
+            admission = self.checker_resources
+            unresolved, prior_faults, prior_cancelled = checker_admission.scan_custody(
+                self.work / 'verify' / 'lifecycle')
+            workers = check_slots
+            if admission is not None:
+                workers = (checker_admission.CHECKER_ONLY_SLOTS if admission.checker_only
+                           else checker_admission.MAX_SLOTS)
+                admission.unresolved_prior_custody = unresolved
+            with ThreadPoolExecutor(workers + 2) as pool:
                 checking = {}
+                reservations = {}
+                last_resources = None
                 reaped = {}
                 publication = None
                 ended = set()
@@ -347,14 +379,21 @@ class Runner:
                 probe = None
                 previous_stop = None
                 decoder = ('queued', 'checking')
-                print(f'lifecycle ready ({check_slots} check slots)', flush=True)
+                if admission is None:
+                    print(f'lifecycle ready ({check_slots} check slots)', flush=True)
+                else:
+                    print('lifecycle ready (opt-in checker resource policy)', flush=True)
+                if unresolved and admission is None:
+                    self._resource_notice('checker-resource maintenance fault',
+                                          {'reason': 'unresolved prior verifier unit; new checks held'})
                 while True:
                     for lease, (identity, control, future) in tuple(checking.items()):
-                        if future.done():
+                        if future.done() and (admission is None or not control.child_running):
                             future.result()
-                            if not control.child_running:
+                            if not control.child_running and not control.faulted:
                                 reaped[lease] = identity
                             del checking[lease]
+                            reservations.pop(lease, None)
                     if publication is not None and publication.done():
                         publication.result()
                         publication = None
@@ -377,6 +416,26 @@ class Runner:
                     # from a snapshot taken before its final journal transition.
                     now = self.clock()
                     jobs = lifecycle.jobs(self.work, now=now)
+                    if prior_faults:
+                        current = []
+                        for job in jobs:
+                            key = self._custody_key(job)
+                            if key in prior_faults and job['phase'] in (*decoder, lifecycle.CHECK_CANCELLING):
+                                if self._block_checker_fault(job, prior_faults[key]):
+                                    del prior_faults[key]
+                            else:
+                                current.append(job)
+                        jobs = current
+                    if prior_cancelled:
+                        for job in jobs:
+                            if job['phase'] != lifecycle.CHECK_CANCELLING:
+                                continue
+                            key = self._custody_key(job)
+                            if key in prior_cancelled:
+                                lease = job['lease']
+                                if lease not in checking:
+                                    reaped[lease] = self._check_identity(job)
+                                prior_cancelled.remove(key)
                     reaped = self._cancel_requested_checks(jobs, checking, reaped)
                     active = {job['lease'] for job in jobs if job['phase'] in UNCERTAIN}
                     recovery = {key: until for key, until in recovery.items() if key in active}
@@ -386,6 +445,9 @@ class Runner:
                     if stopped and stopped != previous_stop:
                         desk._observe_stop(self.work)
                     previous_stop = stopped
+                    if admission is not None and admission.refresh():
+                        self._resource_notice('checker-resource maintenance fault',
+                                              {'reason': 'invalid config; retaining last valid policy if present'})
                     if not stopped and probe is None:
                         target = next(targets, None)
                         if target is None and monotonic() >= next_survey:
@@ -397,14 +459,27 @@ class Runner:
                             target = next(targets, None)
                         if target is not None:
                             probe = target, pool.submit(upstream.terminal_step, target['gap'])
-                    if not stopped:
+                    if not stopped and not unresolved:
                         for job in jobs:
-                            if len(checking) == check_slots:
-                                break
-                            if job['phase'] in decoder and job['lease'] not in checking:
-                                control = publisher.CheckControl()
-                                checking[job['lease']] = (self._check_identity(job), control,
-                                                          pool.submit(self.verify, job, control))
+                            if job['phase'] not in decoder or job['lease'] in checking:
+                                continue
+                            if admission is None:
+                                if len(checking) >= check_slots:
+                                    break
+                                resources = None
+                            else:
+                                resources = admission.next_resources(reservations.values())
+                                if resources is None:
+                                    break
+                            if prior_cancelled:
+                                # An older reaped attempt cannot prove a new one has stopped.
+                                prior_cancelled.discard(self._custody_key(job))
+                            control = publisher.CheckControl()
+                            if admission is not None:
+                                control.resources = resources
+                                reservations[job['lease']] = resources
+                            checking[job['lease']] = (self._check_identity(job), control,
+                                                      pool.submit(self.verify, job, control))
                     if publication is None:
                         job = None
                         if not stopped:
@@ -419,15 +494,28 @@ class Runner:
                             if job['phase'] in UNCERTAIN:
                                 recovery[job['lease']] = now + RECOVERY_INTERVAL
                             publication = pool.submit(self.advance, job)
+                    if admission is not None:
+                        resources = admission.state(reservations.values())
+                        if resources != last_resources:
+                            self._resource_notice('checker-resource state', resources)
+                            last_resources = resources
                     time.sleep(1)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
-    run = sub.add_parser('run', help='process queued completions under current authority')
-    run.add_argument('--check-slots', type=int, choices=range(1, MAX_CHECK_SLOTS + 1), default=CHECK_SLOTS,
-                     help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
+    run = sub.add_parser(
+        'run', help='process queued completions under current authority',
+        epilog='Publish changes to a private resource config by fsyncing a same-directory temporary file, '
+               'renaming it over the config, and fsyncing the directory. Never update the file in place.')
+    limits = run.add_mutually_exclusive_group()
+    limits.add_argument('--check-slots', type=int, choices=range(1, MAX_CHECK_SLOTS + 1), default=CHECK_SLOTS,
+                        help=f'independent isolated checks; publication has its own slot (default: {CHECK_SLOTS})')
+    limits.add_argument('--checker-resource-config', type=Path,
+                        help='opt in to private checker + diagnostic policy (up to 8 configured slots)')
+    limits.add_argument('--checker-only-resource-config', type=Path,
+                        help='opt in to capped baseline checks only (up to 2 slots; no diagnostic protection)')
     sub.add_parser('status', help='inspect recent redacted runs and phase timings')
     sub.add_parser('check-runtime', help='check pinned runtime layout and trusted tool PATH without opening the desk')
     sub.add_parser('warm-object-cache', help='seed the verifier cache from the trusted local accepted ref')
@@ -484,6 +572,10 @@ def main():
             runner.resolve_no_effect(args.run.absolute(), args.evidence)
             return
         desk.authority(desk.WORK)
+        if args.checker_resource_config is not None:
+            runner.checker_resources = checker_admission.Admission(args.checker_resource_config)
+        elif args.checker_only_resource_config is not None:
+            runner.checker_resources = checker_admission.Admission(args.checker_only_resource_config, checker_only=True)
         runner.run(args.check_slots)
     except LOCAL_FAILURE as exc:
         p.exit(1, f'lifecycle stopped: {exc}\n')

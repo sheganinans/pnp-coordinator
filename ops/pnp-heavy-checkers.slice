@@ -1,0 +1,7 @@
+[Unit]
+Description=PNP trusted checker aggregate (eight-slot 12-GiB budget)
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=96G
+MemorySwapMax=8G
