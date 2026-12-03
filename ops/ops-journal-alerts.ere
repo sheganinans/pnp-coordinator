@@ -19,6 +19,7 @@ pnp-ec2-(desk|dispatch|lifecycle)\.service: (Main process exited|Failed with res
 upstream STOP
 renewal at risk
 lease expired
-feedback pending
+github feedback (pending|incomplete)
+repair inbox evidence incomplete
 repair pending
 request [0-9a-f]+ uncertain

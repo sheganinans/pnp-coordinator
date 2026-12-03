@@ -124,6 +124,18 @@ class JournalWakeTest(unittest.TestCase):
         self.assertIn(proof, lines)
         self.assertIn(fault, lines)
 
+    def test_feedback_coverage_failures_force_a_durable_wake(self):
+        messages = [
+            "github feedback incomplete [\"alert-journal-unavailable\"]",
+            "repair inbox evidence incomplete; use scan or pending to inspect",
+        ]
+        self.ingest([("pnp-ec2-repair.service", "fixture", message) for message in messages])
+        self.initialize()
+        self.cli("wait")
+        lines = "\n".join(self.cli("pending")["lines"])
+        for message in messages:
+            self.assertIn(message, lines)
+
     def test_fatal_scheduler_state_and_service_exit_wake_without_error_keyword(self):
         desk = "pnp-ec2-desk.service"
         messages = [
