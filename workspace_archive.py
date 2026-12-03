@@ -25,11 +25,12 @@ import checker_admission
 import checker_unit
 import desk
 import lifecycle_publish
-from prune_runs import INTERVAL, RETENTION
+from prune_runs import RETENTION
 
 STATE = 'workspace-archive'
 UPSTREAM = 'refs/remotes/upstream/main'
 SCAN_LIMIT = 64
+WATCH_INTERVAL = 60
 ATTEMPT_LIMIT = 64
 FILE_LIMIT = 512 * 1024
 BUNDLE_LIMIT = 8 * 1024 * 1024
@@ -169,11 +170,24 @@ def _journal(work):
     _require(not directory.st_mode & 0o077 and stat.S_ISREG(info.st_mode)
              and info.st_uid == os.getuid() and info.st_nlink == 1
              and not info.st_mode & 0o022, 'unsafe desk journal')
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')
-        yield db
+    # Wait less than the desk and release the snapshot promptly even on a slow query.
+    deadline = time.monotonic() + 1
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.05)) as db:
+            db.row_factory = sqlite3.Row
+            db.set_progress_handler(lambda: time.monotonic() >= deadline, 4096)
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            yield db
+    except sqlite3.Error as exc:
+        code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise ArchiveError('desk journal busy; archive read deferred') from exc
+        if code == sqlite3.SQLITE_INTERRUPT and time.monotonic() >= deadline:
+            raise ArchiveError('desk journal archive read exceeded its time budget') from exc
+        if name := getattr(exc, 'sqlite_errorname', None):
+            raise ArchiveError(f'desk journal read failed ({name})') from exc
+        raise
 
 
 def _has(db, table):
@@ -183,32 +197,66 @@ def _has(db, table):
 _CLOSE_SQL = '''
     SELECT j.lease,j.run,j.base,j.phase,j.revision,j.reason,j.source_sha,j.ready,j.commit_sha,j.pr,
            l.gap,l.closed,r.id AS ack,r.outcome,r.status,r.received
-      FROM lead_job j JOIN lease l ON l.id=j.lease
-      JOIN request r ON r.id=(SELECT a.id FROM request a WHERE a.lease=l.id
-          AND a.action='release' AND a.gap=l.gap AND a.reason=j.reason AND a.received IS NOT NULL
-          AND ((a.outcome='released' AND a.status BETWEEN 200 AND 299 AND l.closed=a.reason)
-            OR (a.outcome='gone' AND a.status=410 AND l.closed='gone'))
-          ORDER BY a.received DESC,a.id DESC LIMIT 1)
+      FROM {candidate_source}
      WHERE j.phase IN ('release','submitted') AND r.received<=?
        AND NOT EXISTS(SELECT 1 FROM release_queue q WHERE q.lease=l.id)
-       AND NOT EXISTS(SELECT 1 FROM request q WHERE q.outcome IS NULL AND
-           (q.lease=l.id OR q.gap=l.gap OR (q.action='next' AND q.gap IS NULL)))
+       AND NOT EXISTS(SELECT 1 FROM request q WHERE q.outcome IS NULL AND q.action='next' AND q.gap IS NULL)
+       AND l.id NOT IN (SELECT q.lease FROM request q WHERE q.outcome IS NULL AND q.lease IS NOT NULL)
+       AND l.gap NOT IN (SELECT q.gap FROM request q WHERE q.outcome IS NULL AND q.gap IS NOT NULL)
        AND NOT EXISTS(SELECT 1 FROM lease a WHERE a.gap=l.gap AND a.closed IS NULL)
 '''
 
 
-def _close_query(db):
+def _close_query(db, *, page=False):
     if not _has(db, 'lead_job'):
         return None
-    native = ''' AND NOT EXISTS(SELECT 1 FROM native_dispatch d WHERE
-                  (d.lease=l.id OR d.run=j.run) AND
-                  (d.phase NOT IN ('dispatched','stale') OR d.lease!=l.id OR d.run!=j.run OR d.ref!=j.base))'''
-    return _CLOSE_SQL + (native if _has(db, 'native_dispatch') else '')
+    ack = '''a.action='release' AND a.gap=l.gap AND a.reason=j.reason AND a.received IS NOT NULL
+             AND ((a.outcome='released' AND a.status BETWEEN 200 AND 299 AND l.closed=a.reason)
+               OR (a.outcome='gone' AND a.status=410 AND l.closed='gone'))'''
+    if page:
+        # Rank all matching ACKs, including recent ones, before the age and cursor
+        # filters. Drive the scan from request once, not from each lead job.
+        prefix = f'''WITH release_candidates AS MATERIALIZED (
+            SELECT id,lease,outcome,status,received FROM (
+                SELECT a.id,a.lease,a.outcome,a.status,a.received,
+                       row_number() OVER (PARTITION BY a.lease ORDER BY a.received DESC,a.id DESC) AS newest
+                  FROM request a
+                  CROSS JOIN lease l ON l.id=a.lease
+                  CROSS JOIN lead_job j ON j.lease=l.id
+                 WHERE j.phase IN ('release','submitted') AND {ack}
+            ) WHERE newest=1 AND id IS NOT NULL
+        )'''
+        source = '''release_candidates r
+                   CROSS JOIN lead_job j ON j.lease=r.lease
+                   CROSS JOIN lease l ON l.id=j.lease'''
+    else:
+        # The caller selects one run using lead_job's unique run index. Do not
+        # rank unrelated releases when revalidating the exact generation.
+        prefix = ''
+        source = f'''lead_job j JOIN lease l ON l.id=j.lease
+                   JOIN request r ON r.id=(SELECT a.id FROM request a WHERE a.lease=l.id AND {ack}
+                       ORDER BY a.received DESC,a.id DESC LIMIT 1)'''
+    query = prefix + _CLOSE_SQL.format(candidate_source=source)
+    if _has(db, 'native_dispatch'):
+        mismatch = "d.phase NOT IN ('dispatched','stale') OR d.ref!=j.base"
+        if page:
+            # Probe the indexed lease and compute conflicting run names once:
+            # native_dispatch.run is not indexed.
+            query += f''' AND NOT EXISTS(SELECT 1 FROM native_dispatch d WHERE d.lease=l.id AND
+                                         ({mismatch} OR d.run!=j.run))
+                          AND j.run NOT IN (
+                              SELECT j.run FROM native_dispatch d
+                              CROSS JOIN lead_job j ON j.run=d.run
+                              WHERE {mismatch} OR d.lease!=j.lease)'''
+        else:
+            query += f''' AND NOT EXISTS(SELECT 1 FROM native_dispatch d WHERE (d.lease=l.id OR d.run=j.run) AND
+                                         ({mismatch} OR d.lease!=l.id OR d.run!=j.run))'''
+    return query
 
 
 def _rows(work, now, run=None, after=None):
     with _journal(work) as db:
-        query = _close_query(db)
+        query = _close_query(db, page=run is None)
         if query is None:
             return []
         where, args = '', [now - RETENTION]
@@ -657,7 +705,7 @@ class Snapshot:
     visibility_error: str | None = None
 
 
-def _diagnostics(scope, row, path, source, ledger_ready, research, attempts, evidence, cutoff):
+def _diagnostics(base, scope, row, path, source, ledger_ready, research, attempts, evidence, attempt_source, cutoff):
     files = {}
     for name in ('work.md', 'brief.md'):
         data, _ = _plain(scope.run / name, optional=research)
@@ -697,9 +745,13 @@ def _diagnostics(scope, row, path, source, ledger_ready, research, attempts, evi
         _require(record.keys() == {'attempt', 'ready'} and _matches(ATTEMPT, record['attempt'])
                  and attempt.parent / record['attempt'] in attempts, 'unbound checker readiness')
         if record['attempt'] == attempt.name:
-            _ready(record['ready'], row, path, source)
+            _require(attempt_source is not None, 'checker readiness has no scoped frozen source')
+            _ready(record['ready'], row, path, attempt_source)
+            if scope.revision != row['revision']:
+                _accepted(base, record['ready']['verifier'])
             _require(stamp <= cutoff and custody['exit_status'] == 0 and
-                     (ledger_ready is None or ledger_ready == record['ready']), 'checker readiness differs from ledger')
+                     (scope.revision != row['revision'] or ledger_ready is None or ledger_ready == record['ready']),
+                     'checker readiness differs from ledger')
             files['attempt/publisher-ready.json'] = _encode(record)
     if custody['exit_status'] == 0:
         _require('attempt/publisher-ready.json' in files, 'successful checker has no exact readiness selection')
@@ -707,6 +759,8 @@ def _diagnostics(scope, row, path, source, ledger_ready, research, attempts, evi
 
 
 def _inspect(work, scope, now):
+    if not os.path.lexists(scope.run):
+        raise Retain('lead run missing; retain scope pending custody reconciliation')
     _owned_dir(scope.run)
     row, source, digest, latest, research, timing, current_timing = _ledger(work, scope, now)
     base = work / 'proofs'
@@ -729,7 +783,7 @@ def _inspect(work, scope, now):
         _inactive(record[0])
         if attempt == scope.attempt:
             evidence = record
-    files = _diagnostics(scope, row, path, latest, ready, research, attempts, evidence, now - RETENTION)
+    files = _diagnostics(base, scope, row, path, latest, ready, research, attempts, evidence, source, now - RETENTION)
     if source is not None:
         files['frozen/candidate.lean'] = source
     if timing is not None:
@@ -928,8 +982,15 @@ def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, c
             rows = _rows(work, clock(), run, after)
             retained = None
             for row in rows:
+                before_row = cursor
                 cursor = row['received'], row['run']
                 try:
+                    if run is None:
+                        lead = Path(row['run'])
+                        if lead.is_symlink() or not os.path.lexists(lead):
+                            retained = retained or (Scope(lead), Retain(
+                                'lead run missing or redirected; retained pending custody reconciliation'))
+                            continue
                     for scope in _scopes(work, row, exact_attempt):
                         if scope.attempt is None and os.path.lexists(work / STATE / scope.index_name):
                             continue
@@ -950,8 +1011,12 @@ def sweep(work, *, destination=None, run=None, exact_attempt=None, after=None, c
                             except _FAULTS as exc:
                                 _fault(state, exc, scope)
                                 return cursor, False
-                            print(f'workspace archive verified {scope.index_name}', flush=True)
-                        return cursor, True
+                            kind = 'checker attempt; tree reclaimed' if scope.attempt is not None else 'lead evidence only'
+                            print(f'workspace archive verified {scope.index_name} ({kind})', flush=True)
+                        # A successful attempt no longer has a tree; a successful
+                        # lead has an index. The next pass can finish another scope
+                        # of this run instead of skipping it until the cursor wraps.
+                        return before_row, True
                 except Retain as exc:
                     if run is not None:
                         _fault(state, exc)
@@ -1005,7 +1070,7 @@ def main():
             if not done:
                 parser.exit(1, 'no workspace scope completed\n')
             return
-        time.sleep(INTERVAL)
+        time.sleep(WATCH_INTERVAL)
 
 
 if __name__ == '__main__':

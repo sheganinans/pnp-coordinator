@@ -184,12 +184,16 @@ class WorkspaceArchive(unittest.TestCase):
         rows = archive._rows(self.work, self.now)
         earlier = {'run': str(redirected), 'received': self.old - 1}
         with patch.object(archive, '_rows', return_value=[earlier, *rows]):
-            _, completed = archive.sweep(self.work, destination=self.destination, clock=lambda: self.now)
+            cursor, completed = archive.sweep(self.work, destination=self.destination, clock=lambda: self.now)
         self.assertTrue(completed)
         self.assertFalse(scope.tree.exists())
         self.assertTrue(redirected.is_symlink())
         self.assertEqual(evidence.read_text(), 'retained historical bytes')
         self.assertEqual(self.published[0]['frozen/candidate.lean'], self.source)
+        cursor, completed = archive.sweep(self.work, destination=self.destination, after=cursor, clock=lambda: self.now)
+        self.assertTrue(completed)
+        self.assertIn('run/work.md', self.published[1])
+        self.assertNotIn('attempt/check-unit.json', self.published[1])
 
     def test_closed_attempt_restores_every_member_then_removes_only_tree(self):
         scope, _ = self.attempt_fixture()
@@ -221,6 +225,36 @@ class WorkspaceArchive(unittest.TestCase):
         self.assertEqual(index['s3']['server_side_encryption'], 'AES256')
         self.assertEqual(index['s3']['expected_bucket_owner'], self.destination.expected_bucket_owner)
         self.assertTrue(Path(index['s3']['evidence']).is_file())
+
+    def test_successful_previous_attempt_uses_its_own_frozen_candidate(self):
+        scope, _ = self.attempt_fixture()
+        current = b'-- different revision\n'
+        digest = hashlib.sha256(current).hexdigest()
+        ready = self.ready | {'git_blob': hashlib.sha1(b'blob %d\0' % len(current) + current).hexdigest()}
+        self.git(self.base, 'checkout', '-q', '--detach', self.pin)
+        candidate = self.base / self.path
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.write_bytes(current)
+        self.git(self.base, 'add', self.path)
+        self.commit(self.base, 'new publication')
+        pin = self.git(self.base, 'rev-parse', 'HEAD')
+        with desk.writer(self.work) as db, db:
+            db.execute(lifecycle.SUPERSEDED_SCHEMA)
+            db.execute('INSERT INTO lead_superseded_candidate VALUES (?,1,?,?,?,?)',
+                       (self.lease, self.source, self.digest, digest, self.old - 4))
+            db.execute('UPDATE lead_job SET revision=2,source=?,source_sha=?,ready=?,commit_sha=? WHERE lease=?',
+                       (current, digest, json.dumps(ready), pin, self.lease))
+            db.execute('INSERT INTO lead_timing VALUES(?,2,?,?,?)',
+                       (self.lease, self.old - 3, self.old - 2, self.old - 1))
+        record = scope.attempt.parent / 'publisher-ready.json'
+        self.save_old(record, {'attempt': scope.attempt.name, 'ready': ready})
+        self.assertFalse(self.sweep(scope))
+        self.assertTrue(scope.tree.is_dir())
+        self.save_old(record, {'attempt': scope.attempt.name, 'ready': self.ready})
+        self.assertTrue(self.sweep(scope))
+        self.assertEqual(self.published[0]['frozen/candidate.lean'], self.source)
+        self.assertEqual(json.loads(self.published[0]['attempt/publisher-ready.json'])['ready'], self.ready)
+        self.assertFalse(scope.tree.exists())
 
     def test_lead_notes_archive_without_tree_and_never_delete_lead_tree(self):
         self.assertTrue(self.sweep())
@@ -264,6 +298,46 @@ class WorkspaceArchive(unittest.TestCase):
         self.on_publish = lambda: unique.write_text('unique untracked work')
         self.assertFalse(self.sweep(scope))
         self.assertEqual(unique.read_text(), 'unique untracked work')
+
+    def test_release_candidates_choose_newest_closed_match_before_age_and_unsettled_fences(self):
+        def expect(ack):
+            for run in (None, self.run_dir.name):
+                with self.subTest(run=run, ack=ack):
+                    self.assertEqual([row['ack'] for row in archive._rows(self.work, self.now, run)],
+                                     [] if ack is None else [ack])
+            if ack is None:
+                with self.assertRaisesRegex(archive.Retain, 'release ACK no longer eligible'):
+                    archive._ledger(self.work, archive.Scope(self.run_dir), self.now)
+            else:
+                row, *_ = archive._ledger(self.work, archive.Scope(self.run_dir), self.now)
+                self.assertEqual(row['ack'], ack)
+
+        with desk.writer(self.work) as db, db:
+            db.execute('''INSERT INTO request(id,action,gap,lease,reason,sent,floor,received,status,outcome)
+                SELECT 'release-ack-z',action,gap,lease,reason,sent,floor,received,status,outcome
+                  FROM request WHERE id='release-ack' ''')
+        expect('release-ack-z')
+        self.assertFalse(archive._rows(self.work, self.now, after=(self.old, str(self.run_dir))))
+        self.assertEqual(archive._rows(self.work, self.now, after=(self.old, ''))[0]['ack'], 'release-ack-z')
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE request SET received=? WHERE id='release-ack-z'", (self.now - 5,))
+        expect(None)
+        with desk.writer(self.work) as db, db:
+            db.execute("UPDATE request SET outcome='gone',status=410 WHERE id='release-ack-z'")
+        expect('release-ack')
+        for action, gap, lease, expected in (
+            ('beat', None, None, 'release-ack'),
+            ('next', 'L-meta-999', None, 'release-ack'),
+            ('next', None, None, None),
+            ('beat', None, self.lease, None),
+            ('next', self.gap, None, None),
+        ):
+            with self.subTest(action=action, gap=gap, lease=lease), desk.writer(self.work) as db:
+                with db:
+                    db.execute("DELETE FROM request WHERE id='unsettled'")
+                    db.execute('''INSERT INTO request(id,action,gap,lease,sent,floor)
+                        VALUES('unsettled',?,?,?,?,?)''', (action, gap, lease, self.now, self.now))
+                expect(expected)
 
     def test_recent_ack_or_unknown_unit_or_visible_reference_refuses(self):
         scope, custody = self.attempt_fixture()
