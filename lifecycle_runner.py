@@ -298,6 +298,14 @@ class Runner:
         desk._guard_stop(self.work)
         return value
 
+    def _recheck_preflight(self, job, stage, pin):
+        try:
+            self.publish.recheck_preflight(self.work, job, job['ready'], stage, pin)
+        finally:
+            # Another fetch can discover STOP during the local compatibility
+            # check, including when the assigned path has just landed.
+            desk._guard_stop(self.work)
+
     def _read_ready(self, job, stage):
         pin = self.publish.preflight(self.work, job, job['ready'], stage)
         if upstream.terminal_step(job['gap']):
@@ -328,7 +336,7 @@ class Runner:
         present = yield from self._before_write(job, partial(self.publish.find_push, self.work, job, commit))
         if type(present) is not bool:
             raise publisher.PublishError('fork readback did not establish exact ref status')
-        self.publish.require_preflight_pin(self.work, pin)
+        self._recheck_preflight(job, stage, pin)
         # Only a successful read can reach reservation. Once reserved, only
         # this owner turn may send; every restarted turn does readback only.
         with desk._journal(desk._desk_directory(self.work)) as db:
@@ -403,7 +411,7 @@ class Runner:
         if terminal:
             self._mark_pending(job, PARKED_PUBLICATION + STEP_TERMINAL)
             return
-        self.publish.require_preflight_pin(self.work, pin)
+        self._recheck_preflight(job, self.stage(job), pin)
         if not self._final_beat(job):
             return READ_RETRY_INTERVAL
         pending = {**job, 'phase': 'pr_pending', 'message': None}

@@ -765,6 +765,12 @@ def verify(work, job, stage, check_control=None):
             preparation.close()
 
 
+def _preflight_env():
+    env = _git_env()
+    env['PATH'] = f'{_tool("bash").parent}:{env["PATH"]}'
+    return env
+
+
 def preflight(work, job, ready, stage):
     """Check current accepted main with the trusted race.py compatibility rules."""
     work = Path(work)
@@ -772,8 +778,7 @@ def preflight(work, job, ready, stage):
     _ready(job, ready)
     _, attempt = _verified(stage, ready)
     base = _base(work)
-    env = _git_env()
-    env['PATH'] = f'{_tool("bash").parent}:{env["PATH"]}'
+    env = _preflight_env()
     _require(_git(base, 'remote', 'get-url', 'upstream').strip() == UPSTREAM.encode(),
              'trusted proof checkout upstream is not the fixed public repository')
     label = 'upstream preflight fetch'
@@ -781,8 +786,12 @@ def preflight(work, job, ready, stage):
                    deadline=GIT_FETCH, cwd=work.parent)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
-    out = _ok(result, label, error=ReadUnavailable)
-    current = _digest(out)
+    current = _digest(_ok(result, label, error=ReadUnavailable))
+    _check_preflight_at(work, job, ready, stage, attempt, current, env)
+    return current
+
+
+def _check_preflight_at(work, job, ready, stage, attempt, current, env):
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
     # Ordinary race.py --ready checks accepted Git only, with no GitHub credentials.
@@ -800,14 +809,17 @@ def preflight(work, job, ready, stage):
         raise Settled(f'assigned path already exists on accepted main at {current}')
     _require(report.get('present') is False, 'upstream preflight did not establish path status')
     _require(report.get('checked_base') == job['base'], 'upstream preflight did not validate the checked base')
-    return current
 
 
-def require_preflight_pin(work, pin):
-    """Do not use a read plan after another fetch advanced the accepted ref."""
+def recheck_preflight(work, job, ready, stage, pin):
+    """Apply trusted compatibility to an accepted advance without fetching again."""
     current = _digest(_git(_base(work), 'rev-parse', '--verify', UPSTREAM_REF))
-    if current != pin:
-        raise ReadUnavailable('accepted upstream changed during publication readback')
+    if current == pin:
+        return
+    stage = _stage(work, stage)
+    _ready(job, ready)
+    _, attempt = _verified(stage, ready)
+    _check_preflight_at(work, job, ready, stage, attempt, current, _preflight_env())
 
 
 def _verified(stage, ready):

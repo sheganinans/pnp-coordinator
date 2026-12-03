@@ -572,7 +572,8 @@ class LocalCommit(unittest.TestCase):
             root = Path(tmp)
             base = root / '.workdir' / 'proofs'
             base.mkdir(parents=True)
-            shutil.copyfile(race.ROOT / 'proof.sh', root / 'proof.sh')
+            for name in ('proof.sh', 'race.py', 'check.py', 'brief.py', '_upstream_controls.py'):
+                shutil.copyfile(race.ROOT / name, root / name)
 
             def git(*args):
                 return subprocess.check_output(['git', '-C', base, *args]).decode().strip()
@@ -582,6 +583,7 @@ class LocalCommit(unittest.TestCase):
                 'commit', '--allow-empty', '-qm', 'base')
             pin = git('rev-parse', 'HEAD')
             git('update-ref', 'refs/remotes/upstream/main', pin)
+            git('remote', 'add', 'upstream', publish.UPSTREAM)
             receipt, ready = root / 'receipt.json', root / 'ready.json'
             receipt.write_bytes(candidate(pin)['receipt'])
             ready.write_text(json.dumps(readiness(pin)))
@@ -593,19 +595,59 @@ class LocalCommit(unittest.TestCase):
                 submit = race.preflight(args)
                 self.assertFalse(submit['present'])
                 self.assertEqual(submit['checked_base'], pin)
+                work = root / '.workdir'
+                job, record = candidate(pin), readiness(pin)
+                stage = publish._stage(work, work / 'verify' / 'compat', create=True)
+                attempt = stage / 'attempt.local'
+                (attempt / 'tree').mkdir(parents=True)
+                (attempt / 'checker-receipt.json').write_bytes(job['receipt'])
+                publish._save_json(stage / 'publisher-ready.json', {'attempt': attempt.name, 'ready': record})
+                execute = publish._exec
+                preflight_calls = []
+
+                def local_exec(argv, label, env, **options):
+                    if 'preflight' in label:
+                        preflight_calls.append(label)
+                    if label == 'upstream preflight fetch':
+                        self.assertEqual(preflight_calls, [label], 'unexpected second remote fetch')
+                        return 0, (pin + '\n').encode(), b''
+                    return execute(argv, label, env, **options)
+
+                with (patch.object(publish, '_exec', side_effect=local_exec),
+                      patch.object(publish, '_tool', side_effect=lambda name: Path(shutil.which(name)).resolve())):
+                    checked = publish.preflight(work, job, record, stage)
+                    self.assertEqual(checked, pin)
+                    publish.recheck_preflight(work, job, record, stage, checked)
+                    unrelated = base / 'lean/PEqualNP/Outside/L_meta_1.lean'
+                    unrelated.parent.mkdir(parents=True)
+                    unrelated.write_bytes(SOURCE)
+                    git('add', str(unrelated))
+                    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                        'commit', '-qm', 'unrelated accepted proof')
+                    advanced = git('rev-parse', 'HEAD')
+                    git('update-ref', publish.UPSTREAM_REF, advanced)
+                    publish.recheck_preflight(work, job, record, stage, checked)
+                    self.assertEqual(json.loads((stage / 'race-submit.json').read_bytes())['upstream'], advanced)
+
+                    toolchain = base / 'lean/lean-toolchain'
+                    toolchain.write_text('changed toolchain\n')
+                    git('add', str(toolchain))
+                    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
+                        'commit', '-qm', 'incompatible runtime change')
+                    git('update-ref', publish.UPSTREAM_REF, git('rev-parse', 'HEAD'))
+                    with self.assertRaisesRegex(publish.PublishError, 'upstream compatibility preflight'):
+                        publish.recheck_preflight(work, job, record, stage, checked)
+                    self.assertIn('checker/build inputs changed', (stage / 'preflight.log').read_text())
+                self.assertEqual(preflight_calls, ['upstream preflight fetch'] + ['upstream compatibility preflight'] * 3)
 
                 target = base / PATH
-                target.parent.mkdir(parents=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(SOURCE)
                 git('add', PATH)
                 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.net',
                     'commit', '-qm', 'accepted')
                 args.ref = git('rev-parse', 'HEAD')
                 git('update-ref', 'refs/remotes/upstream/main', args.ref)
-                with patch.object(publish, '_tool', return_value=Path(shutil.which('git')).resolve()):
-                    publish.require_preflight_pin(root / '.workdir', args.ref)
-                    with self.assertRaisesRegex(publish.ReadUnavailable, 'accepted upstream changed'):
-                        publish.require_preflight_pin(root / '.workdir', pin)
                 self.assertTrue(race.preflight(args)['present'])
             # The staging path must stop on this accepted ref, even though the
             # candidate was pinned before the other proof landed.

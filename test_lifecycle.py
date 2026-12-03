@@ -527,9 +527,9 @@ class Lifecycle(unittest.TestCase):
                        ("2" * 24, GAP, old, self.now - 60, self.now - 60))
         self.advance(runner)
         self.assertEqual([call[0] for call in calls.mock_calls], [
-            "verify", "preflight", "make_commit", "find_push", "require_preflight_pin",
+            "verify", "preflight", "make_commit", "find_push", "recheck_preflight",
             "send_push", "find_push", "preflight", "find_pr", "find_push", "confirm_actor",
-            "require_preflight_pin", "beat", "create_pr", "confirm_pr",
+            "recheck_preflight", "beat", "create_pr", "confirm_pr",
         ])
         calls.beat.assert_called_once_with("beat", {"lease": lease})
         status = self.inspect(cap)
@@ -537,6 +537,16 @@ class Lifecycle(unittest.TestCase):
         self.now += 30
         timings = lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]
         self.assertEqual(timings, {"queue": 0, "checker": 0, "pass_to_pr": desk.SPACING})
+
+    def test_late_incompatible_accepted_advance_blocks_before_reservation(self):
+        runner, calls, _, cap = self.ready_runner(ready_only=True)
+        calls.recheck_preflight.side_effect = publisher.PublishError("upstream compatibility preflight failed")
+        self.advance(runner)
+        self.assertEqual(self.inspect(cap)["phase"], "blocked")
+        self.assertIsNone(self.query("SELECT commit_sha FROM lead_job")[0][0])
+        calls.preflight.assert_called_once()
+        calls.find_push.assert_called_once()
+        calls.send_push.assert_not_called()
 
     def test_runner_does_not_reserve_push_for_previously_staged_fenced_gap(self):
         runner, calls, _, cap = self.ready_runner(ready_only=True)
