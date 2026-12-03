@@ -51,6 +51,50 @@ SSH_OPTIONS = ('-F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes '
                '-o ServerAliveInterval=10 -o ServerAliveCountMax=3')
 TOOLS = ('bash', 'git', 'node', 'env', 'cat', 'cmp', 'dirname', 'flock', 'ln', 'mkdir',
          'nice', 'realpath', 'rm', 'sleep')
+SPARSE_OUTSIDE = b'/*\n!/lean/PEqualNP/Outside/*\n'
+OUTSIDE_PATTERN = re.compile(rb'/lean/PEqualNP/Outside/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean')
+
+# Ask the same pinned guard the checker will run. Git supplies only files the
+# guard visits, with checkout filters applied at the frozen pin. No proof is
+# executed or judged here, and the guard still runs in the real checker.
+OUTSIDE_PROJECTION = '''
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { importClosure, MAX_BYTES } from '/guard.mjs';
+
+const [git, pin, judged] = process.argv.slice(1);
+const imports = JSON.parse(readFileSync(0, 'utf8'));
+const run = (args) => execFileSync(git, ['-C', '/tree', ...args], {
+  maxBuffer: MAX_BYTES + 1, stdio: ['ignore', 'pipe', 'pipe'],
+});
+const outside = new Set();
+const read = (module) => {
+  const path = `lean/${module.replaceAll('.', '/')}.lean`;
+  const parent = path.slice(0, path.lastIndexOf('/'));
+  let leaf, parentIsTree = false;
+  for (const line of run(['ls-tree', '-ltz', '--full-tree', pin, '--', path]).toString().split('\\0')) {
+    const tab = line.indexOf('\\t');
+    if (line.slice(tab + 1) === path) leaf = line.slice(0, tab).split(/\\s+/);
+    if (line.slice(tab + 1) === parent) parentIsTree = line.startsWith('040000 tree ');
+  }
+  // A missing leaf below an unverified ancestor may be reached via a symlink
+  // at checkout. Leave ambiguous layouts to the existing full preparation.
+  if (!parentIsTree) throw new Error('cannot project the module parent');
+  if (!leaf || !/^100(644|755)$/.test(leaf[0])) return null;
+  if (Number(leaf[3]) > MAX_BYTES) throw new Error('cannot project an oversized module');
+  if (path.startsWith('lean/PEqualNP/Outside/')) outside.add(`/${path}`);
+  const bytes = run([`--attr-source=${pin}`, 'cat-file', '--filters', `--path=${path}`, leaf[2]]);
+  return bytes.length <= MAX_BYTES ? bytes : null;
+};
+try {
+  importClosure(imports, read, judged);
+} catch (error) {
+  // A guard refusal needs only the inputs visited before it. The actual
+  // checker will reproduce it, after its earlier gap and source checks.
+  if (error?.constructor?.name !== 'Refused') throw error;
+}
+process.stdout.write([...outside].sort().map((path) => `${path}\\n`).join(''));
+'''
 
 
 class PublishError(RuntimeError):
@@ -397,7 +441,26 @@ def _lock_full_preparation(lock, control):
     raise CheckCancelled('isolated checker cancelled before sandbox; no verdict')
 
 
-def _prepare(work, attempt, job, gap, runtime):
+def _sparse_outside(work, base, tree, pin, gap, bwrap):
+    objects = work / 'verifier-objects.git/objects'
+    guard = base / '.github/scripts/outside-guard.mjs'
+    argv = [bwrap, '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
+            '--new-session', '--clearenv', '--ro-bind', STORE, STORE, '--dev', '/dev', '--tmpfs', '/tmp',
+            '--dir', '/tmp/home', '--ro-bind', tree, '/tree', '--ro-bind', objects, objects,
+            '--ro-bind', guard, '/guard.mjs']
+    for key, value in {**_git_env(), 'HOME': '/tmp/home', 'GIT_ALLOW_PROTOCOL': ''}.items():
+        argv += ['--setenv', key, value]
+    argv += ['--remount-ro', '/', '--chdir', '/', '--', _tool('node'), '--input-type=module', '-e',
+             OUTSIDE_PROJECTION, _tool('git'), pin, gap['module']]
+    code, patterns, _ = _exec(argv, 'pinned Outside projection', {}, deadline=GIT_LOCAL,
+                              data=json.dumps(gap['imports']).encode(), output_limit=64 * 1024)
+    paths = patterns.splitlines()
+    if code != 0 or not all(OUTSIDE_PATTERN.fullmatch(path) for path in paths):
+        return None
+    return SPARSE_OUTSIDE + b''.join(path + b'\n' for path in paths)
+
+
+def _prepare(work, attempt, job, gap, runtime, bwrap=None):
     base = _base(work)
     pin = _sha(job['base'])
     verifier = _digest(_git(base, 'rev-parse', '--verify', 'HEAD^{commit}', label='trusted verifier HEAD read'))
@@ -413,14 +476,16 @@ def _prepare(work, attempt, job, gap, runtime):
     _git(tree, 'merge-base', '--is-ancestor', verifier, UPSTREAM_REF, label='trusted verifier ancestry check')
     if _git(tree, 'ls-tree', '-z', accepted, '--', gap['file'], label='accepted candidate path check'):
         raise Settled(f'assigned path already exists on accepted main at {accepted}')
-    # Ordinary Mathlib/Defs candidates never need accepted Outside files. Keep the
-    # complete index/objects for the checker's base and one-file diff checks.
-    if only_core_imports(gap['imports']):
-        _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
-             data=b'/*\n!/lean/PEqualNP/Outside/*\n', label='candidate sparse checkout setup')
-    _git(tree, 'checkout', '--quiet', '--detach', pin, deadline=GIT_CANDIDATE_CHECKOUT, label='candidate checkout')
+    # Sparse checkouts still retain the full pinned Git index and object graph
+    # for base compatibility and the candidate's one-file diff checks.
     _require(not _git(tree, 'ls-tree', '-z', pin, '--', gap['file'], label='frozen candidate path check'),
              'assigned path already exists at the frozen base')
+    patterns = (SPARSE_OUTSIDE if only_core_imports(gap['imports'])
+                else _sparse_outside(work, base, tree, pin, gap, bwrap))
+    if patterns is not None:
+        _git(tree, 'sparse-checkout', 'set', '--no-cone', '--stdin',
+             data=patterns, label='candidate sparse checkout setup')
+    _git(tree, 'checkout', '--quiet', '--detach', pin, deadline=GIT_CANDIDATE_CHECKOUT, label='candidate checkout')
     source = tree / gap['file']
     _require(source.parent.resolve() == source.parent and not os.path.lexists(source),
              'staged proof path is redirected or already exists')
@@ -568,8 +633,8 @@ def verify(work, job, stage, check_control=None):
         bwrap, runtime = _sandbox_runtime(work)
         gap = _gap(job)
         start = time.monotonic()
-        # A full pinned tree can materialize tens of thousands of Outside files.
-        # Queue those preparations without holding the verifier rotation lock.
+        # Non-core checks can fall back to a full pinned tree if the guard
+        # cannot project it. Queue them without holding the rotation lock.
         if not only_core_imports(gap['imports']):
             preparation = (work / 'verifier-prepare.lock').open('ab')
             _lock_full_preparation(preparation, check_control)
@@ -579,7 +644,7 @@ def verify(work, job, stage, check_control=None):
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise PublishError('trusted verifier is rotating; no candidate was judged') from None
-            verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime)
+            verifier, tree, meta, receipt = _prepare(work, attempt, job, gap, runtime, bwrap)
             desk._guard_stop(work)
             backing = Path(tempfile.mkdtemp(prefix='defs.', dir=attempt))
             try:

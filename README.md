@@ -357,6 +357,8 @@ Each ordinary build preflight has 20 minutes plus four minutes per Outside modul
 
 The preflight requires trusted Bubblewrap with `--tmp-overlay` at `.workdir/lifecycle-bwrap/bin/bwrap` (`PNP_BWRAP` may name another trusted absolute executable), a clean compatible accepted verifier checkout, and the pinned Lean runtime. Root the installed Nix output with `nix-store --add-root "$PWD/.workdir/lifecycle-bwrap" --indirect -r /nix/store/EXACT-BUBBLEWRAP-OUTPUT`. Each sandbox sees read-only source and accepted-only Git objects, the exact frozen bytes, and the minimum posted target; it has no host home, desk ledger, receipt, credentials, or network. A verified preflight reuses the warmed verifier's `PEqualNP.Defs` outputs as a read-only backing layer. Its writes go to a private disposable overlay; neither candidate outputs nor the diagnostic artifact cache are shared. Omp proof agents themselves are same-user collaborators, **not** OS-isolated sandboxes.
 
+Within `Outside`, candidate preparation materializes only the exact import closure computed by the frozen pin's own guard in a read-only sandbox. It retains the complete Git index and accepted objects, so one-file diff, statement, import and dependency checks are unchanged. An unavailable projection falls back to serialized full preparation; a failed closure still reaches the normal pinned guard, never an invented dependency set. This avoids copying the entire accepted `Outside` tree into every checker attempt.
+
 In Main's Python eval load `%load lead_tools.py`. For a `ready` run call `print(mount_lead(RUN))`, mount only that returned name on the corresponding native proof lead, and describe its completion actions:
 
 | Action | Lead input and meaning |
