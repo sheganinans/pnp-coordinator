@@ -124,6 +124,26 @@ class ArchiveStorageTests(unittest.TestCase):
         self.assertEqual(self._history(), expected)
         self.assertEqual((self.work / storage.HISTORY_NAME).stat().st_mode & 0o777, 0o600)
 
+    def test_root_only_history_attests_uuid_and_keeps_archive_guard(self):
+        mount_id, device = self._actual_identity(Path('/'))
+        root = _row(Path('/'), mount_id, device, 'root-uuid')
+        stats = SimpleNamespace(f_frsize=512, f_bsize=4096, f_blocks=100, f_bfree=40, f_bavail=30,
+                                f_files=200, f_ffree=90, f_favail=80)
+        with patch.object(storage, '_findmnt_output', return_value=_output(root)) as findmnt, \
+                patch.object(storage.os, 'fstatvfs', return_value=stats):
+            storage.record_storage(self.work, None, now=100, root_uuid='root-uuid')
+            self.assertEqual(self._history(), [
+                dict(timestamp=100, uuid='root-uuid', mountpoint='/', bytes_total=51200,
+                     bytes_free=20480, bytes_available=15360, inodes_total=200,
+                     inodes_free=90, inodes_available=80)])
+            before = (self.work / storage.HISTORY_NAME).read_bytes()
+            findmnt.return_value = _output(dict(root, uuid='wrong-uuid'))
+            with self.assertRaisesRegex(ValueError, 'root-only storage UUID'):
+                storage.record_storage(self.work, None, now=101, root_uuid='root-uuid')
+            self.assertEqual((self.work / storage.HISTORY_NAME).read_bytes(), before)
+            with self.assertRaisesRegex(ValueError, 'non-root'):
+                storage.archive_mount(Path('/'), 'root-uuid')
+
     def test_trims_age_and_rows_and_retains_uuid_across_mountpoints(self):
         archive = self._sampling_fixtures()
         with patch.object(storage, '_HISTORY_AGE', 10), patch.object(storage, '_HISTORY_ROWS', 5):

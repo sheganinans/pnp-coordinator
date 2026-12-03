@@ -109,11 +109,14 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
         return count
 
 
-def _sample_storage(work, path, uuid, extra):
+def _sample_storage(work, path, uuid, extra, *, root_uuid=None):
     work = work.resolve(strict=True)
     with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
-        mount = archive_storage.archive_mount(path, uuid)
-        archive_storage.record_storage(work, mount, now=time.time(), extra_mounts=extra)
+        if root_uuid is not None:
+            archive_storage.record_storage(work, None, now=time.time(), root_uuid=root_uuid)
+        else:
+            mount = archive_storage.archive_mount(path, uuid)
+            archive_storage.record_storage(work, mount, now=time.time(), extra_mounts=extra)
 
 
 def main():
@@ -122,17 +125,21 @@ def main():
     parser.add_argument('--limit', type=int, default=BATCH, choices=range(1, 101), metavar='1..100')
     parser.add_argument('--storage-mount', type=Path, help='additional monitored filesystem mountpoint')
     parser.add_argument('--storage-uuid', help='exact expected UUID for --storage-mount')
+    parser.add_argument('--storage-root-uuid', help='sample only the work filesystem on this exact root UUID')
     parser.add_argument('--sample-mount', type=Path, action='append', default=[])
     args = parser.parse_args()
     if (args.storage_mount is None) != (args.storage_uuid is None) or args.sample_mount and args.storage_mount is None:
         parser.error('storage history requires both --storage-mount and --storage-uuid')
+    if args.storage_root_uuid is not None and args.storage_mount is not None:
+        parser.error('root-only storage history cannot also select an archive mount')
     if args.mode == 'watch':
         print('prune ready', flush=True)
     last_storage_fault = None
     while True:
-        if args.storage_mount is not None and args.mode != 'plan':
+        if (args.storage_mount is not None or args.storage_root_uuid is not None) and args.mode != 'plan':
             try:
-                _sample_storage(desk.WORK, args.storage_mount, args.storage_uuid, args.sample_mount)
+                _sample_storage(desk.WORK, args.storage_mount, args.storage_uuid, args.sample_mount,
+                                root_uuid=args.storage_root_uuid)
                 last_storage_fault = None
             except (desk.DeskError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 fault = f'prune fault: storage sample unavailable ({type(exc).__name__})'

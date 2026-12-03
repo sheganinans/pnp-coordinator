@@ -238,8 +238,12 @@ def _write_history(dirfd, rows, now):
             os.unlink(_HISTORY_TMP, dir_fd=dirfd)
 
 
-def record_storage(work: Path, archive: Mount, *, now: float, extra_mounts: Iterable[Path] = ()) -> None:
-    """Sample each distinct mount and publish one atomic history update per pass."""
+def record_storage(work: Path, archive: Mount | None, *, now: float,
+                   extra_mounts: Iterable[Path] = (), root_uuid: str | None = None) -> None:
+    """Sample attested mounts; root-only telemetry never relaxes archive placement."""
+    if (archive is None and (not isinstance(root_uuid, str) or not _uuid(root_uuid))) or (
+            archive is not None and root_uuid is not None):
+        raise ValueError('root-only storage history requires an explicit root UUID without an archive')
     if not _timestamp(now):
         raise ValueError('storage sample requires a finite nonnegative timestamp')
     with _directory(work) as work_fd:
@@ -249,7 +253,10 @@ def record_storage(work: Path, archive: Mount, *, now: float, extra_mounts: Iter
         fcntl.flock(work_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source = _mount_for(work, exact=False)
         _require_fd(work_fd, source)
-        if source.device == archive.device or source.uuid == archive.uuid:
+        if archive is None:
+            if source.path != Path('/') or source.uuid != root_uuid:
+                raise ValueError('root-only storage UUID disagrees with the work filesystem')
+        elif source.device == archive.device or source.uuid == archive.uuid:
             raise ValueError('archive must be a separate filesystem from work')
         with _bound(source):
             samples = [_sample(work_fd, source, now)]
@@ -267,7 +274,8 @@ def record_storage(work: Path, archive: Mount, *, now: float, extra_mounts: Iter
                     samples.append(_sample(fd, mount, now))
             seen[mount.path] = mount
 
-        add(archive)
+        if archive is not None:
+            add(archive)
         for index, path in enumerate(extra_mounts):
             if index >= _EXTRA_LIMIT:
                 raise ValueError('too many extra mounts for storage sampling')
