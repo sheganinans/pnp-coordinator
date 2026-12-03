@@ -180,7 +180,7 @@ An exact terminal target or ended grant cancels only its own Research check. Ter
 
 ### Shared search tools
 
-Leads and their specialists may use optional local tools from assigned scratch without asking Main. Future briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` when the local suite directory is accessible. Pass the available paths and bounds to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
+Leads and their specialists may use optional local tools from assigned scratch without asking Main. Briefs list `PYSAT_PYTHON` for an explicitly selected executable and `PROOF_TOOLS_BIN` when the local suite directory is accessible. They advertise solver Python only when its launcher is executable. Pass the available paths and bounds to specialists. Main provisions the cache outside grant preparation, dispatch and the trusted checker. Never install packages per grant, modify a shared environment or wait for a missing tool.
 
 Provision once from the coordinator root, after installing the pinned Lean runtime above. The CaDiCaL 2.1.2 CLI is already bundled with that runtime; the Python environment pins the existing PySAT release (including its separate CaDiCaL and Glucose backends) and its only required dependency.
 

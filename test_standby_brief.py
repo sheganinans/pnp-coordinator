@@ -79,6 +79,23 @@ class StandbyBriefTests(unittest.TestCase):
                         self.assertNotIn("PYSAT_PYTHON=", rendered)
                         self.assertNotIn("--shared-dag", rendered)
 
+            bin_dir = root / ".workdir/search-tools/nix-21a67dc47014/bin"
+            bin_dir.mkdir(parents=True)
+            launcher = bin_dir / "solver-python"
+            with patch.object(brief, "__file__", str(root / "brief.py")):
+                for target in (None, blocked, entrypoint):
+                    with self.subTest(solver_launcher=target):
+                        if target is not None:
+                            launcher.symlink_to(target)
+                        rendered, _ = render(PAIR)
+                        self.assertIn(f"PROOF_TOOLS_BIN={shlex.quote(str(bin_dir))}", rendered)
+                        invocation = '"$PROOF_TOOLS_BIN/solver-python" search.py'
+                        if target == entrypoint:
+                            self.assertIn(invocation, rendered)
+                        else:
+                            self.assertNotIn(invocation, rendered)
+                        launcher.unlink(missing_ok=True)
+
             lower, anchors = render(f"¬ ({PAIR})")
             self.assertIn("**Reduction-first lead:**", lower)
             self.assertIn("cheapest premise that could rule out the transfer", lower)

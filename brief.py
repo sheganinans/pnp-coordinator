@@ -677,6 +677,13 @@ def brief(args):
                 "or arithmetic constraints, nauty `labelg`/`bliss` for graph canonicalization, "
                 "and `drat-trim`/`lrat-check` for CNF certificates.",
             ])
+            solver_python = proof_bin / "solver-python"
+            if solver_python.is_file() and os.access(solver_python, os.X_OK):
+                sections.append(
+                    'Use `"$PROOF_TOOLS_BIN/solver-python" search.py` for SymPy/FLINT, NetworkX, NumPy/SciPy, '
+                    'HiGHS, PySAT, pycosat, Z3/cvc5 Python bindings or OR-Tools. BLAS/OpenMP start at one '
+                    'thread; set solver-specific thread counts explicitly. This is for search, not the trusted checker.'
+                )
         sections.extend([
             "Replay synthesized witnesses under the exact gate basis, size rule and posted semantics. "
             "Preserve marked vertices, colors and input roles when reducing graph symmetries.",
