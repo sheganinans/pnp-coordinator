@@ -48,6 +48,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import selectors
 import sqlite3
 import stat
 import subprocess
@@ -67,6 +68,9 @@ WORK = Path(__file__).resolve().parent / ".workdir"
 SPACING = 5
 REQUEST_TIMEOUT = 30
 INTAKE_TIMEOUT = 15
+_LEASE_ORIGIN = "https://pequalnp.com"
+_LEASE_REPLY_LIMIT = 2 * 1024 * 1024
+_LEASE_TRAILER_LIMIT = 128 * 1024  # curl's HTTP header limit plus the status delimiter.
 BEAT_INTERVAL = 600
 POLL_INTERVAL = 5
 SLOW_SIGNAL = 600
@@ -586,14 +590,54 @@ def send(action, params):
         if not re.fullmatch(rb"[1-5][0-9]{2}", status):
             raise OSError("intake response unavailable")
         return Reply(int(status), None, body)
-    with closing(http.client.HTTPSConnection("pequalnp.com", timeout=REQUEST_TIMEOUT)) as conn:
-        conn.request("POST", f"/desk/{action}?{urlencode(params)}")
-        response = conn.getresponse()
-        try:
-            body = response.read()
-        except (OSError, http.client.HTTPException):
-            body = None
-        return Reply(response.status, response.getheader("Retry-After"), body)
+    if action not in ("beat", "release", "lease"):
+        raise ValueError("invalid desk action")
+    method = "GET" if action == "lease" else "POST"
+    url = f"{_LEASE_ORIGIN}/desk/{action}?{urlencode({'model': 'gpt-6.2-sol', **params})}"
+    command = ["curl", "-q", "--proto", "=https", "--http1.1", "--silent", "--noproxy", "*",
+               "--request", method, "--max-time", str(REQUEST_TIMEOUT),
+               "--max-filesize", str(_LEASE_REPLY_LIMIT),
+               "--write-out", "\n%{response_code}\n%header{retry-after}\n", "--config", "-"]
+    if method == "POST":
+        command.extend(("--header", "Content-Length: 0"))
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    wire_limit = _LEASE_REPLY_LIMIT + _LEASE_TRAILER_LIMIT
+    payload = bytearray()
+    try:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env={"PATH": os.environ.get("PATH", "")}) as child:
+            try:
+                assert child.stdin is not None and child.stdout is not None
+                # Only the small, URL-encoded request goes down stdin, never into argv.
+                child.stdin.write(f'url = "{url}"\n'.encode("ascii"))
+                child.stdin.close()
+                with selectors.DefaultSelector() as ready:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not ready.select(remaining):
+                            raise TimeoutError
+                        chunk = os.read(child.stdout.fileno(), min(65536, wire_limit + 1 - len(payload)))
+                        if not chunk:
+                            break
+                        payload.extend(chunk)
+                        if len(payload) > wire_limit:
+                            raise OSError
+                if child.wait(timeout=max(0, deadline - time.monotonic())):
+                    raise OSError
+            finally:
+                if child.returncode is None:
+                    child.kill()
+    except (OSError, subprocess.SubprocessError):
+        # A status or body from a failed transfer cannot settle the pending effect.
+        raise OSError("desk response unavailable") from None
+    parts = payload.rsplit(b"\n", 3)
+    if len(parts) != 4 or parts[3] or not re.fullmatch(rb"[1-5][0-9]{2}", parts[1]):
+        raise OSError("desk response unavailable")
+    body, status, retry_after, _ = parts
+    if len(body) > _LEASE_REPLY_LIMIT:
+        raise OSError("desk response unavailable")
+    return Reply(int(status), retry_after.decode("latin-1") or None, bytes(body))
 
 
 def lease_info(data):
