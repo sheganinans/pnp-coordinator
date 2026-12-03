@@ -257,14 +257,15 @@ Replay takes a regular file up to 1 MiB, six primary inputs and 16,384 gates. Th
 Example from assigned scratch, using `PYSAT_PYTHON` from the brief:
 
 ```sh
-timeout 60s prlimit --as=268435456: --fsize=67108864: -- env -u LD_LIBRARY_PATH "$PYSAT_PYTHON" search.py
+timeout 60s prlimit --cpu=55:55 --as=268435456:268435456 --fsize=67108864:67108864 \
+  -- env -u LD_LIBRARY_PATH "$PYSAT_PYTHON" search.py
 ```
 
-Set search limits on the command (`prlimit`) or in a subshell (`(ulimit -v …; exec command)`). A bare `ulimit` in a persistent tool shell also caps later Lean builds and can make Lake fail to create threads.
+Put resource limits on the launched command. Omp's managed shell can show a builtin `ulimit` setting that is not inherited by an external child, even inside a subshell. Do not change the shell's limits. Read the child's effective limits when diagnosing a resource failure; use `/proc/<pid>/status` `VmHWM` for that process image or an exact owned cgroup's peak for the whole job. `ru_maxrss` can carry a pre-exec high-water mark and is not enough to establish either measurement.
 
 CPU-bound searches use one thread and `nice -n 10`, below checker priority. Under reported host runnable contention, coordinate the Worker and its specialists to run at most one CPU-bound process or thread per proof tree, including pool workers; remote reasoning can remain parallel. Prioritize the deciding search without changing checker priority, proof-slot/model concurrency caps, persistent-shell limits, lease deadlines or release rules. Attribute processes to exact live scopes before changing their priority; never signal or reprioritize an unbound process on load alone.
 
-Apply the same bounds when running a PySAT script. Choose limits within the inherited hard limits (`ulimit -Hv` for virtual memory in KiB); the example allows 256 MiB of memory and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
+Apply the same bounds when running a PySAT script. Choose limits within the child's inherited hard limits; the example allows 55 CPU seconds, 256 MiB of address space and 64 MiB per output file. Record the actual solver (for example, PySAT `cadical195` or `glucose4`), version, command, exact input or a reproducible generator, and result. Replay SAT models against the original hypotheses, not just the CNF. Timeout, killed jobs, or `UNKNOWN` exclude nothing; a CNF certificate establishes only its encoded instance, not Lean acceptance.
 
 For a real tool blocker or a repeated workaround, the lead adds one short finding to the existing `work.md`: exact command and version, error or result, a reproducible input or scratch reference, and the verified workaround and its limits when available. Do not log routine tool use or attach tool notes to unrelated handoffs.
 
