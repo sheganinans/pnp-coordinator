@@ -261,6 +261,75 @@ class Lifecycle(unittest.TestCase):
                          {fenced: "pr_wait", GAP: "ready", "L-meta-43": "ready", prior: "pushed"})
         self.assertEqual(calls.verify.call_count, 2)
 
+    def test_waiting_publication_does_not_starve_later_ready_candidate(self):
+        runner, _, _, _ = self.ready_runner()
+        lease, _ = self.grant(2, "L-meta-43")
+        run = self.run_dir("L-meta-43")
+        cap = lifecycle.issue(self.work, "L-meta-43", lease, run, BASE, now=self.now)
+        self.ack(run, "L-meta-43")
+        self.write_candidate(run)
+        self.submit(cap)
+        second = next(job for job in self.jobs() if job["gap"] == "L-meta-43")
+        self.assertTrue(self.transition(second, "checking"))
+        self.assertTrue(self.transition({**second, "phase": "checking"}, "ready", ready={"git_blob": "f" * 40}))
+        visited = []
+
+        class ImmediatePool:
+            def __init__(self, *_):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def submit(self, function, *args):
+                from concurrent.futures import Future
+                future = Future()
+                future.set_result(function(*args))
+                return future
+
+        def tick(_):
+            if len(visited) == 3:
+                raise InterruptedError
+
+        with (patch("lifecycle_runner.ThreadPoolExecutor", ImmediatePool),
+              patch.object(runner, "advance", side_effect=lambda job: visited.append(job["gap"])),
+              patch("lifecycle_runner.lifecycle.terminal_targets", return_value=[]),
+              patch("lifecycle_runner.time.sleep", side_effect=tick),
+              self.assertRaises(InterruptedError)):
+            runner.run(2)
+        self.assertEqual(visited, [GAP, "L-meta-43", GAP])
+
+    def test_final_beat_reserves_normal_transport_spacing(self):
+        runner, calls, lease, cap = self.ready_runner()
+        self.dispatch("next", lambda *_: desk.Reply(200, None, b'{"gap":null}'), hard=False)
+        sent = self.now
+
+        def wait(seconds):
+            self.assertEqual(seconds, desk.SPACING)
+            with self.assertRaisesRegex(desk.DeskError, "another desk command"):
+                with desk.writer(self.work):
+                    self.fail("final-beat transport reservation was lost")
+            self.now += seconds
+
+        with patch("lifecycle_runner.time.sleep", side_effect=wait):
+            runner.advance(self.job())
+        self.assertEqual(self.now, sent + desk.SPACING)
+        calls.beat.assert_called_once_with("beat", {"lease": lease})
+        self.assertEqual(self.inspect(cap)["phase"], "submitted")
+
+    def test_final_beat_does_not_hold_transport_through_server_backpressure(self):
+        runner, calls, _, cap = self.ready_runner()
+        self.dispatch("next", lambda *_: desk.Reply(429, None, b'{"retry_after_s":20}'), hard=False)
+        with patch("lifecycle_runner.time.sleep") as wait:
+            runner.advance(self.job())
+        wait.assert_not_called()
+        calls.beat.assert_not_called()
+        calls.create_pr.assert_not_called()
+        self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
+
     def test_runner_requires_exact_beat_then_creates_and_queues_submitted(self):
         notices = StringIO()
         with redirect_stdout(notices):
@@ -290,9 +359,6 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(desk.main(["drain"], work=self.work, clock=lambda: self.now), 0)
         self.assertTrue(desk.status(self.work, self.now)["intake_armed"])
         self.assertEqual(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker, "draining")
-        self.now = sent + 4
-        runner.advance(self.job())
-        calls.beat.assert_not_called()
         self.now = sent + 5
         # A still-unresolved release for the superseded generation of this
         # same gap must not fence this generation's final beat and PR.

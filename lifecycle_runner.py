@@ -131,8 +131,16 @@ class Runner:
             desk._guard_stop(self.work)
             with desk.writer(self.work) as db:
                 a = self._can_write_remote(db, job)
-                if a is None or self.clock() < desk._turn_at(db, a['not_before']):
+                if a is None:
                     return False
+                delay = desk._turn_at(db, a['not_before']) - self.clock()
+                if delay > desk.SPACING:
+                    return False
+                if delay > 0:
+                    # Reserve only the normal transport interval, not a long
+                    # server cooldown. Intake cannot steal every final-beat turn.
+                    time.sleep(delay)
+                    desk._guard_stop(self.work)
                 now = self.clock()
                 if desk._schedule_plan(desk.status(self.work, now, _read_ref=False), now).blocker == 'release_queued':
                     return False
@@ -201,8 +209,7 @@ class Runner:
             self.change(pending, 'pushed', message=None)
 
     def _create(self, job, state):
-        if (self._parked(job) or state['turn_at'] > self.clock()
-                or job['gap'] in state.get('pending_on_active', ())):
+        if self._parked(job) or job['gap'] in state.get('pending_on_active', ()):
             return
         self.publish.preflight(self.work, job, job['ready'], self.stage(job))
         commit = job['commit_sha']
@@ -374,6 +381,8 @@ class Runner:
                 publication = None
                 ended = set()
                 recovery = {}
+                publication_turns = {}
+                publication_sequence = 0
                 next_survey = 0
                 targets = iter(())
                 probe = None
@@ -481,16 +490,22 @@ class Runner:
                             checking[job['lease']] = (self._check_identity(job), control,
                                                       pool.submit(self.verify, job, control))
                     if publication is None:
-                        job = None
-                        if not stopped:
-                            job = next((job for job in jobs
-                                        if job['phase'] not in (*decoder, lifecycle.CHECK_CANCELLING, *UNCERTAIN)
-                                        and job['gap'] not in pending
-                                        and job['lease'] not in checking and not self._parked(job)), None)
-                        if job is None:
-                            job = next((job for job in jobs if job['phase'] in UNCERTAIN and
-                                        recovery.get(job['lease'], 0) <= now), None)
-                        if job is not None:
+                        candidates = [
+                            job for job in jobs
+                            if (job['phase'] in UNCERTAIN
+                                and recovery.get(job['lease'], 0) <= now)
+                            or (not stopped and job['phase'] in ('ready', 'pushed', 'pr_wait')
+                                and job['gap'] not in pending and job['lease'] not in checking
+                                and not self._parked(job))
+                        ]
+                        current_publications = {self._check_identity(job) for job in jobs}
+                        publication_turns = {key: turn for key, turn in publication_turns.items()
+                                             if key in current_publications}
+                        if candidates:
+                            job = min(candidates, key=lambda item:
+                                      publication_turns.get(self._check_identity(item), -1))
+                            publication_sequence += 1
+                            publication_turns[self._check_identity(job)] = publication_sequence
                             if job['phase'] in UNCERTAIN:
                                 recovery[job['lease']] = now + RECOVERY_INTERVAL
                             publication = pool.submit(self.advance, job)
