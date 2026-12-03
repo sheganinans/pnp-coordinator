@@ -1430,7 +1430,7 @@ class DeskCommands(unittest.TestCase):
         self.assertNotIn("intake cadence reverted", log)
         self.assert_timing(resumed + 5, resumed + 5)
 
-    def test_captured_backlog_reply_keeps_60_second_floor_across_recovery_and_restart(self):
+    def test_captured_backlog_reply_keeps_60_second_floor_after_local_restart_recovery(self):
         start = self.now
         params = {"handle": desk.HANDLE}
         empty = reply({"gap": None, "retry_after_s": 600}, retry="900")
@@ -1439,10 +1439,9 @@ class DeskCommands(unittest.TestCase):
         item, = self.status()["pending"]
         self.assertEqual(item["status"], 200)
         self.assert_timing(start + 5, start + 60)
-        self.run_schedule(jumps=[], requests=[])
+        log = self.run_schedule(jumps=[], requests=[])
         self.assertTrue(self.status()["intake_armed"])
-        self.assertEqual(self.status()["pending"], [item])
-        self.assertEqual(self.cmd("recover", item["id"], code=1), "empty (60-second poll)")
+        self.assertIn(f"recovered saved reply for request {item['id']}: empty (60-second poll)", log)
         self.assertEqual(self.status()["pending"], [])
         self.assert_timing(start + 5, start + 60)
         self.run_schedule(
