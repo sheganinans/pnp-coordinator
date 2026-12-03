@@ -1,0 +1,12 @@
+[Unit]
+Description=PNP proof tree message review (shadow only)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/src/pnp/.workdir/tree-observer-production/target.env
+ExecStart=/nix/store/d69yn2v7lzyh29rykj0ldnih67xps5s0-python3-3.12.13/bin/python3.12 -IB %h/src/pnp/.workdir/tree-observer-production/live/ops/tree-shadow-cycle.py --work ${PNP_SHADOW_WORK} --sessions ${PNP_SHADOW_SESSIONS} --state %h/src/pnp/.workdir/tree-observer-production/reports --omp ${PNP_SHADOW_OMP} --model ${PNP_SHADOW_MODEL} --profile ${PNP_SHADOW_PROFILE}
+TimeoutStartSec=145
+Nice=15
+IOWeight=20
+UMask=0077
+NoNewPrivileges=yes
