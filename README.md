@@ -315,6 +315,12 @@ To record storage history without enabling automatic archival, add `--storage-mo
 
 On Main, the additional 250 GiB archive is `/mnt/pnp-ops-volumes/vol-0fe9571d88988d36b`, filesystem UUID `33904399-2c61-4037-a287-1fc671d9e8b8`; sample `/mnt/pnp-data` and `/mnt/pnp-workspace-archive` too. Automatic evidence movement remains disabled pending verified process visibility, task-subtree completion, crash recovery and historical-reader compatibility. Preserve the old archive and its links. Telemetry rollback removes only the storage flags from the existing pruner; retain the history.
 
+Sparse S3 archives contain allowlisted frozen candidates, operator notes, verification logs, manifests and exact accepted pins—not full checkouts, `.git`, Lake caches, runtimes, credentials or lease receipts. The private host contract is `~/.local/state/pnp/ops-workspace-archive.json`. `s3_archive_store.publish` conditionally creates SHA-256-addressed AES256 objects, records a non-null version ID and verifies a full GET of that exact version. Its caller enforces the contract's initial write floor; the store never deletes local data.
+
+`workspace_archive.py plan|apply|watch` checks confirmed release ACKs older than the ordinary retention floor. It archives at most one scope per five-minute sweep, shares `desk/run-prune.lock` with ordinary cleanup, verifies member restoration and S3 version bytes, then rechecks ledger, unit custody, mounts, processes, tree identity and unique contents before removing only a rebuildable cold checker tree. Notes, frozen bytes, evidence and historical paths remain local. Unknown process visibility permits upload but fences deletion; copy/GET failures also retain all originals. Rollback stops only this archive watcher, not proof services or the existing pruner.
+
+The persistent low-priority service recipe is `ops/pnp-ec2-workspace-archive.service`; enable that absolute unit path with `systemctl --user enable --now`. On this host only, an otherwise uninspectable process set can be checked afresh through the root-owned `/run/pnp-archive-visibility.sock`. The client requires the exact canonical run/stage pair and a root peer, and accepts only a fresh exact `clear` response; busy, unavailable or malformed responses retain the tree. The broker grants no mutation or sudo authority.
+
 ## Lead-owned completion
 
 Under the current owner's live mandate, adopt `pnp-ec2-lifecycle.service` on EC2; with Omp supervision elsewhere, start one `pnp-lifecycle` service:

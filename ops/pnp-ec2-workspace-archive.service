@@ -1,0 +1,20 @@
+[Unit]
+Description=PNP guarded sparse workspace evidence archive
+After=network-online.target
+ConditionPathExists=/home/ace/.local/state/pnp/ops-workspace-archive.json
+
+[Service]
+Type=exec
+WorkingDirectory=/home/ace/src/pnp/.workdir/omp-live-rollback
+Environment=PATH=/home/ace/.local/state/pnp/runtime/git/bin:/home/ace/.local/state/pnp/runtime/python/bin:/run/current-system/sw/bin
+Environment=AWS_REGION=us-east-2 AWS_DEFAULT_REGION=us-east-2
+UMask=0077
+IOSchedulingClass=idle
+ExecStart=/home/ace/.local/state/pnp/runtime/python/bin/python3 -u workspace_archive.py watch --bucket pnp-main-workspace-archive-743702012387-us-east-2 --prefix workspace-archives/v1 --expected-bucket-owner 743702012387 --aws /home/ace/.local/state/pnp/runtime/aws/bin/aws --first-write-not-before-utc 2026-12-03T02:39:47Z
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=default.target

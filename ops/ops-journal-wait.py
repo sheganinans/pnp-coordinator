@@ -22,6 +22,7 @@ UNITS = (
     "pnp-ec2-policy.service",
     "pnp-ec2-repair.service",
     "pnp-ec2-prune.service",
+    "pnp-ec2-workspace-archive.service",
 )
 PATTERNS = Path(__file__).with_name("ops-journal-alerts.ere")
 PAGE = 16
