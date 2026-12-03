@@ -19,15 +19,30 @@ def snapshot(work, now):
     db = sqlite3.connect((work / 'desk/state.sqlite3').absolute().as_uri() + '?mode=ro', uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     try:
+        db.execute('BEGIN')
         rows = db.execute('''SELECT l.gap,l.expiry,j.run,j.revision,j.phase,j.submitted_at,
             t.check_started_at,t.check_finished_at,d.at AS dispatched_at FROM lead_job j
             JOIN lease l ON l.id=j.lease
             LEFT JOIN lead_timing t ON t.lease=j.lease AND t.revision=j.revision
             LEFT JOIN dispatched d ON d.lease=j.lease
             WHERE l.closed IS NULL''').fetchall()
+        custody = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='runner_check_custody'").fetchone():
+            custody = db.execute('''SELECT l.gap,l.expiry,l.id AS lease,j.run,j.revision,j.phase,j.source_sha
+                FROM runner_check_custody c JOIN lead_job j
+                  ON j.lease=c.lease AND j.run=c.run AND j.revision=c.revision AND j.source_sha=c.source_sha
+                JOIN lease l ON l.id=j.lease
+                WHERE c.incident=1 AND l.closed IS NULL AND j.phase IN ('checking','check_cancelling')
+                AND NOT EXISTS(SELECT 1 FROM retired t WHERE t.id=l.id)
+                ORDER BY l.gap''').fetchall()
     finally:
         db.close()
-    alerts = []
+    alerts = [{'gap': row['gap'], 'run': Path(row['run']).name, 'revision': row['revision'],
+               'phase': 'checker-custody', 'job_phase': row['phase'], 'source_sha256': row['source_sha'],
+               'generation': hashlib.sha256(row['lease'].encode('ascii')).hexdigest(),
+               'lease_expired': row['expiry'] <= now, 'source': 'runner_check_custody + lead_job + lease, read-only',
+               'meaning': 'exact checker custody unproved; no authority to replay, signal or release'}
+              for row in custody]
     for row in rows:
         phase = row['phase']
         if phase not in LIMITS:
@@ -51,6 +66,8 @@ def snapshot(work, now):
 
 def key(event):
     phase = event['phase']
+    if phase == 'checker-custody':
+        return ':'.join((event['generation'], event['run'], str(event['revision']), phase))
     group = 'publication' if phase in ('ready', 'pushed', 'pr_wait', 'push_pending', 'pr_pending') else phase
     return ':'.join((event['run'], str(event['revision']), group))
 

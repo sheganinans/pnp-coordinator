@@ -39,16 +39,18 @@ def _snapshot(work):
         stopped = desk._latched_stop(db) or stopped
         armed = not stopped and db.execute('SELECT 1 FROM intake WHERE armed=1').fetchone() is not None
         if desk._has_lead_jobs(db):
-            binding = 'j.run, j.base, j.phase'
+            binding = 'j.run, j.base, j.phase, j.revision'
             job_join = 'LEFT JOIN lead_job j ON j.lease=l.id'
         else:
-            binding = 'NULL AS run, NULL AS base, NULL AS phase'
+            binding = 'NULL AS run, NULL AS base, NULL AS phase, NULL AS revision'
             job_join = ''
         if native_dispatch._has_table(db):
-            claim = 'n.attempt, n.session, n.phase AS claim_phase, n.run AS claim_run, n.ref AS claim_ref'
-            claim_join = "LEFT JOIN native_dispatch n ON n.lease=l.id AND n.phase IN ('reserved','invoking','stale')"
+            claim = ('n.attempt, n.session, n.phase AS claim_phase, n.run AS claim_run, n.ref AS claim_ref, '
+                     'n.job AS claim_job, n.agent AS claim_agent')
+            claim_join = 'LEFT JOIN native_dispatch n ON n.lease=l.id'
         else:
-            claim = 'NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref'
+            claim = ('NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref, '
+                     'NULL AS claim_job, NULL AS claim_agent')
             claim_join = ''
         research = ("EXISTS(SELECT 1 FROM research_intake s WHERE s.lease=l.id)"
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='research_intake'").fetchone()
@@ -97,11 +99,19 @@ def _project(work, row, now, stopped):
         # Report the actual claimed binding, not a later binding on this lease.
         run = _run_fields(work, row['claim_run'], row['claim_ref'])
         claim['claim'] = {'attempt': row['attempt'], 'session': row['session'], 'phase': claim_phase}
+        if claim_phase in ('dispatched', 'stale'):
+            claim['claim'].update(job=row['claim_job'], agent=row['claim_agent'])
+        if claim_phase in ('invoking', 'dispatched') and release is None:
+            if (row['run'], row['base']) != (row['claim_run'], row['claim_ref']):
+                claim['worker_phase'] = 'unbound'
+            elif row['phase'] in ('working', 'repair'):
+                claim['worker_phase'] = row['phase']
+                claim['worker_revision'] = row['revision']
     if row['expiry'] <= now:
         state = 'expired-held'
-    elif claim:
+    elif claim and claim_phase != 'dispatched':
         state = 'dispatch-' + row['claim_phase']
-    elif row['dispatched']:
+    elif claim_phase == 'dispatched' or row['dispatched']:
         state = 'dispatched'
     elif release is not None or row['pending']:
         state = 'fenced'

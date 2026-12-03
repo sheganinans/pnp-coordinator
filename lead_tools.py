@@ -18,6 +18,15 @@ from lead_recovery import LeadRecovery as LeadRecovery
 import lifecycle as _lead_jobs
 
 _LEAD_WRITER_WAIT_MS = 120_000
+_LEAD_COMPLETION_NEXT = ('No decision was acknowledged. Correct a definite input error, or read exact status '
+                         'and inform Main before ending. Do not replay an uncertain write.')
+
+
+def _lead_error(message, action):
+    result = {'error': message}
+    if action in ('finish', 'submit'):
+        result['next'] = _LEAD_COMPLETION_NEXT
+    return result
 
 # An explicit reload updates future mounts without replacing registered closures.
 if '_mounted_leads' not in globals():
@@ -38,6 +47,7 @@ def mount_lead(run, *, work=_lead_desk.WORK):
         submit: scratch basename + SHA-256 of an ordinary one-file Lean candidate.
         Leave reason empty for submit; optional evidence is ignored, not a verdict.
         Work/repair and then call again with corrected bytes. Queued is not confirmed.
+        An error is not a recorded decision. Do not end silently in working or repair.
         An interrupted local write may still finish. If uncertain, inform Main; do not replay.
         Never include credentials or private receipt content in evidence.
         """
@@ -48,13 +58,13 @@ def mount_lead(run, *, work=_lead_desk.WORK):
                 return _lead_jobs.finish(work, token, reason, evidence, acquire_timeout_ms=_LEAD_WRITER_WAIT_MS)
             if action == 'submit':
                 if reason:
-                    return {'error': 'Submit takes filename and sha256; reason is only for finish.'}
+                    return _lead_error('Submit takes filename and sha256; reason is only for finish.', action)
                 return _lead_jobs.submit(work, token, filename, sha256, acquire_timeout_ms=_LEAD_WRITER_WAIT_MS)
-            return {'error': 'Use one of the actions in this exact-run tool description.'}
+            return _lead_error('Use one of the actions in this exact-run tool description.', action)
         except (_lead_desk.DeskError, ValueError) as exc:
-            return {'error': str(exc)}
+            return _lead_error(str(exc), action)
         except (OSError, _lead_sqlite.Error):
-            return {'error': 'Local completion state or candidate could not be read; inform Main.'}
+            return _lead_error('Local completion state or candidate could not be read; inform Main.', action)
 
     tool(complete, name=name, description=complete.__doc__ or '')  # type: ignore[name-defined]
     _mounted_leads[key] = name

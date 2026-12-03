@@ -74,6 +74,28 @@ class PhaseAlerts(unittest.TestCase):
         self.assertIsNone(saved['pending'])
         self.assertEqual(saved['reported'][observer.key(first['events'][0])],first['at'])
 
+    def test_finite_wait_pages_a_new_exact_custody_incident_without_an_age_threshold(self):
+        self.issue('check_cancelling', age=0)
+        digest = 'f' * 64
+        self.db.executescript('''ALTER TABLE lead_job ADD source_sha TEXT;
+          CREATE TABLE retired(id TEXT);
+          CREATE TABLE runner_check_custody(lease TEXT,run TEXT,revision INTEGER,source_sha TEXT,incident INTEGER);
+          INSERT INTO runner_check_custody VALUES('a','/private/run42',1,'obsolete',1);''')
+        self.db.execute('UPDATE lead_job SET source_sha=?', (digest,))
+        self.db.commit()
+        self.assertEqual(observer.snapshot(self.work, 10000), [])
+        self.db.execute('INSERT INTO runner_check_custody VALUES(?,?,?,?,1)', ('a', '/private/run42', 2, digest))
+        self.db.commit()
+        command = [sys.executable, str(SCRIPT), '--work', str(self.work), '--state', str(self.state)]
+        page = json.loads(subprocess.check_output([*command, 'wait'], text=True, timeout=3))
+        event, = page['events']
+        self.assertEqual((event['run'], event['revision'], event['source_sha256'], event['phase'], event['job_phase']),
+                         ('run42', 2, digest, 'checker-custody', 'check_cancelling'))
+        self.assertNotIn('age_s', event)
+        self.assertEqual(json.loads(subprocess.check_output([*command, 'pending'], text=True, timeout=3)), page)
+        subprocess.run([*command, 'ack', page['id']], check=True, capture_output=True, timeout=3)
+        self.assertEqual(json.loads(self.state.read_text())['reported'][observer.key(event)], page['at'])
+
 
 if __name__ == '__main__':
     unittest.main()

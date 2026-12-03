@@ -219,7 +219,9 @@ class DispatchSweep(unittest.TestCase):
                     result = executor.submit(tool, 'finish', reason='missing_lemma', evidence='Unproved premise.')
                     self.assertTrue(acquiring.wait(5), 'finish did not reach the journal writer')
                     clock.return_value = NOW + 300
-                self.assertEqual(result.result(timeout=10), {'error': 'completion lease is not live and dispatched'})
+                failed = result.result(timeout=10)
+                self.assertEqual(failed['error'], 'completion lease is not live and dispatched')
+                self.assertIn('No decision was acknowledged', failed['next'])
             status = tool('status')
         self.assertEqual((status['phase'], status['revision'], status['stale']), ('working', 0, True))
         with desk._journal(self.work / 'desk') as db:

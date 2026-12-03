@@ -18,7 +18,7 @@ type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
   'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record';
 
 export type NativeDispatchReport =
-  | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
+  | ({ state: 'fault'; operation: Operation; gap?: string; run?: string; worker?: WorkerFault } & Partial<Receipt>)
   | ({ state: 'dispatched' | 'stale'; gap: string; run: string } & Receipt)
   | { state: 'policy'; revision: string }
   | { state: 'detached'; reason: 'stopped' | 'owner-changed' };
@@ -36,7 +36,15 @@ interface Binding { gap: string; run: string; ref: string }
 interface Reservation extends Binding { attempt: string }
 interface Receipt { job: string; agent: string }
 type Pending = Reservation & Receipt;
-interface Held extends Binding { expiry: number; attempt?: string; invoking: boolean }
+interface Held extends Binding { expiry: number; attempt?: string }
+interface Claim { attempt: string; session: string }
+type WorkerFault = Claim & {
+  phase: 'working' | 'repair' | 'unbound';
+  revision?: number;
+  reason: 'no-receipt' | 'owner-mismatch' | 'binding-mismatch' | 'job-missing' | 'job-mismatch' |
+    'completed' | 'failed' | 'cancelled';
+};
+type Worker = Binding & Claim & Pick<WorkerFault, 'phase' | 'revision'> & { receipt?: Receipt };
 interface Status { armed: boolean; held: unknown[] }
 interface BridgeTool {
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
@@ -103,26 +111,50 @@ function readStatus(value: unknown): Status {
   return { armed: row.authority === 'authorized' && row.intake_armed && row.upstream_stop === null, held: row.held };
 }
 
-function readHeld(value: unknown, runs: string, sessionId: string): Held | undefined {
-  const row = object(value);
-  if (!row || typeof row.state !== 'string') throw new Error('invalid held row');
-  if (row.state !== 'ready' && row.state !== 'dispatch-reserved' && row.state !== 'dispatch-invoking') return;
-  const { gap, run, ref, expiry } = row;
+function readBinding(row: Record<string, unknown>, runs: string): Binding {
+  const { gap, run, ref } = row;
   if (!matches(gap, GAP) || gap.length > 160 || !absolute(run) || dirname(run) !== runs ||
-      !matches(basename(run), RUN_NAME) || UUID.test(basename(run)) || !matches(ref, SHA) ||
-      typeof expiry !== 'number' || !Number.isFinite(expiry)) {
+      !matches(basename(run), RUN_NAME) || UUID.test(basename(run)) || !matches(ref, SHA)) {
     throw new Error('invalid held binding');
   }
+  return { gap, run, ref };
+}
+
+function readClaim(row: Record<string, unknown>, phase: string): Record<string, unknown> & Claim {
+  const claim = object(row.claim);
+  if (!claim || !matches(claim.attempt, ATTEMPT) || !matches(claim.session, NATIVE_ID) ||
+      claim.phase !== phase) throw new Error('invalid native claim');
+  return claim as Record<string, unknown> & Claim;
+}
+
+function readHeld(row: Record<string, unknown>, runs: string, sessionId: string): Held | undefined {
+  if (row.state !== 'ready' && row.state !== 'dispatch-reserved') return;
+  const binding = readBinding(row, runs);
+  const { expiry } = row;
+  if (typeof expiry !== 'number' || !Number.isFinite(expiry)) throw new Error('invalid held expiry');
   if (row.state === 'ready') {
     if (row.claim !== undefined) throw new Error('ready binding has a claim');
-    return { gap, run, ref, expiry, invoking: false };
+    return { ...binding, expiry };
   }
-  const claim = object(row.claim);
-  const invoking = row.state === 'dispatch-invoking';
-  if (!claim || !matches(claim.attempt, ATTEMPT) || !matches(claim.session, NATIVE_ID) ||
-      claim.phase !== (invoking ? 'invoking' : 'reserved')) throw new Error('invalid native claim');
-  if (claim.session !== sessionId) return;
-  return { gap, run, ref, expiry, attempt: claim.attempt, invoking };
+  const { attempt, session } = readClaim(row, 'reserved');
+  if (session === sessionId) return { ...binding, expiry, attempt };
+}
+
+function readWorker(row: Record<string, unknown>, runs: string): Worker | undefined {
+  const phase = row.worker_phase;
+  if (phase === undefined) return;
+  if (phase !== 'working' && phase !== 'repair' && phase !== 'unbound') throw new Error('invalid worker phase');
+  const revision = row.worker_revision;
+  if (phase !== 'unbound' && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)) {
+    throw new Error('invalid worker revision');
+  }
+  const binding = readBinding(row, runs);
+  const receipt = object(row.claim)?.phase === 'dispatched';
+  const { attempt, session, job, agent } = readClaim(row, receipt ? 'dispatched' : 'invoking');
+  const worker: Worker = { ...binding, attempt, session, phase, ...(typeof revision === 'number' ? { revision } : {}) };
+  if (!receipt) return worker;
+  if (!matches(job, NATIVE_ID) || !matches(agent, NATIVE_ID)) throw new Error('invalid native receipt');
+  return { ...worker, receipt: { job, agent } };
 }
 
 async function previousNotes(binding: Binding, limit: number): Promise<string[]> {
@@ -169,6 +201,7 @@ function assignment(binding: Binding, root: string, scope: string, frontier: boo
       `Retained work for this exact gap: ${notes.map(path => JSON.stringify(path)).join(', ')}. Compare the exact statement, mode and hypotheses before reusing evidence. Preserve the first failed premise and exact replay bounds; do not repeat an excluded search or retry a near-witness unchanged.`,
     ] : []),
     `Use ${scope} yourself: status takes no additional arguments; for ordinary one-file proofs submit takes a scratch .lean basename and SHA-256 of the exact candidate bytes; finish takes the honest desk reason and short evidence. Coordinate with Main for results outside this tool's supported modes. Repair the same target on repair; stale means stop and preserve evidence. Queued work is not a confirmed result. Do not pass this tool to specialists or access desk credentials or receipts.`,
+    'A completion error is not an accepted decision. Correct a definite input error, or report the exact error and run to Main; on interrupted writes, read status and do not replay blindly. Do not end silently while status is working or repair.',
     guidance,
     ...(frontier ? ['Use the optional local frontier_lookup at the accepted pin when applicable; a miss does not establish absence. Pass relevant evidence, not the tool, to specialists.'] : []),
   ].join('\n\n');
@@ -221,6 +254,7 @@ class DispatchHost {
   readonly #admissions = new Set<Promise<void>>();
   readonly #recording = new Map<string, Promise<void>>();
   readonly #reported = new Set<string>();
+  readonly #invoking = new Set<string>();
   readonly #session: AgentSession;
   readonly #root: string;
   readonly #python: string;
@@ -459,6 +493,7 @@ class DispatchHost {
     // recorded instead of guessed. Other ready bindings do not wait on it.
     this.#retained.uncertain.add(binding.run);
     const deadline = new AbortController();
+    this.#invoking.add(binding.attempt);
     const cancelWait = new AbortController();
     const invoked = (async () => {
       try {
@@ -468,15 +503,16 @@ class DispatchHost {
         this.#retained.uncertain.delete(binding.run);
         if (!this.#finished) void this.#record(receipt);
       } catch {
-        this.#fault('invoke', binding);
+        // The committed invoking row will be reconciled by the next scan.
       }
     })();
     const timed = sleep(ADMISSION_MS, undefined, { signal: cancelWait.signal }).then(() => {
       deadline.abort();
-      this.#fault('invoke', binding);
+      // The committed invoking row remains fenced even beyond this deadline.
     }, () => {});
     const settled = Promise.race([invoked, timed]).finally(() => {
       cancelWait.abort();
+      this.#invoking.delete(binding.attempt);
       this.#admissions.delete(settled);
     });
     this.#admissions.add(settled);
@@ -503,19 +539,76 @@ class DispatchHost {
     return work;
   }
 
+  #workerFault(worker: Worker): WorkerFault['reason'] | undefined {
+    if (worker.session !== this.#retained.sessionId) return 'owner-mismatch';
+    if (!worker.receipt) {
+      const pending = this.#retained.pending.get(worker.run);
+      if (!this.#invoking.has(worker.attempt) && pending?.attempt !== worker.attempt) return 'no-receipt';
+      return;
+    }
+    if (worker.phase === 'unbound') return 'binding-mismatch';
+    const manager = this.#session.asyncJobManager;
+    if (!manager) return 'job-missing';
+    const job = manager.getJob(worker.receipt.job);
+    if (!job) return 'job-missing';
+    if (job.id !== worker.receipt.job || job.type !== 'task' || job.ownerId !== this.#mode.main ||
+        job.agentId !== worker.receipt.agent) return 'job-mismatch';
+    if (job.status !== 'running') return job.status;
+  }
+
+  #workerKey(worker: Worker, reason: WorkerFault['reason']): string {
+    return `worker\0${worker.attempt}\0${worker.revision}\0${worker.phase}\0${worker.receipt?.job}\0${reason}`;
+  }
+
+  async #reconcileWorkers(workers: Worker[], runs: string): Promise<void> {
+    const candidates = new Set<string>();
+    for (const worker of workers) {
+      const reason = this.#workerFault(worker);
+      if (reason && !this.#reported.has(this.#workerKey(worker, reason))) {
+        candidates.add(worker.attempt);
+      }
+    }
+    if (candidates.size === 0) return;
+    // Re-read the ledger after witnessing job end; its last callback may
+    // already have committed since the first snapshot.
+    const status = readStatus(await this.#cli('dispatch_sweep.py', ['status'], this.#stop.signal));
+    if (!this.#canStart()) return;
+    for (const value of status.held) {
+      const row = object(value);
+      const attemptId = object(row?.claim)?.attempt;
+      if (!row || typeof attemptId !== 'string' || !candidates.has(attemptId)) continue;
+      const worker = readWorker(row, runs);
+      if (!worker) continue;
+      const reason = this.#workerFault(worker);
+      if (!reason) continue;
+      const key = this.#workerKey(worker, reason);
+      if (this.#reported.has(key)) continue;
+      const { attempt, session, phase, revision, receipt, gap, run } = worker;
+      this.#reported.add(key);
+      this.#emit({ state: 'fault', operation: receipt ? 'record' : 'invoke', gap, run, ...receipt,
+        worker: { attempt, session, phase, revision, reason } });
+    }
+  }
+
   async #scan(): Promise<void> {
     const status = readStatus(await this.#cli('dispatch_sweep.py', ['status'], this.#stop.signal));
-    if (!status.armed || !this.#canStart()) return;
+    if (!this.#canStart() || status.held.length === 0) return;
     const runs = join(await realpath(join(this.#root, '.workdir')), 'runs');
     const bindings: Held[] = [];
-    for (const row of status.held) {
+    const workers: Worker[] = [];
+    for (const value of status.held) {
       try {
-        const held = readHeld(row, runs, this.#retained.sessionId);
-        if (!held || this.#retained.pending.has(held.run)) continue;
-        if (held.invoking) { this.#fault('invoke', held); continue; }
-        if (!this.#retained.uncertain.has(held.run)) bindings.push(held);
+        const row = object(value);
+        if (!row || typeof row.state !== 'string') throw new Error('invalid held row');
+        const worker = readWorker(row, runs);
+        if (worker) workers.push(worker);
+        const held = status.armed && readHeld(row, runs, this.#retained.sessionId);
+        if (held && !this.#retained.pending.has(held.run) && !this.#retained.uncertain.has(held.run)) {
+          bindings.push(held);
+        }
       } catch { this.#fault('binding'); }
     }
+    await this.#reconcileWorkers(workers, runs);
     if (bindings.length === 0 || !this.#canStart()) return;
     const policy = await this.#loadPolicy();
     if (policy.order === 'expiry') bindings.sort((a, b) => a.expiry - b.expiry);

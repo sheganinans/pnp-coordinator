@@ -1,6 +1,7 @@
 """Offline tests using real lease journals, scratch files and injected desk replies."""
 from argparse import Namespace
 from base64 import urlsafe_b64decode
+from concurrent.futures import Future
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import fcntl
@@ -38,6 +39,22 @@ def alert_lines(text):
     pattern = Path(__file__).with_name("ops") / "ops-journal-alerts.ere"
     return subprocess.run(["grep", "-E", "-f", pattern], input=text, text=True, check=True,
                           capture_output=True).stdout.splitlines()
+
+
+class ImmediatePool:
+    def __init__(self, *_):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def submit(self, function, *args):
+        future = Future()
+        future.set_result(function(*args))
+        return future
 
 
 class Lifecycle(unittest.TestCase):
@@ -274,22 +291,6 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(self.transition({**second, "phase": "checking"}, "ready", ready={"git_blob": "f" * 40}))
         visited = []
 
-        class ImmediatePool:
-            def __init__(self, *_):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def submit(self, function, *args):
-                from concurrent.futures import Future
-                future = Future()
-                future.set_result(function(*args))
-                return future
-
         def tick(_):
             if len(visited) == 3:
                 raise InterruptedError
@@ -431,7 +432,7 @@ class Lifecycle(unittest.TestCase):
         alerts = StringIO()
         with redirect_stdout(alerts):
             runner.advance(job)
-        notice, = alert_lines(alerts.getvalue())
+        notice, = (line for line in alert_lines(alerts.getvalue()) if line.startswith("lifecycle reconcile "))
         domain, topic, gap, payload = notice.split(" ", 3)
         self.assertEqual((domain, topic, gap), ("lifecycle", "reconcile", GAP))
         self.assertEqual(json.loads(payload), {"run": Path(job["run"]).name, "revision": 1, "phase": "pr_pending"})
@@ -449,6 +450,49 @@ class Lifecycle(unittest.TestCase):
         calls.create_pr.assert_called_once()
         calls.beat.assert_called_once()
         self.assertEqual(self.inspect(cap)["release"], "queued")
+
+    def test_pr_wait_read_failure_retries_exact_job_without_holding_publication_slot(self):
+        runner, calls, _, cap = self.ready_runner()
+        gap = "L-meta-43"
+        lease, _ = self.grant(2, gap)
+        run = self.run_dir("other")
+        other = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
+        self.ack(run, gap)
+        self.write_candidate(run)
+        self.submit(other)
+        queued = next(job for job in self.jobs() if job["gap"] == gap)
+        self.assertTrue(self.transition(queued, "checking"))
+        self.assertTrue(self.transition(dict(queued, phase="checking"), "ready", ready={"git_blob": "f" * 40}))
+        calls.find_pr.side_effect = [publisher.ReadUnavailable("Exact upstream GET temporarily unavailable"), 12345]
+        ticks = 0
+
+        def tick(_):
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                status = self.inspect(cap)
+                self.assertEqual(status["phase"], "pr_wait")
+                self.assertIn("temporarily unavailable", status["message"])
+            elif ticks == 2:
+                self.assertEqual(self.inspect(other)["phase"], "pushed")
+                self.now += lifecycle_runner.RECOVERY_INTERVAL - 1
+            elif ticks == 3:
+                self.assertEqual(calls.find_pr.call_count, 1)
+                self.now += 1
+            elif ticks == 4:
+                self.assertEqual(self.inspect(cap)["phase"], "submitted")
+                raise InterruptedError
+            calls.create_pr.assert_not_called()
+            calls.beat.assert_not_called()
+
+        with (patch.object(lifecycle_runner, "ThreadPoolExecutor", ImmediatePool),
+              patch.object(lifecycle_runner.time, "sleep", side_effect=tick),
+              self.assertRaises(InterruptedError)):
+            runner.run()
+        self.assertEqual([call.args[1]["gap"] for call in calls.find_pr.call_args_list], [GAP, GAP])
+        self.assertEqual(self.inspect(cap)["release"], "queued")
+        calls.create_pr.assert_not_called()
+        calls.beat.assert_not_called()
 
     def test_runner_never_creates_after_the_exact_grant_is_lost(self):
         runner, calls, _, cap = self.ready_runner()
@@ -776,7 +820,7 @@ with (root / 'child.lock').open('ab') as f:
             time.sleep(.02)
 
         with (patch.object(publisher, "_sandbox_runtime", return_value=(None, None)),
-              patch.object(publisher, "_prepare", side_effect=lambda _w, _a, job, _g, _r: (BASE, job["gap"], None, None)),
+              patch.object(publisher, "_prepare", side_effect=lambda _w, _a, job, *_: (BASE, job["gap"], None, None)),
               patch.object(publisher, "_sandbox", side_effect=sandbox),
               patch.object(lifecycle_runner, "monotonic", side_effect=lambda: time.monotonic() * 10000),
               patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
@@ -797,6 +841,8 @@ with (root / 'child.lock').open('ab') as f:
         self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
         self.assertEqual(self.job()["source"], SOURCE)
         self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        incident, = self.query("SELECT run,revision,source_sha,state,incident FROM runner_check_custody")
+        self.assertEqual(tuple(incident), (str(run), 1, digest, None, 1))
         calls.verify.assert_not_called()
         calls.make_commit.assert_not_called()
         calls.push.assert_not_called()
@@ -817,6 +863,71 @@ with (root / 'child.lock').open('ab') as f:
         with (patch.object(lifecycle_runner, "time", Mock(sleep=Mock(side_effect=InterruptedError))),
               self.assertRaises(InterruptedError)):
             runner.run()
+
+    def test_cancellation_crash_before_the_checker_launch_resumes_without_a_verdict(self):
+        _, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+
+        class InterruptedRunner(BaseException):
+            pass
+
+        def interrupt(job, _control):
+            lifecycle.request_check_cancel(self.work, run, job["revision"], job["source_sha"],
+                                           "known candidate defect", now=self.now)
+            raise InterruptedRunner
+
+        with (patch.object(runner, "_verify_with_custody", side_effect=interrupt),
+              self.assertRaises(InterruptedRunner)):
+            runner.verify(self.job(), publisher.CheckControl())
+        self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
+        self._restart_checker_once(Runner(self.work, clock=lambda: self.now, publish=calls))
+        self.assertEqual(self.inspect(cap)["phase"], "repair")
+        self.assertIn("no checker verdict", self.inspect(cap)["message"])
+        archived, = self.query("SELECT source FROM lead_cancelled_check")
+        self.assertEqual(archived["source"], SOURCE)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        calls.verify.assert_not_called()
+
+    def test_cancellation_crash_after_managed_start_requires_exact_unit_reaping(self):
+        lease, _, run, cap = self.issue()
+        self.write_candidate(run)
+        self.submit(cap)
+        calls = Mock(spec=publisher)
+        runner = Runner(self.work, clock=lambda: self.now, publish=calls)
+        boot = lifecycle_runner.BOOT_ID.read_text().strip()
+
+        class InterruptedRunner(BaseException):
+            pass
+
+        def exit_after_launch(_work, job, _stage, _control):
+            self._write_checker_custody(runner, job, status="pending", boot_id=boot)
+            target, = lifecycle.terminal_targets(self.work, now=self.now)
+            self.assertFalse(lifecycle.apply_terminal(self.work, target, owned_check=True, now=self.now))
+            raise InterruptedRunner
+
+        calls.verify.side_effect = exit_after_launch
+        with self.assertRaises(InterruptedRunner):
+            runner.verify(self.job(), publisher.CheckControl(resources=(12 * (1 << 30), 0)))
+        restarted_calls = Mock(spec=publisher)
+        restarted = Runner(self.work, clock=lambda: self.now, publish=restarted_calls)
+        self._restart_checker_once(restarted)
+        self.assertEqual(self.inspect(cap)["phase"], lifecycle.CHECK_CANCELLING)
+        self.assertEqual(self.query("SELECT * FROM release_queue"), [])
+        self.assertEqual(self.query("SELECT incident FROM runner_check_custody")[0]["incident"], 1)
+
+        # Natural, durably reaped exit racing cancellation is sufficient;
+        # no checker verdict is replayed and no PID lookup is needed.
+        self._write_checker_custody(restarted, self.job(), status="reaped", outcome="exited", fault=None, boot_id=boot)
+        self._restart_checker_once(restarted)
+        self.assertEqual(self.inspect(cap)["phase"], "release")
+        self.assertEqual([tuple(r) for r in self.query("SELECT lease,reason FROM release_queue")], [(lease, "other")])
+        archived, = self.query("SELECT source FROM lead_cancelled_check")
+        self.assertEqual(archived["source"], SOURCE)
+        restarted_calls.verify.assert_not_called()
+        restarted_calls.push.assert_not_called()
 
     def test_restart_finishes_exact_durably_reaped_cancellation_without_replaying(self):
         lease, _, run, cap = self.issue()
