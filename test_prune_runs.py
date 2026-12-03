@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,34 @@ import prune_runs
 
 
 class PruneRuns(unittest.TestCase):
+    def test_watch_distinguishes_real_shared_lock_deferral_from_unsafe_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            with desk.writer(work):
+                pass
+
+            def stop(_delay):
+                raise StopIteration
+
+            def one_pass():
+                argv = ['prune_runs.py', 'watch', '--storage-root-uuid', 'fixture-root']
+                with (patch.object(desk, 'WORK', work), patch.object(sys, 'argv', argv),
+                      patch.object(prune_runs, 'time', SimpleNamespace(sleep=stop)),
+                      redirect_stdout(StringIO()) as out, self.assertRaises(StopIteration)):
+                    prune_runs.main()
+                return out.getvalue().splitlines()[1:]
+
+            with desk._desk_lock(work, 'run-prune.lock', 'fixture archive owns cleanup'):
+                self.assertEqual(one_pass(), [
+                    'prune deferred: shared run-prune.lock busy (storage sample, tree cleanup)',
+                ])
+            self.assertFalse((work / 'archive-storage.jsonl').exists())
+            (work / 'desk').chmod(0o755)
+            self.assertEqual(one_pass(), [
+                'prune fault: storage sample unavailable (DeskError)',
+                'prune fault: DeskError',
+            ])
+
     def test_only_old_closed_clean_unused_tree_is_removed(self):
         fixtures = desk.WORK / 'verify'
         fixtures.mkdir(parents=True, exist_ok=True)

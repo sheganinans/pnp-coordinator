@@ -13,6 +13,7 @@ import desk
 RETENTION = 3600
 INTERVAL = 300
 BATCH = 24
+_CLEANUP_BUSY = 'another run cleanup is active'
 
 
 def _git(directory, *args):
@@ -84,7 +85,7 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
     if not (work / 'desk/state.sqlite3').is_file():
         return 0
     base = work / 'proofs'
-    with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
+    with desk._desk_lock(work, 'run-prune.lock', _CLEANUP_BUSY):
         trees = _registered(base)
         count = 0
         for row in _terminal_runs(work, time.time() if now is None else now):
@@ -111,12 +112,16 @@ def sweep(work, *, apply=False, limit=BATCH, now=None):
 
 def _sample_storage(work, path, uuid, extra, *, root_uuid=None):
     work = work.resolve(strict=True)
-    with desk._desk_lock(work, 'run-prune.lock', 'another run cleanup is active'):
+    with desk._desk_lock(work, 'run-prune.lock', _CLEANUP_BUSY):
         if root_uuid is not None:
             archive_storage.record_storage(work, None, now=time.time(), root_uuid=root_uuid)
         else:
             mount = archive_storage.archive_mount(path, uuid)
             archive_storage.record_storage(work, mount, now=time.time(), extra_mounts=extra)
+
+
+def _cleanup_busy(exc):
+    return isinstance(exc, desk.DeskError) and exc.args == (_CLEANUP_BUSY,)
 
 
 def main():
@@ -136,26 +141,35 @@ def main():
         print('prune ready', flush=True)
     last_storage_fault = None
     while True:
+        deferred = []
         if (args.storage_mount is not None or args.storage_root_uuid is not None) and args.mode != 'plan':
             try:
                 _sample_storage(desk.WORK, args.storage_mount, args.storage_uuid, args.sample_mount,
                                 root_uuid=args.storage_root_uuid)
                 last_storage_fault = None
             except (desk.DeskError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                fault = f'prune fault: storage sample unavailable ({type(exc).__name__})'
-                if last_storage_fault != fault:
-                    print(fault, flush=True)
-                last_storage_fault = fault
+                if args.mode == 'watch' and _cleanup_busy(exc):
+                    deferred.append('storage sample')
+                else:
+                    fault = f'prune fault: storage sample unavailable ({type(exc).__name__})'
+                    if last_storage_fault != fault:
+                        print(fault, flush=True)
+                    last_storage_fault = fault
         try:
             sweep(desk.WORK, apply=args.mode != 'plan', limit=args.limit)
         except (desk.DeskError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             if args.mode != 'watch':
                 parser.exit(1, f'prune stopped: {type(exc).__name__}\n')
-            print(f'prune fault: {type(exc).__name__}', flush=True)
+            if _cleanup_busy(exc):
+                deferred.append('tree cleanup')
+            else:
+                print(f'prune fault: {type(exc).__name__}', flush=True)
         if args.mode != 'watch':
             if last_storage_fault is not None:
                 parser.exit(1, 'storage history was not recorded; ordinary prune pass completed\n')
             return
+        if deferred:
+            print(f"prune deferred: shared run-prune.lock busy ({', '.join(deferred)})", flush=True)
         time.sleep(INTERVAL)
 
 
