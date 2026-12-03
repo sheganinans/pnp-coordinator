@@ -45,10 +45,12 @@ def _snapshot(work):
             binding = 'NULL AS run, NULL AS base, NULL AS phase'
             job_join = ''
         if native_dispatch._has_table(db):
-            claim = 'n.attempt, n.session, n.phase AS claim_phase, n.run AS claim_run, n.ref AS claim_ref'
-            claim_join = "LEFT JOIN native_dispatch n ON n.lease=l.id AND n.phase IN ('reserved','invoking','stale')"
+            claim = ('n.attempt, n.session, n.phase AS claim_phase, n.run AS claim_run, n.ref AS claim_ref, '
+                     'n.job AS native_job, n.agent AS native_agent')
+            claim_join = 'LEFT JOIN native_dispatch n ON n.lease=l.id'
         else:
-            claim = 'NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref'
+            claim = ('NULL AS attempt, NULL AS session, NULL AS claim_phase, NULL AS claim_run, NULL AS claim_ref, '
+                     'NULL AS native_job, NULL AS native_agent')
             claim_join = ''
         research = ("EXISTS(SELECT 1 FROM research_intake s WHERE s.lease=l.id)"
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='research_intake'").fetchone()
@@ -93,7 +95,7 @@ def _project(work, row, now, stopped):
     else:
         release = None
     claim = {}
-    if claim_phase := row['claim_phase']:
+    if (claim_phase := row['claim_phase']) and claim_phase != 'dispatched':
         # Report the actual claimed binding, not a later binding on this lease.
         run = _run_fields(work, row['claim_run'], row['claim_ref'])
         claim['claim'] = {'attempt': row['attempt'], 'session': row['session'], 'phase': claim_phase}
@@ -118,6 +120,9 @@ def _project(work, row, now, stopped):
         state = 'bound'
     else:
         state = 'unprepared'
+    if (state == 'dispatched' and release is None and row['phase'] in ('working', 'repair')
+            and row['claim_phase'] == 'dispatched' and run.get('run') == row['claim_run']):
+        run['native_owner'] = {'job': row['native_job'], 'agent': row['native_agent']}
     return {'gap': gap, 'expiry': row['expiry'], 'state': state, 'release': release,
             'dispatched': bool(row['dispatched']), 'pending_action': bool(row['pending']), **run, **claim}
 

@@ -45,6 +45,10 @@ elif command=='finish':
         lifecycle.finish(work,cap,'other','same exact decision',now)
     with desk.writer(work) as db:
         print(json.dumps(db.execute('SELECT count(*) FROM release_queue').fetchone()[0]))
+elif command=='disarm':
+    with desk.writer(work) as db, db:
+        db.execute('UPDATE intake SET armed=0')
+    print('null')
 elif command=='claims':
     with desk.writer(work) as db:
         print(json.dumps([list(r) for r in db.execute('SELECT l.gap,n.phase,n.attempt,n.job,n.policy_revision FROM native_dispatch n JOIN lease l ON l.id=n.lease ORDER BY l.gap')]))
@@ -170,6 +174,25 @@ test('native policy A→B→invalid→A keeps exact jobs, claims, and closeout',
     expect(old?.status).toBe('completed');
     expect(old?.resultText).toBe('exact closeout');
     expect(reports.filter(e => e.state === 'dispatched' && e.gap === 'L-meta-1')).toHaveLength(1);
+
+    const inactive = (n: number) => reports.filter(e =>
+      e.state === 'fault' && e.operation === 'lead-inactive' && e.gap === `L-meta-${n}`);
+    work.get('2')?.resolve({ text: 'ended without a desk decision' });
+    await until(() => inactive(2).length === 1);
+    expect(inactive(1)).toEqual([]); // Ended with a durable release decision.
+    expect(inactive(3)).toEqual([]); // Still owned by the current manager.
+    const alreadyDispatched = ctl<string[][]>('claims');
+
+    await attach.stop();
+    ctl('disarm');
+    const rebooted = { ...fake, asyncJobManager: new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: () => {} }) };
+    attach = await attachNativeDispatch(rebooted as AgentSession, { root, python, runtime: join(repo, '.workdir/native-runtime'),
+      sessionFile, report: e => reports.push(e) });
+    await until(() => inactive(3).length === 1);
+    expect(inactive(3)[0]).toMatchObject({ job: 'job-3', run: third });
+    expect(inactive(1)).toEqual([]);
+    expect(ctl('claims')).toEqual(alreadyDispatched);
+    expect(invoked).toHaveLength(5);
   } finally {
     releaseReceipt.resolve();
     await attach?.stop();

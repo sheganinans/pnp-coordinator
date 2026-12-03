@@ -15,7 +15,7 @@ export interface NativeDispatchOptions {
 }
 
 type Operation = 'status' | 'binding' | 'mode' | 'load-lead' | 'load-frontier' |
-  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record';
+  'policy' | 'reserve' | 'mount' | 'begin' | 'cancel' | 'invoke' | 'record' | 'lead-inactive';
 
 export type NativeDispatchReport =
   | ({ state: 'fault'; operation: Operation; gap?: string; run?: string } & Partial<Receipt>)
@@ -37,7 +37,7 @@ interface Reservation extends Binding { attempt: string }
 interface Receipt { job: string; agent: string }
 type Pending = Reservation & Receipt;
 interface Held extends Binding { expiry: number; attempt?: string; invoking: boolean }
-interface Status { armed: boolean; held: unknown[] }
+interface Status { watchLeads: boolean; armed: boolean; held: unknown[] }
 interface BridgeTool {
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
 }
@@ -100,7 +100,8 @@ function readStatus(value: unknown): Status {
       (row.upstream_stop !== null && !matches(row.upstream_stop, SHA)) || !Array.isArray(row.held)) {
     throw new Error('invalid local status');
   }
-  return { armed: row.authority === 'authorized' && row.intake_armed && row.upstream_stop === null, held: row.held };
+  const watchLeads = row.authority === 'authorized' && row.upstream_stop === null;
+  return { watchLeads, armed: watchLeads && row.intake_armed, held: row.held };
 }
 
 function readHeld(value: unknown, runs: string, sessionId: string): Held | undefined {
@@ -221,6 +222,7 @@ class DispatchHost {
   readonly #admissions = new Set<Promise<void>>();
   readonly #recording = new Map<string, Promise<void>>();
   readonly #reported = new Set<string>();
+  #unowned: Set<string> | undefined;
   readonly #session: AgentSession;
   readonly #root: string;
   readonly #python: string;
@@ -503,10 +505,40 @@ class DispatchHost {
     return work;
   }
 
+  #reconcileLeads(rows: unknown[], runs: string): void {
+    const manager = this.#session.asyncJobManager;
+    let unowned: Set<string> | undefined;
+    if (manager) for (const raw of rows) {
+      const row = object(raw);
+      const receipt = object(row?.native_owner);
+      if (row?.state !== 'dispatched' || !receipt) continue;
+      const { gap, run, ref } = row;
+      const { job, agent } = receipt;
+      if (!matches(gap, GAP) || !absolute(run) || dirname(run) !== runs || !matches(ref, SHA) ||
+          !matches(job, NATIVE_ID) || !matches(agent, NATIVE_ID)) {
+        this.#fault('binding');
+        continue;
+      }
+      const registered = manager.getJob(job);
+      if (registered?.type === 'task' && registered.ownerId === this.#mode.main &&
+          registered.agentId === agent && registered.status === 'running') continue;
+      // Two durable snapshots avoid paging on a closeout committed just as the
+      // old snapshot was read. A receipt is not permission to relaunch.
+      (unowned ??= new Set()).add(run);
+      if (this.#unowned?.has(run)) this.#fault('lead-inactive', { gap, run, ref }, { job, agent });
+    }
+    this.#unowned = unowned;
+  }
+
   async #scan(): Promise<void> {
     const status = readStatus(await this.#cli('dispatch_sweep.py', ['status'], this.#stop.signal));
-    if (!status.armed || !this.#canStart()) return;
+    if (!status.watchLeads || !this.#canStart()) {
+      this.#unowned = undefined;
+      return;
+    }
     const runs = join(await realpath(join(this.#root, '.workdir')), 'runs');
+    this.#reconcileLeads(status.held, runs);
+    if (!status.armed) return;
     const bindings: Held[] = [];
     for (const row of status.held) {
       try {
@@ -534,7 +566,10 @@ class DispatchHost {
         // Receipt acknowledgment has no launch gate: the Python guard records
         // the exact native receipt as stale if eligibility has since changed.
         for (const receipt of this.#retained.pending.values()) void this.#record(receipt);
-        try { await this.#scan(); } catch { if (!this.#stop.signal.aborted) this.#fault('status'); }
+        try { await this.#scan(); } catch {
+          this.#unowned = undefined;
+          if (!this.#stop.signal.aborted) this.#fault('status');
+        }
         if (!this.#pinned()) break;
         await sleep(POLL_MS, undefined, { signal: this.#stop.signal }).catch(() => {});
       }

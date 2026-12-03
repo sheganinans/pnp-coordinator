@@ -76,6 +76,16 @@ class NativeFaultWaitTest(unittest.TestCase):
             time.sleep(0.02)
         self.fail('waiter did not reach expected state')
 
+    def test_inactive_lead_wakes_and_retains_only_the_redacted_fault(self):
+        fault = {'state': 'fault', 'operation': 'lead-inactive', 'gap': 'L-meta-123'}
+        self.initialize()
+        self.append(wire({**fault, 'run': '/private/run', 'job': 'owned-job', 'agent': 'owned-lead'}))
+        pending = self.cli('wait')
+        self.assertEqual(pending['count'], 1)
+        self.assertEqual(self.cli('pending'), {'id': pending['pending'], 'events': [row(fault)]})
+        self.assertEqual(self.cli('ack', pending['pending']), {'ack': pending['pending']})
+        self.assertIsNone(self.cli('pending'))
+
     def test_idle_wait_is_exclusive_and_wakes_only_on_complete_alert(self):
         dispatch = {'gap': 'L-fixture-gap', 'run': '/no/raw/path', 'job': 'j-123', 'agent': 'a-123'}
         self.append(wire(ATTACHED), wire({'state': 'policy', 'revision': 'e' * 64}),

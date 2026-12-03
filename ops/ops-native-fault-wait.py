@@ -31,7 +31,7 @@ MAX_STATE = 32 * 1024
 MAX_DIRECTORY = 4096
 POLL = 0.25
 OPERATIONS = {'status', 'binding', 'mode', 'load-lead', 'load-frontier', 'policy',
-              'reserve', 'mount', 'begin', 'cancel', 'invoke', 'record'}
+              'reserve', 'mount', 'begin', 'cancel', 'invoke', 'record', 'lead-inactive'}
 BLOCKED = {'owner-or-model', 'native-attachment'}
 STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z')
 GAP = re.compile(r'L-[a-z0-9]+(?:-[a-z0-9]+)+')
