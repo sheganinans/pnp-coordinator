@@ -1,4 +1,5 @@
 """Privileged publication adapter: no desk calls; only the runner owns action ordering."""
+from dataclasses import asdict, dataclass
 import datetime as dt
 import fcntl
 import hashlib
@@ -99,6 +100,33 @@ process.stdout.write([...outside].sort().map((path) => `${path}\\n`).join(''));
 
 class PublishError(RuntimeError):
     """The adapter could not establish the conditions for safe publication."""
+
+
+@dataclass
+class ForkPushTrace:
+    """Redacted observation of one reserved invocation; not settlement authority."""
+    stage: str = 'reservation'
+    outcome: str = 'not_sent'
+    preflight_ref: str = 'not_read'
+    command: str = 'not_started'
+    exit_status: int | None = None
+    reaped: bool | None = None
+    final_ref: str = 'not_read'
+
+
+
+class ReadUnavailable(PublishError):
+    """An exact read command failed; remote state was not established."""
+
+
+FORK_READBACK_UNAVAILABLE = 'could not reconcile the exact fork ref'
+# Exact diagnostics emitted before a PR reservation by the earlier runner.
+# Do not include POST, local Git, response validation, or compatibility failures.
+HISTORICAL_READ_BLOCKS = (
+    FORK_READBACK_UNAVAILABLE,
+    *(f'GitHub GET: command failed (exit {code})' for code in (1, 2, 4, 124)),
+    *(f'upstream preflight fetch: command failed (exit {code})' for code in (1, 124, 128)),
+)
 
 
 class Rejected(PublishError):
@@ -254,7 +282,7 @@ def _wait_check(proc, deadline, control):
 
 
 def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 * 1024, timeout_code=124,
-          check_control=None):
+          check_control=None, fork_trace=None):
     # Neither arbitrary compiler output nor remote messages belong in exceptions or the journal.
     # File-backed capture bounds RAM and keeps tool arguments/parent environment out of errors.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -263,7 +291,13 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
                                     stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                     stdout=out, stderr=err)
         except OSError:
+            if fork_trace is not None:
+                fork_trace.command = 'start_failed'
+                fork_trace.outcome = 'not_sent'
             raise PublishError(f'{label}: could not start command') from None
+        if fork_trace is not None:
+            fork_trace.command = 'started'
+            fork_trace.reaped = False
         stop_reason = None
         cancelled = False
         if check_control is not None:
@@ -288,6 +322,10 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
             err.seek(0, os.SEEK_END)
             err.write(f'\n{stop_reason}\n'.encode())
             returncode = CHECK_CANCELLED if cancelled else timeout_code
+        if fork_trace is not None:
+            fork_trace.command = 'exited' if stop_reason is None else 'timed_out'
+            fork_trace.exit_status = proc.returncode
+            fork_trace.reaped = True
         if check_control is not None:
             check_control.child_running = False
         out.seek(0)
@@ -299,9 +337,10 @@ def _exec(argv, label, env, *, deadline, cwd=None, data=None, output_limit=1024 
         return returncode, output, diagnostic
 
 
-def _ok(result, label):
+def _ok(result, label, *, error=PublishError):
     code, output, _ = result
-    _require(code == 0, f'{label}: command failed (exit {code})')
+    if code != 0:
+        raise error(f'{label}: command failed (exit {code})')
     return output
 
 
@@ -326,19 +365,28 @@ def _json(data, label):
         raise PublishError(f'{label}: invalid JSON') from None
 
 
-def _save(path, data):
+def _save(path, data, *, durable=False):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         tmp = Path(output.name)
         try:
             output.write(data)
+            if durable:
+                output.flush()
+                os.fsync(output.fileno())
             output.close()
             os.replace(tmp, path)
+            if durable:
+                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         finally:
             tmp.unlink(missing_ok=True)
 
 
-def _save_json(path, data):
-    _save(path, (json.dumps(data, indent=2) + '\n').encode())
+def _save_json(path, data, *, durable=False):
+    _save(path, (json.dumps(data, indent=2) + '\n').encode(), durable=durable)
 
 
 def _sandbox_runtime(work):
@@ -729,7 +777,7 @@ def preflight(work, job, ready, stage):
     desk._guard_stop(work)
     if result[0]:
         _save(stage / 'preflight.log', _safe_log(result[2], work).encode())
-    out = _ok(result, label)
+    out = _ok(result, label, error=ReadUnavailable)
     current = _digest(out)
     ready_path = stage / 'preflight-ready.json'
     _save_json(ready_path, ready)
@@ -820,9 +868,12 @@ def _branch(job):
     return f"{gap}-{job['source_sha'][:16]}"
 
 
-def _ssh_git(work, *args, deadline):
+def _ssh_git(work, *args, deadline, fork_trace=None):
     return _exec([_tool('git'), '-C', _base(work), '-c', 'protocol.allow=never', '-c',
-                  'protocol.ssh.allow=always', *args], 'fixed fork SSH', _network_env(ssh=True), deadline=deadline)
+                  'protocol.ssh.allow=always', *args], 'fixed fork SSH', _network_env(ssh=True), deadline=deadline,
+                 fork_trace=fork_trace)
+
+
 
 
 def find_push(work, job, commit):
@@ -832,28 +883,66 @@ def find_push(work, job, commit):
     code, output, _ = _ssh_git(work, 'ls-remote', '--exit-code', '--refs', FORK_SSH, ref, deadline=GH_TIMEOUT)
     if code == 2 and not output:
         return False
-    _require(code == 0, 'could not reconcile the exact fork ref')
+    if code != 0:
+        raise ReadUnavailable(FORK_READBACK_UNAVAILABLE)
     _require(output.splitlines() == [f'{commit}\t{ref}'.encode()], 'fork ref differs from the checked commit; refusing to overwrite')
     return True
 
 
-def push(work, job, commit):
+def _exact_remote_rejection(output, commit, ref):
+    # Git's porcelain status records have a one-character flag and two tab-separated fields.
+    statuses = [line.split(b'\t', 2) for line in output.splitlines() if line[:2] in
+                (b' \t', b'+\t', b'-\t', b'*\t', b'=\t', b'!\t')]
+    return (len(statuses) == 1 and len(statuses[0]) == 3 and
+            statuses[0][:2] == [b'!', f'{commit}:{ref}'.encode()] and
+            statuses[0][2].startswith(b'[remote rejected] (') and statuses[0][2].endswith(b')'))
+
+
+def _final_fork_read(work, job, commit, trace):
+    trace.stage = 'post_push_read'
+    trace.final_ref = 'unknown'
+    present = find_push(work, job, commit)
+    trace.final_ref = 'present' if present else 'absent'
+    if present:
+        trace.outcome = 'confirmed'
+    return present
+
+
+def push(work, job, commit, *, trace=None):
     """Make one non-force attempt and require the exact remote ref before returning."""
-    if find_push(work, job, commit):
+    if trace is None:
+        trace = ForkPushTrace()
+    trace.stage = 'preflight_read'
+    trace.preflight_ref = 'unknown'
+    present = find_push(work, job, commit)
+    trace.preflight_ref = 'present' if present else 'absent'
+    if present:
+        trace.outcome = 'confirmed'
         return
-    # The exact readback may have taken time. Once the runner has reserved the
-    # operation, a newly observed STOP leaves it for reconciliation, not replay.
+    # A fresh STOP or publication fence observed after readback prevents this command from starting.
+    trace.stage = 'pre_send_guard'
     desk._guard_stop(work)
     ref = f'refs/heads/{_branch(job)}'
     desk.require_unfenced_publication(work, job['gap'])
+    trace.stage = 'push'
+    trace.outcome = 'ambiguous'
     try:
-        _ok(_ssh_git(work, '-c', 'push.negotiate=true', 'push', '--no-verify', '--no-follow-tags', FORK_SSH,
-                     f'{commit}:{ref}', deadline=GIT_FETCH), 'fixed fork push')
+        result = _ssh_git(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify',
+                          '--no-follow-tags', FORK_SSH, f'{commit}:{ref}', deadline=GIT_FETCH, fork_trace=trace)
+        if trace.command == 'exited' and result[0] == 1 and _exact_remote_rejection(result[1], commit, ref):
+            trace.outcome = 'remote_rejected'
+        _ok(result, 'fixed fork push')
     except PublishError:
-        if find_push(work, job, commit):
+        if _final_fork_read(work, job, commit, trace):
             return
         raise PublishError('push not confirmed; exact fork ref is absent, no retry attempted') from None
-    _require(find_push(work, job, commit), 'push not confirmed at the exact fork ref')
+    _require(_final_fork_read(work, job, commit, trace), 'push not confirmed at the exact fork ref')
+
+
+def record_fork_push(work, stage, job, trace):
+    path = _stage(work, stage) / 'fork-push-outcome.json'
+    _save_json(path, {'schema': 1, 'run': Path(job['run']).name, 'revision': job['revision'],
+                      'source_sha256': job['source_sha'], 'commit': job['commit_sha'], **asdict(trace)}, durable=True)
 
 
 def _gh_request(method, route, *fields):
@@ -861,8 +950,9 @@ def _gh_request(method, route, *fields):
     argv = [_tool('gh'), 'api', '--hostname', 'github.com', '--method', method, route]
     for key, value in fields:
         argv += ['-f', f'{key}={value}']
-    return _json(_ok(_exec(argv, label, _network_env(github=True), deadline=GH_TIMEOUT,
-                           cwd=ROOT), label), label)
+    result = _exec(argv, label, _network_env(github=True), deadline=GH_TIMEOUT, cwd=ROOT)
+    error = ReadUnavailable if method == 'GET' else PublishError
+    return _json(_ok(result, label, error=error), label)
 
 
 def _gh(method, route, *fields):

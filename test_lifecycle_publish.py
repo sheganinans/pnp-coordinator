@@ -328,6 +328,38 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
         with (work / 'verifier.lock').open('ab') as lock, self.assertRaises(BlockingIOError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_only_fresh_fetch_failure_is_a_resumable_preflight_read(self):
+        work = self.work()
+        stage = work / 'verify' / 'fixture'
+        stage.mkdir(mode=0o700, parents=True)
+        with (patch.object(publish, '_verified', return_value=(stage, stage)),
+              patch.object(publish, '_base', return_value=work),
+              patch.object(publish, '_tool', return_value=work / 'tool'),
+              patch.object(publish, '_git', return_value=publish.UPSTREAM.encode()),
+              patch.object(publish, '_exec', return_value=(124, b'', b'log only')) as run,
+              patch.object(publish.desk, '_guard_stop')):
+            with self.assertRaisesRegex(publish.ReadUnavailable, r'upstream preflight fetch: .*exit 124'):
+                publish.preflight(work, candidate(), readiness(), stage)
+            run.assert_called_once()
+            self.assertEqual((stage / 'preflight.log').read_bytes(), b'log only')
+            run.side_effect = [(0, PIN.encode(), b''), (1, b'', b'compatibility refusal')]
+            with self.assertRaisesRegex(publish.PublishError, 'upstream compatibility preflight') as error:
+                publish.preflight(work, candidate(), readiness(), stage)
+            self.assertNotIsInstance(error.exception, publish.ReadUnavailable)
+
+    def test_lookup_unavailability_is_typed_but_ambiguous_post_is_not(self):
+        with (patch.object(publish, '_assert_commit'),
+              patch.object(publish, '_tool', return_value='/trusted/gh'),
+              patch.object(publish, '_network_env', return_value={}),
+              patch.object(publish, '_exec', return_value=(124, b'', b'private transport detail')) as run):
+            with self.assertRaisesRegex(publish.ReadUnavailable, r'GitHub GET: .*exit 124'):
+                publish.find_pr(None, candidate(), COMMIT)
+            with self.assertRaisesRegex(publish.PublishError, r'GitHub POST: .*exit 124') as error:
+                publish.create_pr(None, candidate(), COMMIT)
+            self.assertNotIsInstance(error.exception, publish.ReadUnavailable)
+        self.assertEqual([invocation.args[0][4:7] for invocation in run.call_args_list],
+                         [['--method', method, f'repos/{publish.REPO}/pulls'] for method in ('GET', 'POST')])
+
     @patch.object(publish, '_gh_request')
     def test_actor_is_checked_with_authenticated_user_route(self, gh):
         gh.return_value = {'login': publish.OWNER}
@@ -368,6 +400,21 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
             publish.push(work, candidate(), COMMIT)
         ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
                                     ref, deadline=publish.GH_TIMEOUT)
+
+    @patch.object(publish, '_assert_commit')
+    @patch.object(publish, '_ssh_git')
+    def test_fork_read_outage_is_typed_but_absence_and_conflict_are_distinct(self, ssh, _assert_commit):
+        job = candidate()
+        ref = f'refs/heads/{BRANCH}'
+        ssh.side_effect = [(124, b'', b''), (2, b'', b''), (0, f'{MERGE}\t{ref}\n'.encode(), b'')]
+        with self.assertRaisesRegex(publish.ReadUnavailable, publish.FORK_READBACK_UNAVAILABLE):
+            publish.find_push(None, job, COMMIT)
+        self.assertFalse(publish.find_push(None, job, COMMIT))
+        with self.assertRaisesRegex(publish.PublishError, 'ref differs') as error:
+            publish.find_push(None, job, COMMIT)
+        self.assertNotIsInstance(error.exception, publish.ReadUnavailable)
+        read = call(None, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
+        self.assertEqual(ssh.call_args_list, [read] * 3)
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')

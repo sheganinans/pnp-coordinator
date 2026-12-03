@@ -1,6 +1,7 @@
 """Offline recovery of a checked publication through the private lifecycle journal."""
 from argparse import Namespace
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import desk
 import lifecycle
+import lifecycle_publish as publisher
 
 
 NOW = 1_700_000_000.0
@@ -146,3 +148,71 @@ class ResumePublication(unittest.TestCase):
         self.auth["retired"] = [LEASE]
         self.write_authority()
         self.assert_refused("live dispatched run")
+
+    def block_publication_read(self, message):
+        self.transition("push_pending", commit_sha=COMMIT)
+        self.transition("pushed")
+        self.transition("pr_wait")
+        self.transition("blocked", message=message)
+
+    def reconcile(self):
+        return lifecycle.reconcile_blocked_push(self.work, self.run_dir, 1, DIGEST, COMMIT, now=NOW + 30)
+
+    def test_confirmed_fork_readback_is_journaled_during_busy_fetch_and_disarm(self):
+        self.block_publication_read(publisher.FORK_READBACK_UNAVAILABLE)
+        before = self.row()
+        self.assertEqual(lifecycle.jobs(self.work, now=NOW), [])
+        job, = lifecycle.jobs(self.work, now=NOW, include_publication_read_blocks=True)
+        self.assertEqual((job["phase"], job["commit_sha"]), ("blocked", COMMIT))
+        ref = f"refs/heads/{GAP}-{DIGEST[:16]}"
+        with ((self.work / "upstream-fetch.lock").open("ab") as lock,
+              patch.object(desk.upstream, "refresh", return_value=None) as fetch,
+              patch.object(publisher, "_assert_commit") as assert_commit,
+              patch.object(publisher, "_ssh_git", return_value=(0, f"{COMMIT}\t{ref}\n".encode(), b"")) as ssh,
+              patch.object(publisher, "create_pr") as create):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.reconcile()["phase"], "pushed")
+        self.assertEqual(self.row(), dict(before, phase="pushed", message=None))
+        fetch.assert_not_called()
+        assert_commit.assert_called_once()
+        ssh.assert_called_once_with(self.work, "ls-remote", "--exit-code", "--refs", publisher.FORK_SSH,
+                                    ref, deadline=publisher.GH_TIMEOUT)
+        create.assert_not_called()
+        with desk._journal(self.work / "desk") as db:
+            self.assertEqual(db.execute("SELECT armed FROM intake").fetchone()[0], 0)
+            self.assertIsNone(db.execute("SELECT 1 FROM release_queue").fetchone())
+
+    def test_exact_historical_pr_read_block_requires_positive_ref_and_excludes_post(self):
+        self.block_publication_read("GitHub GET: command failed (exit 124)")
+        job, = lifecycle.jobs(self.work, now=NOW, include_publication_read_blocks=True)
+        self.assertEqual(job["phase"], "blocked")
+        before = self.row()
+        with patch.object(publisher, "find_push", return_value=False) as find:
+            with self.assertRaisesRegex(desk.DeskError, "exact fork ref absent"):
+                self.reconcile()
+        find.assert_called_once()
+        self.assertEqual(self.row(), before)
+        for message in ("GitHub POST: command failed (exit 124)",
+                        "Operator confirmed no effect: GitHub GET: command failed (exit 124)"):
+            with self.subTest(message=message):
+                with desk._local_writer(self.work) as db:
+                    db.execute("UPDATE lead_job SET message=?", (message,))
+                self.assertEqual(lifecycle.jobs(self.work, now=NOW, include_publication_read_blocks=True), [])
+                with (patch.object(publisher, "find_push") as find,
+                      self.assertRaisesRegex(desk.DeskError, "exact blocked publication read")):
+                    self.reconcile()
+                find.assert_not_called()
+
+    def test_historical_fetch_block_rechecks_the_exact_revision_after_readback(self):
+        self.block_publication_read("upstream preflight fetch: command failed (exit 124)")
+        before = self.row()
+
+        def read_ref(*_):
+            with desk._local_writer(self.work) as db:
+                db.execute("UPDATE lead_job SET revision=revision+1")
+            return True
+
+        with (patch.object(publisher, "find_push", side_effect=read_ref),
+              self.assertRaisesRegex(desk.DeskError, "exact blocked publication read")):
+            self.reconcile()
+        self.assertEqual(self.row(), dict(before, revision=2))

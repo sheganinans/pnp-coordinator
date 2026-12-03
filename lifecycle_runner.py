@@ -309,9 +309,16 @@ class Runner:
             if self._can_write_remote(db, job) is None or not self.change(job, 'push_pending', commit_sha=commit):
                 return
         pending = {**job, 'phase': 'push_pending', 'commit_sha': commit}
+        trace = publisher.ForkPushTrace()
         try:
-            desk._guard_stop(self.work)
-            self.publish.push(self.work, pending, commit)
+            try:
+                desk._guard_stop(self.work)
+                self.publish.push(self.work, pending, commit, trace=trace)
+            finally:
+                try:
+                    publisher.record_fork_push(self.work, stage, pending, trace)
+                except (OSError, publisher.PublishError):
+                    self._notice(pending, 'fork-push-diagnostic-unavailable')
         except desk._UpstreamStopped:
             self._mark_pending(pending, 'Stopped after push reservation; checking only the exact fork ref.')
         except LOCAL_FAILURE:
