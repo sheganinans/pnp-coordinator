@@ -219,6 +219,8 @@ On EC2 with Nixpkgs `21a67dc470149f337cecafbe965d8d252a390518` selected, run `ba
 
 **Optional solver Python:** After provisioning `PROOF_TOOLS_BIN`, the Main owner can run `CC=/path/to/pinned/cc bash ops/provision-solver-python.sh .workdir/search-tools` on the pinned Linux x86-64 CPython 3.12 runtime. The script hash-checks the shared package set, builds only `pycosat` from source, and exercises the actual backends before exposing `"$PROOF_TOOLS_BIN/solver-python"`. The lock is generated with `uv pip compile --generate-hashes --python-platform x86_64-manylinux_2_28 --no-header --no-annotate ops/solver-python.in`. The published interpreter uses a separate versioned workspace and leaves default Python, `PYSAT_PYTHON`, and the trusted checker unchanged.
 
+On NixOS, provisioned extension RPATHs include the pinned interpreter closure's zlib as well as libstdc++/libgcc. Qualification imports and solves with HiGHS in a fresh subprocess before loading other extensions; an earlier import can preload `libz` and conceal a missing runtime dependency.
+
 Use `"$PROOF_TOOLS_BIN/solver-python" search.py` from assigned scratch for SymPy/FLINT, NetworkX, NumPy/SciPy, HiGHS, PySAT, pycosat, Z3/cvc5 bindings, and OR-Tools. The launcher sets BLAS/OpenMP threads to one; set solver-specific thread counts explicitly and still bound wall time, memory and output. Do not install packages from proof workspaces. Store scripts and results in the run's scratch, not the shared environment. To withdraw the tool, remove only the `solver-python` symlink; keep the exact environment while any process or retained replay references it.
 
 | In `PROOF_TOOLS_BIN` | Use when |

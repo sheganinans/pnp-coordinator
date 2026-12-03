@@ -1,6 +1,15 @@
 """Operator qualification: exercise search-library entrypoints, never the live checker."""
 import os
 from importlib.metadata import version
+import subprocess
+import sys
+
+# Test HiGHS in a clean process before another extension can preload libz.
+subprocess.run([sys.executable, '-I', '-B', '-c',
+                "import highspy; h=highspy.Highs(); h.setOptionValue('output_flag',False); "
+                "h.setOptionValue('threads',1); v=h.addVariable(lb=2,ub=5,obj=1); "
+                "assert h.run()==highspy.HighsStatus.kOk and h.val(v)==2"],
+               check=True, timeout=20)
 
 import cvc5
 import flint

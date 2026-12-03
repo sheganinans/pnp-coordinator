@@ -14,6 +14,12 @@ tools=$search/nix-21a67dc47014/bin
 entry=$tools/solver-python
 [[ -d $tools && -f $lib/libstdc++.so.6 && -f $lib/libgcc_s.so.1 ]]
 [[ $($python -I -B -c 'import platform,sys; print(platform.system(),platform.machine(),*sys.version_info[:2])') == 'Linux x86_64 3 12' ]]
+# Resolve zlib from the pinned interpreter closure, not the caller's loader environment.
+mapfile -t zlibs < <(nix-store -qR "$(realpath -e "$base/python")" | while IFS= read -r closure; do
+    [[ ! -f $closure/lib/libz.so.1 ]] || printf '%s\n' "$closure/lib"
+done)
+[[ ${#zlibs[@]} == 1 ]]
+zlib=${zlibs[0]}
 command -v "${CC:-cc}" >/dev/null
 exec 9>"$search/solver-python.lock"
 flock -n 9
@@ -32,9 +38,9 @@ unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 # NixOS does not have a global libstdc++/libgcc search path. Preserve wheel-local RPATHs.
 while IFS= read -r -d '' extension; do
     needed=$("$patchelf" --print-needed "$extension")
-    if grep -xEq 'libstdc\+\+\.so\.6|libgcc_s\.so\.1' <<< "$needed"; then
+    if grep -xEq 'libstdc\+\+\.so\.6|libgcc_s\.so\.1|libz\.so\.1' <<< "$needed"; then
         old=$("$patchelf" --print-rpath "$extension")
-        "$patchelf" --set-rpath "${old:+$old:}$lib" "$extension"
+        "$patchelf" --set-rpath "${old:+$old:}$lib:$zlib" "$extension"
     fi
 done < <(find "$envdir/lib" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
 
