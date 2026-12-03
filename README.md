@@ -586,6 +586,8 @@ Use the one `repair_inbox.py watch` worker (`pnp-ec2-repair.service` on EC2). It
 
 The feedback subworker revalidates the notice and reads only the failed `check` job of that authoritative attempt. A skipped `read` job is not rejection evidence. If the accepted workflow changed, report the new blob and replay the exact job and verdict checks before it can be trusted. Use the existing PR, full rejected head, canonical file, frozen source and authoritative run URL; never acquire a new lease or mount the old completion tool.
 
+The reviewed workflow that also dispatches `pnp-gcp` shadows is authoritative here only for the standard GitHub-hosted checker. Unverified runner metadata and shadow jobs cannot create repair notices.
+
 After confirmed delivery to the exact feedback or repair job, record `python3 repair_inbox.py ack PR --revision N --head SHA --lead-handoff JOB`. This is a delivery record, not a verdict. If delivery is ambiguous, reconcile the actual job or message before acknowledging or relaunching.
 
 The repair subworker returns a frozen one-file candidate and its pinned check evidence. Main does not author feedback-driven changes. As sole publisher, Main independently verifies the candidate against the exact posted theorem and trusted checker, confirms the PR is still open on the same owner/fork/head and its path is absent from accepted main, then updates **that branch only** with a non-force child of the checked head. Confirm the new head and file blob. On head movement, settlement or an uncertain push, read back and reconcile; never create a duplicate PR, take another lease or send another release.

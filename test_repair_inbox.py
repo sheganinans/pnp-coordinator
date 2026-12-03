@@ -187,6 +187,30 @@ class RepairInbox(unittest.TestCase):
         self.assertEqual(output.getvalue().splitlines(), [
             'repair inbox evidence incomplete ' + json.dumps(dict(issues=result['issues'], withheld=[]))])
 
+    def test_reviewed_current_workflow_requires_exact_standard_hosted_runner(self):
+        blob = '55be704a4ff4116266e3013a9ddb1eeddb96f837'
+        self.responses[SOURCE_ROUTE]['sha'] = blob
+        hosted = dict(labels=['ubuntu-24.04'], runner_group_id=0, runner_group_name='GitHub Actions')
+        variants = (
+            {},
+            dict(hosted, labels=['pnp-gcp']),
+            dict(hosted, runner_group_id=None),
+            dict(hosted, runner_group_id=False),
+            dict(hosted, runner_group_name='Shadow Group'),
+        )
+        for runner in variants:
+            with self.subTest(runner=runner), patch.dict(self.job, runner):
+                result = self.scan()
+                self.assertEqual(result['issues'], [f'run-{RUN}-attempt-1-runner-unreviewed:{BASE}:{blob}'])
+                self.assertEqual(result['pending'], [])
+                self.assertFalse(inbox.inbox_path(self.work).exists())
+        with patch.dict(self.job, hosted):
+            result = self.scan()
+        self.assertEqual(result['issues'], [])
+        notice, = result['pending']
+        self.assertEqual((notice['pr'], notice['head'], notice['checker_attempt'], notice['log']),
+                         (PR, HEAD, 1, JOB_URL + '#step:12:1'))
+
     def test_fault_incomplete_wrong_and_stale_checker_evidence(self):
         mutations: tuple[dict[str, Any], ...] = (
             dict(head=HEAD[:10]), dict(head='e' * 40), dict(blob='e' * 40), dict(base=MAIN),

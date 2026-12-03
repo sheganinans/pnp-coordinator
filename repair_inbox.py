@@ -27,6 +27,9 @@ REVIEWED_WORKFLOW_BLOBS = frozenset({
     '6ad31e5c712cd8ef393b306d781407f2064adca6',  # Intake-supplied reduction claims.
     '540cbb0477c989538c6bacce0ce2ef9c49c70b0c',  # Optional reader on acceptance.
 })
+# This reviewed workflow also runs a non-authoritative pnp-gcp shadow. Only
+# its standard GitHub-hosted checker path is reviewed for rejection evidence.
+STANDARD_HOSTED_WORKFLOW_BLOB = '55be704a4ff4116266e3013a9ddb1eeddb96f837'
 CHECK_STEP = 'Run the BASE checker on the file (the only step that runs outside code)'
 VERDICT_STEP = "Print the checker's last line, MANIFEST, and the verdict"
 VERDICT_GROUP = '##[group]Run # SECOND WALL: the system\'s own tools only,'
@@ -80,9 +83,9 @@ class ObservationError(RuntimeError):
 
 
 class WorkflowReviewRequired(ObservationError):
-    def __init__(self, base, blob):
-        super().__init__('authoritative workflow source needs review')
-        self.base, self.blob = base, blob
+    def __init__(self, base, blob, reason='workflow-unreviewed'):
+        super().__init__('authoritative workflow source or runner needs review')
+        self.base, self.blob, self.reason = base, blob, reason
 
 
 class ScanReadUnavailable(ObservationError):
@@ -349,7 +352,11 @@ def probe(run, api):
         return None
     job, step = checked
     evidence = rejection(api(f'actions/jobs/{job["id"]}/logs', log=True), run['head_sha'])
-    return None if evidence is None else dict(evidence, job_url=f'{job["html_url"]}#step:{step}:1')
+    if evidence is None:
+        return None
+    standard_hosted = (job.get('labels') == ['ubuntu-24.04'] and type(job.get('runner_group_id')) is int
+                       and job['runner_group_id'] == 0 and job.get('runner_group_name') == 'GitHub Actions')
+    return dict(evidence, job_url=f'{job["html_url"]}#step:{step}:1', standard_hosted=standard_hosted)
 
 
 def observe(work, run, evidence, api):
@@ -368,7 +375,10 @@ def observe(work, run, evidence, api):
     blob = source.get('sha')
     if (source.get('type'), source.get('path')) != ('file', WORKFLOW) or not exact_sha(blob):
         raise ObservationError('invalid authoritative workflow source identity')
-    if blob not in REVIEWED_WORKFLOW_BLOBS:
+    if blob == STANDARD_HOSTED_WORKFLOW_BLOB:
+        if not evidence['standard_hosted']:
+            raise WorkflowReviewRequired(base, blob, 'runner-unreviewed')
+    elif blob not in REVIEWED_WORKFLOW_BLOBS:
         raise WorkflowReviewRequired(base, blob)
     if not exact_open_pr(api, number, job):
         return
@@ -510,7 +520,7 @@ def scan(work, *, api=get, runs=(), prs=(), seen=None):
             if evidence is not None and (targets is None or evidence['pr'] in targets):
                 observe(work, run, evidence, read)
         except WorkflowReviewRequired as exc:
-            issues.append(f'run-{key[0]}-attempt-{key[1]}-workflow-unreviewed:{exc.base}:{exc.blob}')
+            issues.append(f'run-{key[0]}-attempt-{key[1]}-{exc.reason}:{exc.base}:{exc.blob}')
         except ScanReadUnavailable as exc:
             issues.append(f'run-{key[0]}-attempt-{key[1]}-github-read-unavailable:{exc}')
         except FAILED_READ:
