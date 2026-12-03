@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import desk
 import lifecycle
+import lifecycle_publish as publisher
 
 
 NOW = 1_700_000_000.0
@@ -146,3 +147,48 @@ class ResumePublication(unittest.TestCase):
         self.auth["retired"] = [LEASE]
         self.write_authority()
         self.assert_refused("live dispatched run")
+
+    def prepare_fork(self, *, unsent):
+        return lifecycle._prepare_fork_recovery(self.work, self.run_dir, 1, DIGEST, COMMIT,
+                                                unsent=unsent, now=NOW)
+
+    def test_blocked_readback_rejects_unbound_and_stale_results(self):
+        self.transition("blocked", commit_sha=COMMIT, message=publisher.FORK_READBACK_UNAVAILABLE)
+        snapshot = self.prepare_fork(unsent=False)
+        unrelated = self.prepare_fork(unsent=False)
+        with patch.object(publisher, 'find_push', return_value=True):
+            result = lifecycle._read_fork_recovery(snapshot)
+        before = self.row()
+        for recovery, observed in ((snapshot, True), (unrelated, result)):
+            with self.assertRaisesRegex(desk.DeskError, "does not belong"):
+                lifecycle._apply_fork_recovery(recovery, observed, NOW)
+            self.assertEqual(self.row(), before)
+        with desk._local_writer(self.work) as db:
+            db.execute("UPDATE lead_job SET revision=revision+1 WHERE lease=?", (LEASE,))
+        before = self.row()
+        with self.assertRaisesRegex(desk.DeskError, "exact blocked publication read"):
+            lifecycle._apply_fork_recovery(snapshot, result, NOW)
+        self.assertEqual(self.row(), before)
+
+    def test_historical_unsent_recovery_requires_trace_and_consumes_once(self):
+        self.transition("push_pending", commit_sha=COMMIT)
+        job, = lifecycle.jobs(self.work, now=NOW)
+        stage = self.work / "verify" / "lifecycle" / self.run_dir.name / "1"
+        stage.mkdir(parents=True)
+        publisher.record_fork_push(self.work, stage, job, publisher.ForkPushTrace(
+            stage="push", outcome="ambiguous", preflight_ref="absent", command="timed_out", reaped=True))
+        with patch.object(publisher, 'find_push', return_value=False) as lookup:
+            with self.assertRaisesRegex(publisher.PublishError, "never started"):
+                lifecycle.recover_unsent_push(self.work, self.run_dir, 1, DIGEST, COMMIT, NOW)
+            lookup.assert_not_called()
+            publisher.record_fork_push(self.work, stage, job, publisher.ForkPushTrace(
+                stage="preflight_read", preflight_ref="unknown"))
+            result = lifecycle.recover_unsent_push(self.work, self.run_dir, 1, DIGEST, COMMIT, NOW)
+            self.assertEqual(result["phase"], "ready")
+            lookup.assert_called_once()
+            self.assertEqual((stage / "fork-push-outcome-not-sent.json").read_bytes(),
+                             (stage / "fork-push-outcome.json").read_bytes())
+            self.transition("push_pending", commit_sha=COMMIT)
+            with self.assertRaisesRegex(desk.DeskError, "already used"):
+                lifecycle.recover_unsent_push(self.work, self.run_dir, 1, DIGEST, COMMIT, NOW)
+            lookup.assert_called_once()

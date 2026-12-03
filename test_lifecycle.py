@@ -2,6 +2,7 @@
 from argparse import Namespace
 from base64 import urlsafe_b64decode
 from contextlib import redirect_stdout
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
 from hashlib import sha256
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -32,6 +33,25 @@ BASE = "a" * 40
 GAP = "L-meta-42"
 NOW = 1_700_000_000.0
 SOURCE = "-- fixture π\r\ntheorem fixture : True := trivial\n".encode()
+
+
+class ImmediatePool:
+    def __init__(self, *_):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def submit(self, function, *args):
+        future = Future()
+        try:
+            future.set_result(function(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
 
 
 def alert_lines(text):
@@ -193,6 +213,15 @@ class Lifecycle(unittest.TestCase):
         self.auth["legacy_fences"] = {"another": False, "leases": [], "publication_gaps": [gap]}
         (self.work / "authority.json").write_text(json.dumps(self.auth))
 
+    def advance(self, runner, job=None):
+        job = self.job() if job is None else job
+        pool, recovery = ImmediatePool(), {}
+        steps = runner._advance(job, desk.status(self.work, self.now))
+        step = runner._publication_step(pool, job, steps, recovery)
+        while step is not None:
+            job, steps, future = step
+            step = runner._publication_step(pool, job, steps, recovery, future)
+
     def ready_runner(self, *, ready_only=False):
         lease, _, run, cap = self.issue()
         with desk._local_writer(self.work) as db:
@@ -202,7 +231,7 @@ class Lifecycle(unittest.TestCase):
         calls = Mock(spec=publisher)
         calls.verify.return_value = {"git_blob": "f" * 40}
         calls.make_commit.return_value = "b" * 40
-        calls.find_push.return_value = True
+        calls.find_push.side_effect = lambda _work, job, *_args, **_kwargs: job['phase'] != 'ready'
         calls.find_pr.return_value = None
         calls.create_pr.return_value = 12345
         calls.beat = Mock()
@@ -214,10 +243,142 @@ class Lifecycle(unittest.TestCase):
         if ready_only:
             self.assertEqual(self.inspect(cap)["phase"], "ready")
             return runner, calls, lease, cap
-        runner.advance(self.job())
-        runner.advance(self.job())
+        self.advance(runner)
+        self.advance(runner)
         self.assertEqual(self.inspect(cap)["phase"], "pr_wait")
         return runner, calls, lease, cap
+
+    def another_checked(self, gap="L-meta-43"):
+        lease, _ = self.grant(2, gap)
+        run = self.run_dir(gap)
+        cap = lifecycle.issue(self.work, gap, lease, run, BASE, now=self.now)
+        self.ack(run, gap)
+        self.write_candidate(run)
+        self.submit(cap)
+        second = next(job for job in self.jobs() if job["gap"] == gap)
+        self.assertTrue(self.transition(second, "checking"))
+        self.assertTrue(self.transition({**second, "phase": "checking"}, "ready", ready={"git_blob": "f" * 40}))
+        return cap
+
+    def test_slow_fork_read_does_not_block_another_write_or_apply_to_replacement(self):
+        runner, calls, _, first = self.ready_runner(ready_only=True)
+        second = self.another_checked()
+        slow_read, release_read, read_done = Event(), Event(), Event()
+        writes = []
+        owner = get_ident()
+
+        def find_push(_work, job, _commit, **_options):
+            self.assertNotEqual(get_ident(), owner)
+            if job["gap"] == GAP:
+                slow_read.set()
+                self.assertTrue(release_read.wait(5), "stalled fork read was not released")
+                return True
+            if job["phase"] == "ready":
+                self.assertTrue(slow_read.wait(5))
+                return False
+            return True
+
+        class ObserveReads(ThreadPoolExecutor):
+            def submit(self, function, *args):
+                future = super().submit(function, *args)
+                if getattr(function, 'func', None) is calls.find_push and function.args[1]["gap"] == GAP:
+                    future.add_done_callback(lambda _: read_done.set())
+                return future
+
+        def send(_work, job, _commit, **_options):
+            self.assertEqual(get_ident(), owner)
+            writes.append(job["gap"])
+
+        calls.find_push.side_effect = find_push
+        calls.send_push.side_effect = send
+        calls.preflight.return_value = BASE
+        initial = next(job for job in self.jobs() if job["gap"] == GAP)
+        replacement = SOURCE + b"-- replacement\n"
+        replaced = False
+        deadline = time.monotonic() + 5
+
+        def tick(_):
+            nonlocal replaced
+            if replaced:
+                self.assertTrue(read_done.is_set())
+                current = next(job for job in self.jobs() if job["gap"] == GAP)
+                self.assertEqual((current["phase"], current["revision"], current["source"], current["commit_sha"]),
+                                 ("queued", 2, replacement, None))
+                raise InterruptedError
+            if self.inspect(second)["phase"] == "pushed":
+                self.assertTrue(slow_read.is_set())
+                self.assertFalse(read_done.is_set())
+                self.assertEqual(writes, ["L-meta-43"])
+                self.assertTrue(self.transition(initial, "repair"))
+                self.write_candidate(Path(initial["run"]), data=replacement)
+                self.submit(first, data=replacement)
+                replaced = True
+                release_read.set()
+                self.assertTrue(read_done.wait(5))
+                return
+            if time.monotonic() >= deadline:
+                release_read.set()
+                self.fail("another publication did not progress while the first read was stalled")
+            time.sleep(.01)
+
+        with (patch.object(lifecycle_runner, "ThreadPoolExecutor", ObserveReads),
+              patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
+              self.assertRaises(InterruptedError)):
+            runner.run(0)
+        self.assertEqual(writes, ["L-meta-43"])
+
+    def test_known_read_failure_retries_modestly_but_honors_github_retry_after(self):
+        for retry_after in (None, 137):
+            with (self.subTest(retry_after=retry_after), tempfile.TemporaryDirectory(dir=self.work) as work,
+                  patch.object(self, "work", Path(work)), patch.object(self, "now", NOW)):
+                authority = self.work / "authority.json"
+                authority.write_text(json.dumps(self.auth))
+                authority.chmod(0o600)
+                runner, calls, _, _ = self.ready_runner(ready_only=True)
+                self.another_checked()
+                attempts = []
+
+                def preflight(_work, job, *_args):
+                    attempts.append((job["gap"], self.now))
+                    if len(attempts) == 1:
+                        raise publisher.ReadUnavailable("bounded read failed", retry_after=retry_after)
+                    return BASE
+
+                bound = NOW + 1 + (lifecycle_runner.READ_RETRY_INTERVAL if retry_after is None else retry_after)
+
+                def tick(_):
+                    if self.now > bound + 3:
+                        raise InterruptedError
+                    self.now += 1
+
+                calls.preflight.side_effect = preflight
+                calls.find_pr.return_value = 12345
+                with (patch.object(lifecycle_runner, "ThreadPoolExecutor", ImmediatePool),
+                      patch.object(lifecycle_runner, "time", Mock(sleep=tick)),
+                      self.assertRaises(InterruptedError)):
+                    runner.run(0)
+                self.assertEqual(attempts[0], (GAP, NOW))
+                self.assertEqual(next(at for gap, at in attempts[1:] if gap == GAP),
+                                 bound if retry_after is None else bound + 1)
+                other = next(at for gap, at in attempts if gap != GAP)
+                self.assertEqual(other, NOW + 1 if retry_after is None else bound)
+
+    def test_ambiguous_fork_write_stays_reserved_until_exact_positive_readback(self):
+        runner, calls, _, cap = self.ready_runner(ready_only=True)
+        calls.find_push.side_effect = None
+        calls.find_push.return_value = False
+        calls.send_push.side_effect = OSError("reply lost after send")
+        self.advance(runner)
+        pending = self.job()
+        self.assertEqual((pending["phase"], pending["commit_sha"]), ("push_pending", "b" * 40))
+        restarted = Runner(self.work, clock=lambda: self.now, publish=calls)
+        self.advance(restarted)
+        self.assertEqual(self.job()["phase"], "push_pending")
+        self.assertIsNone(self.inspect(cap)["release"])
+        calls.find_push.return_value = True
+        self.advance(restarted)
+        self.assertEqual(self.job()["phase"], "pushed")
+        calls.send_push.assert_called_once()
 
     def test_two_queued_checks_overlap_and_leave_publication_free(self):
         caps = {}
@@ -252,50 +413,43 @@ class Lifecycle(unittest.TestCase):
 
         calls.verify.side_effect = verify
         calls.make_commit.return_value = "b" * 40
-        calls.push.side_effect = lambda *_: published.set()
+        calls.find_push.side_effect = lambda _work, job, *_args, **_kwargs: job['phase'] != 'ready'
+        calls.send_push.side_effect = lambda *_, **_kwargs: published.set()
         runner = Runner(self.work, clock=lambda: self.now, publish=calls)
-        with patch("lifecycle_runner.time.sleep", side_effect=InterruptedError):
-            with self.assertRaises(InterruptedError):
-                runner.run(2)
+        deadline = time.monotonic() + 5
+
+        def tick(_):
+            while time.monotonic() < deadline:
+                phases = {gap: self.inspect(cap)["phase"] for gap, cap in caps.items()}
+                if phases[prior] != "pushed":
+                    time.sleep(.01)
+                    return
+                if phases[GAP] == phases["L-meta-43"] == "ready":
+                    raise InterruptedError
+                time.sleep(.01)
+            self.fail("publication and both checks did not finish")
+
+        with (patch.object(lifecycle_runner, "time", Mock(sleep=tick)), self.assertRaises(InterruptedError)):
+            runner.run(2)
         self.assertEqual({gap: self.inspect(cap)["phase"] for gap, cap in caps.items()},
                          {fenced: "pr_wait", GAP: "ready", "L-meta-43": "ready", prior: "pushed"})
         self.assertEqual(calls.verify.call_count, 2)
 
     def test_waiting_publication_does_not_starve_later_ready_candidate(self):
         runner, _, _, _ = self.ready_runner()
-        lease, _ = self.grant(2, "L-meta-43")
-        run = self.run_dir("L-meta-43")
-        cap = lifecycle.issue(self.work, "L-meta-43", lease, run, BASE, now=self.now)
-        self.ack(run, "L-meta-43")
-        self.write_candidate(run)
-        self.submit(cap)
-        second = next(job for job in self.jobs() if job["gap"] == "L-meta-43")
-        self.assertTrue(self.transition(second, "checking"))
-        self.assertTrue(self.transition({**second, "phase": "checking"}, "ready", ready={"git_blob": "f" * 40}))
+        self.another_checked()
         visited = []
 
-        class ImmediatePool:
-            def __init__(self, *_):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def submit(self, function, *args):
-                from concurrent.futures import Future
-                future = Future()
-                future.set_result(function(*args))
-                return future
+        def visit(job, _state):
+            visited.append(job["gap"])
+            yield job, lambda: None
 
         def tick(_):
             if len(visited) == 3:
                 raise InterruptedError
 
         with (patch("lifecycle_runner.ThreadPoolExecutor", ImmediatePool),
-              patch.object(runner, "advance", side_effect=lambda job: visited.append(job["gap"])),
+              patch.object(runner, "_advance", side_effect=visit),
               patch("lifecycle_runner.lifecycle.terminal_targets", return_value=[]),
               patch("lifecycle_runner.time.sleep", side_effect=tick),
               self.assertRaises(InterruptedError)):
@@ -315,7 +469,7 @@ class Lifecycle(unittest.TestCase):
             self.now += seconds
 
         with patch("lifecycle_runner.time.sleep", side_effect=wait):
-            runner.advance(self.job())
+            self.advance(runner)
         self.assertEqual(self.now, sent + desk.SPACING)
         calls.beat.assert_called_once_with("beat", {"lease": lease})
         self.assertEqual(self.inspect(cap)["phase"], "submitted")
@@ -324,7 +478,7 @@ class Lifecycle(unittest.TestCase):
         runner, calls, _, cap = self.ready_runner()
         self.dispatch("next", lambda *_: desk.Reply(429, None, b'{"retry_after_s":20}'), hard=False)
         with patch("lifecycle_runner.time.sleep") as wait:
-            runner.advance(self.job())
+            self.advance(runner)
         wait.assert_not_called()
         calls.beat.assert_not_called()
         calls.create_pr.assert_not_called()
@@ -355,11 +509,11 @@ class Lifecycle(unittest.TestCase):
         empty = desk.Reply(200, "900", b'{"gap":null,"retry_after_s":600}')
         self.assertEqual(self.dispatch("next", lambda *_: empty, hard=False), (1, "empty (60-second poll)"))
         state = desk.status(self.work, self.now)
-        self.assertEqual((state["turn_at"], state["not_before"]), (sent + 5, sent + 60))
+        self.assertEqual((state["turn_at"], state["not_before"]), (sent + desk.SPACING, sent + 60))
         self.assertEqual(desk.main(["drain"], work=self.work, clock=lambda: self.now), 0)
         self.assertTrue(desk.status(self.work, self.now)["intake_armed"])
         self.assertEqual(desk._schedule_plan(desk.status(self.work, self.now), self.now).blocker, "draining")
-        self.now = sent + 5
+        self.now = sent + desk.SPACING
         # A still-unresolved release for the superseded generation of this
         # same gap must not fence this generation's final beat and PR.
         old = str(UUID(int=2))
@@ -371,31 +525,32 @@ class Lifecycle(unittest.TestCase):
             db.execute("""INSERT INTO request(id,action,gap,lease,reason,sent,floor)
                           VALUES (?,'release',?,?,'other',?,?)""",
                        ("2" * 24, GAP, old, self.now - 60, self.now - 60))
-        runner.advance(self.job())
+        self.advance(runner)
         self.assertEqual([call[0] for call in calls.mock_calls], [
-            "verify", "preflight", "make_commit", "push", "preflight", "find_pr",
-            "find_push", "confirm_actor", "beat", "create_pr", "confirm_pr",
+            "verify", "preflight", "make_commit", "find_push", "require_preflight_pin",
+            "send_push", "find_push", "preflight", "find_pr", "find_push", "confirm_actor",
+            "require_preflight_pin", "beat", "create_pr", "confirm_pr",
         ])
         calls.beat.assert_called_once_with("beat", {"lease": lease})
         status = self.inspect(cap)
         self.assertEqual((status["phase"], status["pr"], status["release"]), ("submitted", 12345, "queued"))
         self.now += 30
         timings = lifecycle.inventory(self.work, now=self.now)[0]["timings_s"]
-        self.assertEqual(timings, {"queue": 0, "checker": 0, "pass_to_pr": 5})
+        self.assertEqual(timings, {"queue": 0, "checker": 0, "pass_to_pr": desk.SPACING})
 
     def test_runner_does_not_reserve_push_for_previously_staged_fenced_gap(self):
         runner, calls, _, cap = self.ready_runner(ready_only=True)
         self.publication_fence(GAP)
-        runner.advance(self.job())
+        self.advance(runner)
         calls.make_commit.assert_not_called()
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
         self.assertEqual(self.inspect(cap)["phase"], "blocked")
         self.assertIsNone(self.query("SELECT commit_sha FROM lead_job")[0][0])
 
     def test_runner_does_not_reserve_pr_for_previously_pushed_fenced_gap(self):
         runner, calls, _, cap = self.ready_runner()
         self.publication_fence(GAP)
-        runner.advance(self.job())
+        self.advance(runner)
         calls.find_pr.assert_called_once()
         calls.beat.assert_not_called()
         calls.create_pr.assert_not_called()
@@ -410,7 +565,7 @@ class Lifecycle(unittest.TestCase):
             return reply
 
         calls.beat.side_effect = beat
-        runner.advance(self.job())
+        self.advance(runner)
         calls.beat.assert_called_once()
         calls.create_pr.assert_not_called()
         self.assertEqual(self.inspect(cap)["phase"], "blocked")
@@ -419,7 +574,7 @@ class Lifecycle(unittest.TestCase):
         runner, calls, _, cap = self.ready_runner()
         self.publication_fence(GAP)
         calls.find_pr.return_value = 12345
-        runner.advance(self.job())
+        self.advance(runner)
         calls.beat.assert_not_called()
         calls.create_pr.assert_not_called()
         self.assertEqual(self.inspect(cap)["phase"], "submitted")
@@ -430,22 +585,23 @@ class Lifecycle(unittest.TestCase):
         job = self.job()
         alerts = StringIO()
         with redirect_stdout(alerts):
-            runner.advance(job)
-        notice, = alert_lines(alerts.getvalue())
+            self.advance(runner, job)
+        reserved, notice = alert_lines(alerts.getvalue())
+        self.assertTrue(reserved.startswith(f"lifecycle pr-reserved {GAP} "))
         domain, topic, gap, payload = notice.split(" ", 3)
         self.assertEqual((domain, topic, gap), ("lifecycle", "reconcile", GAP))
         self.assertEqual(json.loads(payload), {"run": Path(job["run"]).name, "revision": 1, "phase": "pr_pending"})
         self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
         self.publication_fence(GAP)
         restarted = Runner(self.work, clock=lambda: self.now, transport=calls.beat, publish=calls)
-        restarted.advance(self.job())
+        self.advance(restarted)
         repeated = StringIO()
         with redirect_stdout(repeated):
-            restarted.advance(self.job())
+            self.advance(restarted)
         self.assertEqual(repeated.getvalue(), "")
         self.assertIsNone(self.inspect(cap)["release"])
         calls.find_pr.return_value = 12345
-        restarted.advance(self.job())
+        self.advance(restarted)
         calls.create_pr.assert_called_once()
         calls.beat.assert_called_once()
         self.assertEqual(self.inspect(cap)["release"], "queued")
@@ -453,7 +609,7 @@ class Lifecycle(unittest.TestCase):
     def test_runner_never_creates_after_the_exact_grant_is_lost(self):
         runner, calls, _, cap = self.ready_runner()
         calls.beat.return_value = desk.Reply(410, None, b"{}")
-        runner.advance(self.job())
+        self.advance(runner)
         self.assertTrue(self.inspect(cap)["stale"])
         self.assertEqual(self.jobs(), [])
         calls.create_pr.assert_not_called()
@@ -462,7 +618,7 @@ class Lifecycle(unittest.TestCase):
     def test_runner_operator_reconciliation_requires_exact_absence_and_never_replays(self):
         runner, calls, _, cap = self.ready_runner()
         calls.create_pr.side_effect = OSError("reply lost")
-        runner.advance(self.job())
+        self.advance(runner)
         run = Path(self.job()["run"])
         with self.assertRaises(desk.DeskError):
             runner.resolve_no_effect(run.with_name("different-run"), "independent evidence")
@@ -506,7 +662,7 @@ class Lifecycle(unittest.TestCase):
                          publisher.CHECK_TIMEOUT)
         self.assertEqual(self.jobs(), [])
         calls.make_commit.assert_not_called()
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
         calls.create_pr.assert_not_called()
 
     def test_late_checker_deadline_cannot_release_a_replacement_revision(self):
@@ -799,7 +955,7 @@ with (root / 'child.lock').open('ab') as f:
         self.assertEqual(self.query("SELECT * FROM release_queue"), [])
         calls.verify.assert_not_called()
         calls.make_commit.assert_not_called()
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
 
     def _write_checker_custody(self, runner, job, **fields):
         attempt = runner.stage(job) / "attempt.example"
@@ -844,7 +1000,7 @@ with (root / 'child.lock').open('ab') as f:
         archived, = self.query("SELECT lease,revision,source,source_sha FROM lead_cancelled_check")
         self.assertEqual(tuple(archived), (lease, 1, SOURCE, checking["source_sha"]))
         calls.verify.assert_not_called()
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
 
     def test_reboot_converts_pending_custody_to_exact_no_verdict_without_global_fence(self):
         _, _, run, cap = self.issue()
@@ -965,7 +1121,7 @@ with (root / 'child.lock').open('ab') as f:
 
         calls.verify.side_effect = verify
         runner.verify(self.job())
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
         calls.create_pr.assert_not_called()
         self.assertEqual(self.inspect(cap)["phase"], "ready")
         self.now += 13
@@ -1021,9 +1177,9 @@ with (root / 'child.lock').open('ab') as f:
                 runner = Runner(self.work, clock=lambda: self.now, publish=calls)
                 runner.verify(self.job())
                 if stage == "preflight":
-                    runner.advance(self.job())
+                    self.advance(runner)
                 calls.make_commit.assert_not_called()
-                calls.push.assert_not_called()
+                calls.send_push.assert_not_called()
                 calls.create_pr.assert_not_called()
                 status = self.inspect(cap)
                 self.assertEqual((status["phase"], status["reason"], status["release"]), ("release", "other", "queued"))
@@ -1131,7 +1287,7 @@ with (root / 'child.lock').open('ab') as f:
                 runner.verify(self.job())
                 if stage == "push":
                     self.step_status.return_value = True
-                    runner.advance(self.job())
+                    self.advance(runner)
                     calls.verify.assert_called_once()
                     calls.preflight.assert_called_once()
                 else:
@@ -1139,7 +1295,7 @@ with (root / 'child.lock').open('ab') as f:
                 self.assertEqual([call.args for call in self.step_status.call_args_list],
                                  [(GAP,)] * (1 if stage == "check" else 2))
                 calls.make_commit.assert_not_called()
-                calls.push.assert_not_called()
+                calls.send_push.assert_not_called()
                 calls.create_pr.assert_not_called()
                 self.assertEqual(self.query("SELECT id FROM request"), [])
                 self.assertEqual(self.query("SELECT lease,reason FROM release_queue")[0][:], (lease, "other"))
@@ -1151,7 +1307,7 @@ with (root / 'child.lock').open('ab') as f:
         with self.assertRaises(desk.DeskError):
             runner.resolve_no_effect(Path(job["run"]), "no write")
         self.step_status.return_value = True
-        runner.advance(job)
+        self.advance(runner, job)
         parked = self.job()
         self.assertEqual((parked["phase"], parked["revision"], parked["commit_sha"]),
                          ("pr_wait", job["revision"], job["commit_sha"]))
@@ -1163,7 +1319,7 @@ with (root / 'child.lock').open('ab') as f:
                 desk._queue_release(db, GAP, "other", None, self.now)
         calls.reset_mock()
         self.step_status.reset_mock()
-        runner.advance(parked)
+        self.advance(runner, parked)
         self.assertEqual(calls.mock_calls, [])
         self.step_status.assert_not_called()
         calls.find_pr.return_value = 12345
@@ -1197,10 +1353,10 @@ with (root / 'child.lock').open('ab') as f:
             desk._arm(self.work, clear)
             runner.verify(self.job())
             calls.preflight.side_effect = lambda *_: setattr(accepted, "return_value", stop)
-            runner.advance(self.job())
+            self.advance(runner)
         self.assertEqual(self.inspect(cap)["phase"], "ready")
         calls.make_commit.assert_not_called()
-        calls.push.assert_not_called()
+        calls.send_push.assert_not_called()
         calls.create_pr.assert_not_called()
         self.assertEqual(self.query("SELECT id FROM request"), [])
         self.assertEqual(self.query("SELECT lease FROM release_queue"), [])
@@ -1215,12 +1371,12 @@ with (root / 'child.lock').open('ab') as f:
                 return reply
 
             calls.beat.side_effect = beat
-            runner.advance(self.job())
+            self.advance(runner)
             self.assertEqual(self.inspect(cap)["phase"], "pr_pending")
             self.assertFalse(desk.status(self.work, self.now)["intake_armed"])
             self.assertIsNone(self.inspect(cap)["release"])
             calls.find_pr.return_value = 12345
-            runner.advance(self.job())
+            self.advance(runner)
         calls.beat.assert_called_once_with("beat", {"lease": lease})
         calls.create_pr.assert_not_called()
         calls.confirm_pr.assert_called_once()

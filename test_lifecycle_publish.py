@@ -343,7 +343,7 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
     def test_git_timeout_rest_confirms_exact_commit_without_push(self, gh, ssh, _assert_commit):
         gh.return_value = {'ref': f'refs/heads/{BRANCH}',
                            'object': {'type': 'commit', 'sha': COMMIT}}
-        publish.push(self.work(), candidate(), COMMIT)
+        self.assertTrue(publish.find_push(self.work(), candidate(), COMMIT))
         self.assertEqual(ssh.call_count, 1)
         gh.assert_called_once_with('GET', f'repos/{publish.FORK}/git/ref/heads/{BRANCH}')
 
@@ -353,7 +353,7 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
     def test_rest_failure_never_establishes_absence_or_repeats_push(self, gh, ssh, _assert_commit):
         gh.side_effect = publish.ReadUnavailable('HTTP 404 or unreadable response')
         with self.assertRaises(publish.ReadUnavailable):
-            publish.push(self.work(), candidate(), COMMIT)
+            publish.find_push(self.work(), candidate(), COMMIT)
         self.assertEqual(ssh.call_count, 1)
 
     @patch.object(publish, '_assert_commit')
@@ -366,75 +366,90 @@ with (check.ROOT / 'test.lock').open('ab') as lock:
             with self.subTest(ref=ref, kind=kind, sha=sha):
                 gh.return_value = {'ref': ref, 'object': {'type': kind, 'sha': sha}}
                 with self.assertRaises(publish.PublishError):
-                    publish.push(self.work(), candidate(), COMMIT)
+                    publish.find_push(self.work(), candidate(), COMMIT)
         self.assertEqual(ssh.call_count, 3)
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
-    def test_unconfirmed_push_reads_only_exact_ref_and_never_retries(self, ssh, _assert_commit):
+    @patch.object(publish, '_gh_request')
+    def test_rest_first_exact_positive_avoids_ssh_but_404_requires_ssh(self, gh, ssh, _assert_commit):
+        work = self.work()
+        ref = f'refs/heads/{BRANCH}'
+        gh.return_value = {'ref': ref, 'object': {'type': 'commit', 'sha': COMMIT}}
+        self.assertTrue(publish.find_push(work, candidate(), COMMIT, prefer_rest=True))
+        ssh.assert_not_called()
+        gh.side_effect = publish.ReadUnavailable('404')
+        ssh.return_value = (2, b'', b'')
+        self.assertIs(publish.find_push(work, candidate(), COMMIT, prefer_rest=True), False)
+        ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
+                                    ref, deadline=publish.GH_TIMEOUT)
+        ssh.reset_mock()
+        gh.side_effect = publish.ReadUnavailable('429', retry_after=180)
+        with self.assertRaises(publish.ReadUnavailable) as exc:
+            publish.find_push(work, candidate(), COMMIT, prefer_rest=True)
+        self.assertEqual(exc.exception.retry_after, 180)
+        ssh.assert_not_called()
+
+    @patch.object(publish, '_ssh_git', return_value=(124, b'', b'private transport diagnostic'))
+    def test_ambiguous_push_send_uses_one_fixed_write_and_no_inline_read(self, ssh):
         work = self.work()
         self.authority(work, GAP + '0')
         ref = f'refs/heads/{BRANCH}'
-        absent = (2, b'', b'')
-        ssh.side_effect = [absent, (124, b'', b'private transport diagnostic'), absent]
-        trace = publish.ForkPushTrace()
-        with self.assertRaisesRegex(publish.PublishError, 'no retry attempted') as exc:
-            publish.push(work, candidate(), COMMIT, trace=trace)
+        trace = publish.ForkPushTrace(preflight_ref='absent')
+        with self.assertRaisesRegex(publish.PublishError, 'fixed fork push: command failed') as exc:
+            publish.send_push(work, candidate(), COMMIT, trace=trace)
         self.assertNotIn('private transport diagnostic', str(exc.exception))
-        read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
-        write = call(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify', '--no-follow-tags', publish.FORK_SSH,
-                     f'{COMMIT}:{ref}', deadline=publish.GIT_FETCH, fork_trace=trace)
-        self.assertEqual(ssh.call_args_list, [read, write, read])
+        ssh.assert_called_once_with(work, '-c', 'push.negotiate=true', 'push', '--porcelain', '--no-verify',
+                                    '--no-follow-tags', publish.FORK_SSH, f'{COMMIT}:{ref}',
+                                    deadline=publish.GIT_FETCH, fork_trace=trace)
+        self.assertEqual(trace.outcome, 'ambiguous')
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
-    def test_push_timeout_can_be_reconciled_but_wrong_existing_ref_blocks(self, ssh, _assert_commit):
+    def test_wrong_existing_ssh_ref_never_reports_absence(self, ssh, _assert_commit):
         work = self.work()
-        self.authority(work, GAP + '0')
         ref = f'refs/heads/{BRANCH}'
-        ssh.side_effect = [(2, b'', b''), (124, b'', b''), (0, f'{COMMIT}\t{ref}\n'.encode(), b'')]
-        publish.push(work, candidate(), COMMIT)
-        self.assertEqual(ssh.call_count, 3)
-        ssh.reset_mock(side_effect=True)
         ssh.return_value = (0, f'{MERGE}\t{ref}\n'.encode(), b'')
         with self.assertRaisesRegex(publish.PublishError, 'ref differs'):
-            publish.push(work, candidate(), COMMIT)
+            publish.find_push(work, candidate(), COMMIT)
         ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
                                     ref, deadline=publish.GH_TIMEOUT)
 
-    @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
-    def test_stop_after_exact_ref_read_prevents_fork_write(self, ssh, _assert_commit):
+    def test_stop_after_exact_ref_read_prevents_fork_write(self, ssh):
         work = self.work()
-        ssh.return_value = (2, b'', b'')
         stopped = publish.desk.upstream.Accepted(PIN, True)
         with (patch.object(publish.desk.upstream, 'accepted', return_value=stopped),
               self.assertRaises(publish.desk._UpstreamStopped)):
-            publish.push(work, candidate(), COMMIT)
-        ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
-                                    f'refs/heads/{BRANCH}', deadline=publish.GH_TIMEOUT)
+            publish.send_push(work, candidate(), COMMIT, trace=publish.ForkPushTrace(preflight_ref='absent'))
+        ssh.assert_not_called()
 
     @patch.object(publish, '_assert_commit')
     @patch.object(publish, '_ssh_git')
     def test_fence_observed_after_ref_lookup_prevents_push_but_allows_exact_readback(self, ssh, _assert_commit):
         work = self.work()
-        self.authority(work, GAP + '0')
+        self.authority(work, GAP)
         ref = f'refs/heads/{BRANCH}'
-
-        def ref_absent(*_, **_options):
-            self.authority(work, GAP)
-            return 2, b'', b''
-
-        ssh.side_effect = ref_absent
         with self.assertRaises(publish.desk.DeskError):
-            publish.push(work, candidate(), COMMIT)
-        read = call(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH, ref, deadline=publish.GH_TIMEOUT)
-        self.assertEqual(ssh.call_args_list, [read])
-
-        ssh.reset_mock(side_effect=True)
+            publish.send_push(work, candidate(), COMMIT, trace=publish.ForkPushTrace(preflight_ref='absent'))
+        ssh.assert_not_called()
         ssh.return_value = (0, f'{COMMIT}\t{ref}\n'.encode(), b'')
-        publish.push(work, candidate(), COMMIT)
-        self.assertEqual(ssh.call_args_list, [read])
+        self.assertTrue(publish.find_push(work, candidate(), COMMIT))
+        ssh.assert_called_once_with(work, 'ls-remote', '--exit-code', '--refs', publish.FORK_SSH,
+                                    ref, deadline=publish.GH_TIMEOUT)
+
+    @patch.object(publish, '_tool', return_value=Path('/trusted/gh'))
+    @patch.object(publish, '_exec')
+    def test_github_get_reads_headers_without_logging_retry_payload(self, execute, _tool):
+        execute.return_value = (1, b'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 133\r\n\r\n',
+                                b'private server diagnostic')
+        with self.assertRaises(publish.ReadUnavailable) as limited:
+            publish._gh_request('GET', 'user')
+        self.assertEqual(limited.exception.retry_after, 133)
+        self.assertEqual(str(limited.exception), 'GitHub GET: rate limited')
+        self.assertIn('--include', execute.call_args.args[0])
+        execute.return_value = (0, b'HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"login":"test"}', b'')
+        self.assertEqual(publish._gh_request('GET', 'user'), {'login': 'test'})
 
     @patch.object(publish, '_gh')
     def test_ambiguous_creation_is_one_fixed_post(self, gh):
@@ -587,6 +602,10 @@ class LocalCommit(unittest.TestCase):
                     'commit', '-qm', 'accepted')
                 args.ref = git('rev-parse', 'HEAD')
                 git('update-ref', 'refs/remotes/upstream/main', args.ref)
+                with patch.object(publish, '_tool', return_value=Path(shutil.which('git')).resolve()):
+                    publish.require_preflight_pin(root / '.workdir', args.ref)
+                    with self.assertRaisesRegex(publish.ReadUnavailable, 'accepted upstream changed'):
+                        publish.require_preflight_pin(root / '.workdir', pin)
                 self.assertTrue(race.preflight(args)['present'])
             # The staging path must stop on this accepted ref, even though the
             # candidate was pinned before the other proof landed.
