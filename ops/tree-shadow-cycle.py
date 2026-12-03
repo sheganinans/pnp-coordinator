@@ -20,6 +20,7 @@ KEEP = 32
 REPORT = re.compile(r'[a-f0-9]{64}\.json')
 MAIL = ('/home/ace/.local/state/pnp/runtime/python/bin/python3', '-IB',
         '/usr/local/lib/pnp-coordination/coord_mail.py', 'tree-shadow', 'send')
+MAILBOX = Path('/var/lib/pnp-coordination/mailbox/tree-shadow')
 
 
 def send_findings(report, origin, ssh_config):
@@ -30,10 +31,15 @@ def send_findings(report, origin, ssh_config):
             evidence = ','.join(sorted(finding['evidence']))
             scope = f"{origin}:{tree['gap']}:{tree['job']}:r{tree['revision']}"
             key = hashlib.sha256(f'{scope}:{disposition}:{category}:{evidence}'.encode()).hexdigest()
-            commands.append([*MAIL, 'tree-shadow-' + key[:48], 'finding',
-                             f'Shadow {disposition}/{category}; {scope}; events {evidence}.',
-                             '--ref', f'tree transcript {scope} / {evidence}',
-                             '--action', 'Review the evidence; not proof or lease authority.'])
+            mail_id = 'tree-shadow-' + key[:48]
+            observations = '; '.join(f'{ref}: {label}' for ref, label in sorted(finding.get('observations', {}).items()))
+            summary = f'Shadow {disposition}/{category}; {scope}; events {evidence}.'
+            if observations:
+                summary += ' ' + observations + '.'
+            commands.append((MAILBOX / (mail_id + '.json'),
+                             [*MAIL, mail_id, 'finding', summary,
+                              '--ref', f'tree transcript {scope} / {evidence}',
+                              '--action', 'Review the evidence; not proof or lease authority.']))
     if not commands:
         return
     if ssh_config is not None:
@@ -41,11 +47,13 @@ def send_findings(report, origin, ssh_config):
         if ssh is None:
             raise ValueError('shadow mail requires ssh')
         subprocess.run([ssh, '-T', '-F', ssh_config, '-o', 'BatchMode=yes', 'pnp-ec2',
-                        ' && '.join(shlex.join(cmd) for cmd in commands)],
+                        ' && '.join(f'(test -f {shlex.quote(str(path))} || {shlex.join(cmd)})'
+                                    for path, cmd in commands)],
                        stdout=subprocess.DEVNULL, timeout=25, check=True)
     else:
-        for command in commands:
-            subprocess.run(command, stdout=subprocess.DEVNULL, timeout=3, check=True)
+        for path, command in commands:
+            if not path.is_file():
+                subprocess.run(command, stdout=subprocess.DEVNULL, timeout=3, check=True)
 
 
 def saved_reports(state):

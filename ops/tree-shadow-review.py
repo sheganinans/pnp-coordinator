@@ -21,6 +21,7 @@ MAX_TREES = 20
 MAX_EVENTS = 24
 MAX_CAPSULE_BYTES = 256 * 1024
 MAX_REPORT_BYTES = 32 * 1024
+MAX_SAVED_BYTES = 96 * 1024
 MAX_STREAM_BYTES = 4 * 1024 * 1024
 MAX_FINDINGS = 3
 MAX_REFERENCES = 4
@@ -357,7 +358,7 @@ def private_write(path, data):
 
 def atomic_report(path, report):
     data = encode(report) + b"\n"
-    fail_unless(len(data) <= MAX_REPORT_BYTES, "final report exceeds byte limit")
+    fail_unless(len(data) <= MAX_SAVED_BYTES, "final report exceeds byte limit")
     fd, name = tempfile.mkstemp(prefix=".tree-review-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -502,6 +503,13 @@ def main():
         else:
             result = decode(read_file(review_file, MAX_REPORT_BYTES), MAX_REPORT_BYTES, "external review")
         rows = validate_report(result, by_tree)
+        for row in rows:
+            events = by_tree[tree_key(row)]
+            for finding in row["findings"]:
+                finding["observations"] = {
+                    ref: ("Bash error: " if events[ref]["speaker"] == "tool" else "") + events[ref]["text"]
+                    for ref in finding["evidence"]
+                }
         atomic_report(report, {"schema": 1, "mode": "shadow", "capsule_sha256": hashlib.sha256(canonical).hexdigest(),
                                "coverage": capsule["coverage"], "trees": rows})
     except ReviewError as error:
