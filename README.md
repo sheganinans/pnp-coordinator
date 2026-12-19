@@ -150,6 +150,14 @@ mutations finish, account for retained uncertainty, then switch the exact servic
 checkout and restore the prior arm state. A worker-generation promotion alone
 does not install an engine fix.
 
+The 19 Dec 2026 live qualification on og 2.3.32 exposed identical task/expiry
+responses to concurrent named-agent waits, followed by missing-lease readbacks.
+Admissions are temporarily serialized with `admission_slots=1`; intake remains
+armed and worker/checker limits are unchanged. Serial admissions subsequently
+showed no repeated lease-loss symptom. Restore parallel acquisition only after
+exact concurrent ownership is qualified; local `agent_name` is not authoritative.
+See the [upstream report](https://github.com/open-goat/pequalnp-proofs/discussions/105453#discussioncomment-20554625).
+
 The official client requires the hub's **current** checker image. Existing
 checker runs keep their digest, but a later check may refuse `image-stale` after
 an upstream update. Keep both images; stage the required setup refresh rather

@@ -26,9 +26,13 @@ verified official OpenGoat doctrine. Git history is reference, never live author
 - After a confirmed hand-in, free the lease through the guarded owner path;
   native `og` preserves its queued judgment and credit. Never reserve a local
   worker merely to wait for an upstream verdict.
-- Keep admissions concurrent within the hotloaded admission and worker limits;
-  a slow wait or fenced identity must not serialize unrelated admission.
-  Native `og` still owns upstream pacing and eligibility.
+- Prefer bounded concurrent admissions; a slow wait or fenced identity must not
+  serialize unrelated work. Native `og` owns upstream pacing and eligibility.
+- The 19 Dec 2026 parallel-intake qualification on og 2.3.32 returned identical
+  tasks/expiry to multiple aliases, followed by missing-lease readbacks. Keep
+  `admission_slots=1` until concurrent ownership is qualified; keep intake armed
+  and worker/checker limits unchanged. Track the upstream incident linked in
+  README.md. Do not mistake a local `agent_name` for authenticated ownership.
 - Run long checker tools asynchronously without a caller deadline. Diagnose the
   checker separately from its worker; never replay a pending check because its
   caller exited. Resume only after the exact operation is clear.
