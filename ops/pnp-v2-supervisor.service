@@ -7,7 +7,7 @@ ConditionPathExists=%h/.local/state/pnp/og-v2/config.json
 
 [Service]
 Type=simple
-WorkingDirectory=%h/src/pnp-og-v2
+WorkingDirectory=%h/src/pnp-flow-recovery
 Environment=OG_RUNTIME=/nix/store/mi7484cckkxv8hgiawq1cg89sxknc3bh-podman-5.8.6/bin/podman
 Environment=XDG_CONFIG_HOME=%h/.local/state/pnp/podman-xdg
 Environment=XDG_DATA_HOME=%h/.local/state/pnp/podman-data
