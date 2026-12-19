@@ -1,4 +1,0 @@
-# Keep native project agents and rules, but never import tools from other CLIs.
-disabledProviders: [claude, codex, gemini, github, opencode, cursor, windsurf, vscode, omp-plugins, claude-plugins, agent-plugins]
-mcp:
-  enableProjectConfig: false

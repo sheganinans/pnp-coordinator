@@ -1,4 +1,0 @@
-{
-  "include": ["*.py"],
-  "exclude": [".workdir", ".git", "__pycache__"]
-}
