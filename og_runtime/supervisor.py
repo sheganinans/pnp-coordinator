@@ -1202,10 +1202,19 @@ class Supervisor:
             if state == 'uncertain' or broker is None or broker.action_connection is None:
                 self._stop_worker(aid)
         if (row.get('lease_gone') and aid not in self.children and aid not in self.servers and not jobs
-                and not row.get('pending') and not row.get('unresolved') and not row.get('process_unknown')
-                and (not row.get('receipt') or row.get('stage') in _TERMINAL_STAGES)):
+                and not row.get('pending') and not row.get('unresolved') and not row.get('process_unknown')):
             if state != 'closed':
                 self._save(agent, row, 'admission-closed', state='closed', closed=time.time())
+            return
+        if (state == 'submitted' and row.get('receipt') and not row.get('lease_gone')
+                and not row.get('submitted_release_queued') and row.get('until', 0) > _ms()
+                and aid not in self.children and aid not in self.servers and not jobs
+                and not row.get('pending') and not row.get('unresolved') and not row.get('process_unknown')):
+            # Native og keeps the hand-in and its credit when only the lease is dropped.
+            atomic(self.controls / (uuid.uuid4().hex + '.json'),
+                   {'agent': agent, 'task': row['task'], 'verb': 'release', 'reason': 'no-time',
+                    'text': 'Hand-in retained; freeing the lease while upstream judging continues.'})
+            self._save(agent, row, 'submitted-release-queued', submitted_release_queued=True)
             return
         if state == 'ready' and 'launch' not in jobs:
             self._start(agent, aid, 'launch', 'launch', lambda _job: self._launch(agent, aid))

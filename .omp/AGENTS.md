@@ -23,6 +23,9 @@ verified official OpenGoat doctrine. Git history is reference, never live author
 - Prioritize worker health: exact lease readback, renewal, checking, hand-in,
   verdict, closeout and timely reuse. Investigate stalled or failed slots at once;
   use guarded resume/release rather than waiting for a permanent patch.
+- After a confirmed hand-in, free the lease through the guarded owner path;
+  native `og` preserves its queued judgment and credit. Never reserve a local
+  worker merely to wait for an upstream verdict.
 - Keep admissions concurrent within the hotloaded admission and worker limits;
   a slow wait or fenced identity must not serialize unrelated admission.
   Native `og` still owns upstream pacing and eligibility.
@@ -36,6 +39,8 @@ verified official OpenGoat doctrine. Git history is reference, never live author
   delegate independent implementation; do not stall operational recovery for code.
 - Alerts must force an operator turn. Attach a finite journal waiter, consume its
   durable sequence and immediately rearm; a notification label alone is not delivery.
+- During a production-bound rollout, keep a five-minute progress wakeup until
+  deployment is verified. A quiescence waiter is additional, not a replacement.
 - On wake/reboot verify owner/process identity, unfinished writes, task health,
   model service, checker queue, memory/disk headroom and actual alert delivery.
 - Compare accepted official answers/hour and stage latency after rollouts.

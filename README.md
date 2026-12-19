@@ -108,6 +108,12 @@ the exact checked bytes; adoption tasks record a native `og say --kind finding`
 event. Findings are not proof receipts or accepted verdicts. Screening, adoption
 and lease release remain upstream decisions; do not resend a pending finding.
 
+After an acknowledged proof hand-in and worker exit, the owner queues one guarded
+lease release. Native `og` preserves the queued hand-in and its credit; upstream
+judging must not reserve a local proof worker. A confirmed release frees the
+worker even if its verdict remains pending. A refused or uncertain release stays
+visible for operator reconciliation, without an automatic replay.
+
 Run `proofctl check FILE` with bash `async: true, timeout: 0`, then await its
 actual result before submitting. The client waits through queueing; the owner
 still bounds native execution. A caller timeout is not a failed check or a
@@ -180,15 +186,15 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or
 80-worker qualification. A real sandbox probe and live account/checker readiness
 are separate gates; do not describe source inspection as a live pass.
 
-Verified locally: 28 isolated regressions, including concurrent intake and real
-Unix-socket status during checks; 80 fixture workers through checking,
+Verified isolated coverage includes concurrent intake, real Unix-socket status
+during checks, guarded hand-in release and retained receipt metadata; 80 fixture workers through checking,
 submission, verdict observation and confirmed closeout across two generations
 with hotloaded capacity; and real Bubblewrap isolation plus native Omp model
 broker configuration. The fixture timings are not proof-performance benchmarks.
