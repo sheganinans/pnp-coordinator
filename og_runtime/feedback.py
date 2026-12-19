@@ -242,7 +242,7 @@ class FeedbackFollower:
             self.db.execute('UPDATE receipts SET admission=?,generation=? WHERE receipt=?', (*bound, rid))
         return rid, row['task'], kind
 
-    def _observe(self, agent, candidates, at, source, owner_seq=None):
+    def _observe(self, agent, candidates, at, source, owner_seq=None, provenance=None):
         seen = {}
         for candidate in candidates:
             if candidate is not None:
@@ -264,10 +264,10 @@ class FeedbackFollower:
                 continue
             stages = {entry[3] for entry in entries if entry[3] is not None}
             stage = next(iter(stages)) if len(stages) == 1 else None
-            self._observe_receipt(row, rid, agent, task, kind, digest, stage, at, source, owner_seq)
+            self._observe_receipt(row, rid, agent, task, kind, digest, stage, at, source, owner_seq, provenance)
         return sorted(conflicts)
 
-    def _observe_receipt(self, row, rid, agent, task, kind, digest, stage, at, source, owner_seq):
+    def _observe_receipt(self, row, rid, agent, task, kind, digest, stage, at, source, owner_seq, provenance):
         if row is not None:
             generation = row['generation']
         else:
@@ -298,7 +298,7 @@ class FeedbackFollower:
                                       'association': 'registered' if admission is not None else 'unlinked',
                                       'generation': generation, 'kind': kind, 'bytes': digest, 'stage': stage,
                                       'observed': at, 'first_observed_accepted_at': accepted,
-                                      'source': source, 'owner_seq': owner_seq}, rid, stage)
+                                      'source': source, 'owner_seq': owner_seq, **(provenance or {})}, rid, stage)
 
     def _observe_status(self, agent, data, at, source, generation=None, owner_seq=None):
         payload = _object(data.get('payload'))
@@ -309,7 +309,8 @@ class FeedbackFollower:
             if source == 'owner':
                 self.db.execute('''INSERT INTO owner_status VALUES (?,?) ON CONFLICT(agent)
                                    DO UPDATE SET at=max(at,excluded.at)''', (agent, at))
-            conflicts = self._observe(agent, _hands(payload, agent), at, source, owner_seq)
+            provenance = {key: data[key] for key in ('stdout', 'stderr') if key in data}
+            conflicts = self._observe(agent, _hands(payload, agent), at, source, owner_seq, provenance)
             if conflicts:
                 self._health(agent, at, source, 'receipt-identity-mismatch', receipts=conflicts, **details)
                 return False
