@@ -89,6 +89,11 @@ Events are sequence-indexed; metrics distinguish local checking from official
 hand-in verdicts. Accepted answers/hour is the primary throughput goal, not
 agent count or local pass count. Missing measurements remain unknown.
 
+`proofctl submit FILE` follows the task's verifier: certificate tasks submit only
+the exact checked bytes; adoption tasks record a native `og say --kind finding`
+event. Findings are not proof receipts or accepted verdicts. Screening, adoption
+and lease release remain upstream decisions; do not resend a pending finding.
+
 ## Hot reload and rollback
 
 Register a new immutable generation (`init` with the new pinned inputs, or
