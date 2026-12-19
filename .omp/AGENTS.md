@@ -23,6 +23,15 @@ verified official OpenGoat doctrine. Git history is reference, never live author
 - Prioritize worker health: exact lease readback, renewal, checking, hand-in,
   verdict, closeout and timely reuse. Investigate stalled or failed slots at once;
   use guarded resume/release rather than waiting for a permanent patch.
+- Keep admissions concurrent within the hotloaded admission and worker limits;
+  a slow wait or fenced identity must not serialize unrelated admission.
+  Native `og` still owns upstream pacing and eligibility.
+- Run long checker tools asynchronously without a caller deadline. Diagnose the
+  checker separately from its worker; never replay a pending check because its
+  caller exited. Resume only after the exact operation is clear.
+- Worker generations hotload independently of the engine. The current engine
+  stops active work on shutdown: stage engine fixes separately and use a measured
+  quiescent cutover, never an unannounced restart across productive checks.
 - Investigate recurring defects and stage permanent fixes promptly. During load,
   delegate independent implementation; do not stall operational recovery for code.
 - Alerts must force an operator turn. Attach a finite journal waiter, consume its

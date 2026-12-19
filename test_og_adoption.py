@@ -3,11 +3,10 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from og_runtime.supervisor import Journal, Supervisor
+from og_runtime.supervisor import Journal, Supervisor, _Broker
 
 
 _AGENT = 'proof-0001'
@@ -53,8 +52,7 @@ class AdoptionTests(unittest.IsolatedAsyncioTestCase):
         self.base.mkdir(mode=0o700)
         self.work = self.base / 'work'
         self.work.mkdir(mode=0o700)
-        self.broker = SimpleNamespace(path=self.base / 'owner.sock',
-                                      server=Mock(spec=asyncio.AbstractServer), connection=None)
+        self.broker = _Broker(self.base / 'owner.sock', Mock(spec=asyncio.AbstractServer))
         self.owner.servers[_ADMISSION] = self.broker
         self.make_admission('adoption', 'source')
         (self.work / _FILE).write_text(_TEXT, encoding='utf-8')
@@ -73,7 +71,7 @@ class AdoptionTests(unittest.IsolatedAsyncioTestCase):
         reader.feed_data(json.dumps(data).encode() + b'\n')
         reader.feed_eof()
         writer = Mock(spec=asyncio.StreamWriter)
-        self.broker.connection = writer
+        self.broker.connections.add(writer)
         await self.owner._request(_AGENT, _ADMISSION, self.broker, reader, writer)
         return json.loads(writer.write.call_args.args[0])
 

@@ -29,6 +29,11 @@ _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 _MAX_CANDIDATE = 16 * 1024 * 1024
 _REQUEST_LIMIT = 65536
+_BROKER_LIMIT = 4
+_BROKER_BUSY = (b'{"ok":false,"returncode":2,"failure":"broker-busy",'
+                b'"error":"too many broker requests; no action was attempted"}\n')
+_DEFAULT_ADMISSION_SLOTS = 8
+_MAX_ADMISSION_SLOTS = 64
 _TERMINAL_STAGES = {'proved', 'passed', 'accepted', 'refuted', 'rejected', 'withdrawn'}
 _RETAINED = {'files-pending', 'draft-not-writable'}
 
@@ -252,7 +257,8 @@ class _Job:
 class _Broker:
     path: Path
     server: asyncio.AbstractServer
-    connection: asyncio.StreamWriter | None = None
+    connections: set[asyncio.StreamWriter] = field(default_factory=set)
+    action_connection: asyncio.StreamWriter | None = None
 
 
 @dataclass
@@ -272,10 +278,10 @@ class Supervisor:
         self.stop = Event()
         self.rows = {}
         self.operations = {}
-        self.admission = None
         self.servers = {}
         self.children = {}
         self.config_values = {'slots': 1, 'armed': False, 'checker_slots': 8,
+                              'admission_slots': _DEFAULT_ADMISSION_SLOTS,
                               'stall_seconds': 900, 'status_seconds': 30}
         self.config_error = None
         self.cursor = 0
@@ -290,6 +296,7 @@ class Supervisor:
             raise ValueError('armed must be explicit boolean')
         result = {'armed': config['armed']}
         for name, default, maximum in (('slots', None, 256), ('checker_slots', 8, 64),
+                                       ('admission_slots', _DEFAULT_ADMISSION_SLOTS, _MAX_ADMISSION_SLOTS),
                                        ('stall_seconds', 900, None), ('status_seconds', 30, None)):
             value = config.get(name, default)
             if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
@@ -338,8 +345,6 @@ class Supervisor:
                 del channels[channel]
                 if not channels:
                     del self.operations[aid]
-                if channel == 'admission':
-                    self.admission = None
 
         channels = self.operations.setdefault(aid, {})
         if channel in channels:
@@ -386,8 +391,8 @@ class Supervisor:
         if broker is not None:
             broker.server.close()
             broker.path.unlink(missing_ok=True)
-            if broker.connection is not None:
-                broker.connection.close()
+            for writer in broker.connections:
+                writer.close()
 
     async def _broker(self, agent, aid, ipc):
         path = ipc / 'owner.sock'
@@ -397,26 +402,32 @@ class Supervisor:
         try:
             sock.bind(f'/proc/self/fd/{fd}/owner.sock')
             path.chmod(0o600)
-            sock.listen(4)
+            sock.listen(_BROKER_LIMIT)
 
             def connect(reader, writer):
-                broker = self.servers.get(aid)
-                if broker is None or broker.connection is not None:
+                if self.servers.get(aid) is not broker:
                     writer.close()
+                elif len(broker.connections) >= _BROKER_LIMIT:
+                    try:
+                        writer.write(_BROKER_BUSY)
+                    except OSError:
+                        pass
+                    finally:
+                        writer.close()
                 else:
-                    broker.connection = writer
+                    broker.connections.add(writer)
                     asyncio.create_task(self._request(agent, aid, broker, reader, writer))
 
             server = await asyncio.start_unix_server(
                 connect,
-                sock=sock, limit=_REQUEST_LIMIT, backlog=4, start_serving=False)
+                sock=sock, limit=_REQUEST_LIMIT, backlog=_BROKER_LIMIT, start_serving=False)
         except BaseException:
             sock.close()
             path.unlink(missing_ok=True)
             raise
         finally:
             os.close(fd)
-        self.servers[aid] = _Broker(path, server)
+        broker = self.servers[aid] = _Broker(path, server)
         await server.start_serving()
 
     async def _request(self, agent, aid, broker, reader, writer):
@@ -428,7 +439,9 @@ class Supervisor:
                 req = json.loads(raw)
                 if not isinstance(req, dict) or req.keys() - {'verb', 'file', 'reason', 'text'}:
                     raise ValueError('request may not name a task or supply client options')
-                result = await self._action(agent, aid, req)
+                if self.servers.get(aid) is not broker:
+                    return
+                result = await self._action(agent, aid, broker, writer, req)
             except Exception as exc:
                 result = {'ok': False, 'returncode': 2, 'error': str(exc)}
             writer.write(json.dumps(result, ensure_ascii=False).encode('utf-8') + b'\n')
@@ -436,7 +449,9 @@ class Supervisor:
         except (OSError, TimeoutError):
             pass
         finally:
-            broker.connection = None
+            if broker.action_connection is writer:
+                broker.action_connection = None
+            broker.connections.discard(writer)
             writer.close()
 
     @staticmethod
@@ -558,11 +573,13 @@ class Supervisor:
             'harder problems, including general-purpose SAT solving when it would enable such attacks. Do not '
             'conduct or materially advance cryptanalysis regardless of framing, intent or practicality. Do not '
             'give partial solutions or workarounds. In such cases use proofctl drop --reason taken-in-error '
-            'with a minimal public scope explanation and stop. For a formal proof use proofctl check FILE then '
-            'proofctl submit FILE; a check pass is not a hub verdict. On an adoption task write a UTF-8 finding '
-            'and use proofctl submit FILE (there is no kernel check). A finding awaiting screening is not posted; '
-            'do not submit it again. Use proofctl status to inspect state. Stop work once an answer is handed '
-            'in or a finding is sent for screening. If unable to complete, give an honest official drop reason. '
+            'with a minimal public scope explanation and stop. For a formal proof run proofctl check FILE with '
+            'bash async: true and timeout: 0; await its result before proofctl submit FILE. If the wait is lost, '
+            'inspect proofctl status, do not replay. A check pass is not a hub verdict. On an adoption task '
+            'write a UTF-8 finding and use proofctl submit FILE (there is no kernel check). A finding awaiting '
+            'screening is not posted; do not submit it again. Use proofctl status to inspect state. Stop work '
+            'once an answer is handed in or a finding is sent for screening. If unable to complete, give an '
+            'honest official drop reason. '
             'Stop immediately on lease loss.\n'
             + json.dumps({'task': row['task'], 'agent': agent, 'generation': row['generation'],
                           'admission': row['admission'], 'rules_sha256': digest}) + '\n'
@@ -649,23 +666,27 @@ class Supervisor:
             raise ValueError('task is not live and clear for this action')
         return row
 
-    async def _action(self, agent, aid, req):
+    async def _action(self, agent, aid, broker, writer, req):
         row = self._row(agent, aid)
         verb = req.get('verb')
         if verb == 'status':
             result = {'ok': True, 'returncode': 0, 'admission': aid, 'task': row.get('task'),
                       'state': row['state'], 'until': row.get('until'), 'lease_status': row.get('lease_status', 'unknown'),
                       'receipt': row.get('receipt'), 'stage': row.get('stage'), 'reason': row.get('reason')}
+            action = self.operations.get(aid, {}).get('action')
+            result['action'] = action.kind if action is not None else None
+            result['checked_sha256'] = row.get('checked_sha256')
             if 'finding' in row:
                 result['finding'] = row['finding']
             return result
         if verb not in ('check', 'submit', 'drop'):
             raise ValueError('allowed actions: status, check, submit, drop')
+        if broker.action_connection is not None or self.operations.get(aid, {}).keys() & {'action', 'control'}:
+            return {'ok': False, 'returncode': 2, 'failure': 'action-busy',
+                    'error': 'an action is already in progress; no new action was attempted'}
         row = self._live_action(agent, aid, worker=verb != 'drop')
-        if row['state'] not in ('running', 'submitted') or aid not in self.servers:
+        if row['state'] not in ('running', 'submitted'):
             raise ValueError('this admission no longer has a working broker')
-        if self.operations.get(aid, {}).keys() & {'action', 'control'}:
-            raise ValueError('an action is already in progress')
         adoption = verb != 'drop' and _adoption(row)
         if adoption and verb == 'check':
             return {'ok': False, 'returncode': 2, 'failure': 'not-kernel-checked',
@@ -690,6 +711,7 @@ class Supervisor:
                 raise
         job = self._start(agent, aid, 'action', args[0],
                           lambda job: self._execute_action(agent, aid, 'action', args, job, frozen, digest))
+        broker.action_connection = writer
         return await asyncio.shield(job)
 
     async def _execute_action(self, agent, aid, channel, args, job, frozen=None, digest=None):
@@ -759,7 +781,10 @@ class Supervisor:
         if result['uncertain']:
             changes.update(state='uncertain', reason=f'uncertain {verb}; exact official readback required')
         elif _success(result):
-            if verb == 'check' and row['state'] == 'running' and not row.get('lease_gone') and row['until'] > _ms():
+            if (verb == 'check' and row['state'] in ('running', 'halted')
+                    and row.get('task') == task and row.get('lease_status') == 'held'
+                    and row['until'] > _ms() and not row.get('lease_gone')
+                    and not row.get('unresolved') and not job.cancel.is_set()):
                 proof = payload['receipt'].get('bytes')
                 changes.update(checked_sha256=digest, judge_bytes=proof if _hash(proof) else None)
                 kind = 'candidate-checked'
@@ -1101,6 +1126,9 @@ class Supervisor:
                                  check_cleanup_unknown=check_unknown)
                 if check_unknown:
                     self._event(agent, aid, 'check-cleanup-unknown', reason='unfinished check recovered')
+            elif row['state'] == 'taking' and row.keys() == {'state', 'admission', 'generation', 'started_ns'}:
+                # Only an untouched reservation proves no durable wait intent was written.
+                row = self._save(agent, row, 'admission-not-started', state='idle')
             elif row['state'] in ('running', 'launching'):
                 row = self._save(agent, row, 'worker-halted', state='halted', reason='owner restarted')
             if aid in self.children:
@@ -1134,7 +1162,8 @@ class Supervisor:
             state = row['state']
         if state in ('closing', 'submitted', 'uncertain', 'finding-recorded', 'finding-screening') or row.get('lease_gone'):
             broker = self.servers.get(aid)
-            if state == 'uncertain' or broker is None or broker.connection is None:
+            # Let the mutation reply drain, but do not let status or idle readers pin a terminal worker.
+            if state == 'uncertain' or broker is None or broker.action_connection is None:
                 self._stop_worker(aid)
         if (row.get('lease_gone') and aid not in self.children and aid not in self.servers and not jobs
                 and not row.get('pending') and not row.get('unresolved') and not row.get('process_unknown')
@@ -1179,14 +1208,17 @@ class Supervisor:
                 self._event(agent, row['admission'], 'owner-error', error=str(exc))
         self._controls()
         config = self.config_values
-        if self.config_error is not None or not config['armed'] or self.admission is not None or self.stop.is_set():
+        if self.config_error is not None or not config['armed'] or self.stop.is_set():
             return
         slots = config['slots']
         active = sum(row['state'] not in ('closed', 'idle', 'review') for row in self.rows.values())
-        if active >= slots:
+        acquiring = sum('admission' in jobs for jobs in self.operations.values())
+        available = min(slots - active, config['admission_slots'] - acquiring)
+        if available <= 0:
             return
+        cursor = self.cursor
         for offset in range(slots):
-            index = (self.cursor + offset) % slots
+            index = (cursor + offset) % slots
             agent = f'proof-{index + 1:04d}'
             row = self.rows.get(agent)
             if row is not None and (row['state'] not in ('idle', 'closed') or row.get('retry_at', 0) > time.time()
@@ -1197,19 +1229,23 @@ class Supervisor:
             generation = self.store.active()
             if generation is None:
                 raise ValueError('armed with no active generation')
+            if self.stop.is_set():
+                return
             aid = uuid.uuid4().hex
             self._save(agent, {}, 'admission-started', state='taking', admission=aid,
                        generation=generation.id, started_ns=time.time_ns())
-            self.admission = aid
-            self._start(agent, aid, 'admission', 'wait', lambda job: self._admit(agent, aid, job))
+            self._start(agent, aid, 'admission', 'wait', lambda job, a=agent, i=aid: self._admit(a, i, job))
             self.cursor = index + 1
-            break
+            available -= 1
+            if available == 0:
+                break
 
     async def _run(self):
-        # Long checks cannot exhaust the threads reserved for reads, renewals, other
-        # writes, and the single acquiring wait. The count in each lane is bounded.
+        # Reserve room for reads, renewals and writes even when both hotloaded
+        # lanes (checks and acquiring waits) are at their maximum.
         asyncio.get_running_loop().set_default_executor(
-            concurrent.futures.ThreadPoolExecutor(max_workers=64 + 8 + 16 + 8 + 1, thread_name_prefix='og'))
+            concurrent.futures.ThreadPoolExecutor(max_workers=64 + 8 + 16 + 8 + _MAX_ADMISSION_SLOTS,
+                                                  thread_name_prefix='og'))
         self.status_limit = asyncio.Semaphore(8)
         self.renew_limit = asyncio.Semaphore(16)
         self.write_limit = asyncio.Semaphore(8)

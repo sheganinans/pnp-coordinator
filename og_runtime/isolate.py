@@ -18,8 +18,18 @@ import uuid
 _STORE = Path('/nix/store')
 _SYSTEM_BIN = Path('/run/current-system/sw/bin')
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_START = 'Complete this exact assigned task. Read assignment.txt and all pack context first. Use proofctl for task actions.'
-_RESUME = 'Continue this exact assigned task from the retained session. Verify the lease with proofctl status before working.'
+_CHECK_WAIT = (
+    ' Run proofctl check FILE with bash async: true and timeout: 0, then wait for that result before submitting. '
+    'A lost wait is not permission to repeat a mutation; inspect proofctl status instead.'
+)
+_START = (
+    'Complete this exact assigned task. Read assignment.txt and all pack context first. Use proofctl for task actions.'
+    + _CHECK_WAIT
+)
+_RESUME = (
+    'Continue this exact assigned task from the retained session. Verify the lease with proofctl status before working.'
+    + _CHECK_WAIT
+)
 
 
 def _store_executable(name, value):
@@ -123,7 +133,7 @@ def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thin
                  '--service-tier', service_tier, '--append-system-prompt', '/work/assignment.txt']
         args += ['--config', '/model-profile/config.yml']
         if restore is not None:
-            args += ['--restore', '/work/sessions/' + restore, _RESUME]
+            args += ['--resume', '/work/sessions/' + restore, _RESUME]
         else:
             args.append(_START)
         yield args, tuple(inherit)

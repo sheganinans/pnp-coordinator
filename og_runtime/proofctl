@@ -20,10 +20,11 @@ def main():
     request = {'verb': args.verb, 'file': args.file, 'reason': args.reason, 'text': args.text}
     try:
         with socket.socket(socket.AF_UNIX) as sock:
-            # The checker owns its deadline. The worker tool must let this finish.
-            sock.settimeout(7600)
+            sock.settimeout(5)
             sock.connect(os.environ.get('PROOF_SOCKET', '/ipc/owner.sock'))
             sock.sendall(json.dumps(request).encode() + b'\n')
+            # A check may wait in the owner's queue before its checker deadline starts.
+            sock.settimeout(None if args.verb == 'check' else 7600)
             with sock.makefile('rb') as incoming:
                 data = incoming.readline(_REPLY_LIMIT + 1)
         if len(data) > _REPLY_LIMIT or not data.endswith(b'\n'):

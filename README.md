@@ -75,9 +75,12 @@ python3 -m og_runtime --root "$STATE" events --after 0 --count 100
 ```
 
 Set `armed` in the atomic config only when authorized. It gates new admission,
-not existing-task servicing. Update `slots` and `checker_slots` by writing a
-complete temporary JSON file and atomically replacing `config.json`.
-Do not restart the supervisor for these changes.
+not existing-task servicing. Update `slots`, `checker_slots` and `admission_slots`
+by writing a complete temporary JSON file and atomically replacing `config.json`.
+Do not restart the supervisor for these changes. `admission_slots` defaults to
+eight (range 1–64); concurrent native waits also consume the worker-slot limit.
+Lowering a limit gates future starts, never cancels an existing wait or lease.
+Each wait keeps its own durable intent and uncertainty fence.
 
 `watch --after SEQUENCE` exits on a new actionable event. Attach one finite,
 background waiter to the operator session; completion forces a turn. Read and
@@ -94,6 +97,13 @@ the exact checked bytes; adoption tasks record a native `og say --kind finding`
 event. Findings are not proof receipts or accepted verdicts. Screening, adoption
 and lease release remain upstream decisions; do not resend a pending finding.
 
+Run `proofctl check FILE` with bash `async: true, timeout: 0`, then await its
+actual result before submitting. The client waits through queueing; the owner
+still bounds native execution. A caller timeout is not a failed check or a
+reason to replay it. Status remains available during checks and reports the
+active action and successfully checked byte digest. Duplicate mutations receive
+an explicit busy response; they are not executed.
+
 ## Hot reload and rollback
 
 Register a new immutable generation (`init` with the new pinned inputs, or
@@ -103,6 +113,13 @@ in-flight admissions and held tasks keep their original generation.
 referenced by a retained admission. Do not replace a running generation's files.
 Supervisor engine changes use a separately staged runtime release, not an
 in-place source overwrite.
+
+The current engine's shutdown stops leads and cancels outstanding native work;
+recovery also stops surviving leads. Do not restart it underneath active checks.
+For an engine cutover, gate only new intake, let productive leads/checks and
+mutations finish, account for retained uncertainty, then switch the exact service
+checkout and restore the prior arm state. A worker-generation promotion alone
+does not install an engine fix.
 
 The official client requires the hub's **current** checker image. Existing
 checker runs keep their digest, but a later check may refuse `image-stale` after
@@ -120,6 +137,10 @@ Resume requires exact fresh lease readback and an unambiguous retained session.
 Release uses the official reason and preserves evidence. Unknown mutations
 remain fenced until exact upstream evidence resolves their outcome.
 A blocked slot must be diagnosed promptly without draining unrelated work.
+An exited worker can still have a productive native check in flight. Inspect
+the exact pending operation and checker process before resuming or releasing.
+After a completed check, guarded resume keeps the retained session; successful
+exact-byte results survive worker exit only while the lease remains live and clear.
 
 Do not start two owners. On reboot inspect authority, unfinished operations,
 live tasks, processes, model broker, checker runtime, disk and delivered alerts
@@ -148,17 +169,21 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or
 80-worker qualification. A real sandbox probe and live account/checker readiness
 are separate gates; do not describe source inspection as a live pass.
 
-Verified locally: ten isolated regressions; 80 fixture workers through checking,
+Verified locally: 28 isolated regressions, including concurrent intake and real
+Unix-socket status during checks; 80 fixture workers through checking,
 submission, verdict observation and confirmed closeout across two generations
 with hotloaded capacity; and real Bubblewrap isolation plus native Omp model
 broker configuration. The fixture timings are not proof-performance benchmarks.
+The worker-wait recovery also passed a real 65-second asynchronous tool call
+inside the worker sandbox and headless continuation of that same saved session.
+This is infrastructure verification, not a task proof or hub verdict.
 Live qualification also passed: existing GitHub identity restored, Sol
 auto/priority returned READY from the actual worker sandbox, and the official
 `og lean` sandbox compiled the independent smoke file using checker digest
