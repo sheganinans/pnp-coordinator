@@ -32,9 +32,18 @@ class _Admission(TypedDict):
     blocked: _Blocked
 
 
-class _LaneSample(TypedDict):
+class _ActivityCounts(TypedDict):
     queued: int
     running: int
+
+
+class _CheckerTypes(TypedDict):
+    proof: _ActivityCounts
+    split: _ActivityCounts
+    other: _ActivityCounts
+
+
+class _LaneSample(_ActivityCounts):
     oldest_seconds: float | None
     oldest_queued_seconds: float | None
     limit: int | None
@@ -55,6 +64,7 @@ class _Snapshot(TypedDict):
     observed_at: float
     admission: _Admission
     lanes: dict[_Lane, _LaneSample]
+    checker_types: _CheckerTypes
     attention: _Attention
 
 
@@ -64,23 +74,29 @@ class _Activity:
     running: bool = False
 
 
-def _lane_samples(activities: Iterable[dict[_Lane, _Activity]], limits: dict[_Lane, int | None],
-                  now: float) -> dict[_Lane, _LaneSample]:
+def _lane_samples(activities: Iterable[tuple[str, dict[_Lane, _Activity]]], limits: dict[_Lane, int | None],
+                  now: float) -> tuple[dict[_Lane, _LaneSample], _CheckerTypes]:
     lanes: dict[_Lane, _LaneSample] = {
         lane: {'queued': 0, 'running': 0, 'oldest_seconds': None, 'oldest_queued_seconds': None, 'limit': limit}
         for lane, limit in limits.items()
     }
-    for activity in activities:
+    checker_types: _CheckerTypes = {'proof': {'queued': 0, 'running': 0},
+                                   'split': {'queued': 0, 'running': 0},
+                                   'other': {'queued': 0, 'running': 0}}
+    for kind, activity in activities:
         for lane, item in activity.items():
             sample = lanes[lane]
             age = now - item.entered
+            state = 'running' if item.running else 'queued'
+            sample[state] += 1
             sample['oldest_seconds'] = max(age, sample['oldest_seconds'] or 0.)
-            if item.running:
-                sample['running'] += 1
-            else:
-                sample['queued'] += 1
+            if not item.running:
                 sample['oldest_queued_seconds'] = max(age, sample['oldest_queued_seconds'] or 0.)
-    return lanes
+            if lane == 'check':
+                # The action lane only routes native split additions here.
+                checker_type = 'proof' if kind == 'check' else 'split' if kind == 'add' else 'other'
+                checker_types[checker_type][state] += 1
+    return lanes, checker_types
 
 
 def _gone(row):

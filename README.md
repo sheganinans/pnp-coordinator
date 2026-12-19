@@ -103,6 +103,9 @@ sample for admission headroom, reusable identities, the effective admission
 gate, queued and running work by lane, and uncertainty and lease deadlines.
 Lane ages are in seconds; control orchestration can overlap its sublanes.
 Unknown ages are `null`; checker cleanup reservations are not running checks.
+`checker_types` breaks down the check lane into proof, split, and other jobs
+using the same queued and running counts. It excludes cleanup reservations,
+just as the check lane does.
 Treat an absent sample or one older than 20 seconds as unavailable or stale.
 Reading this file does not enqueue work, call the hub, or establish continuous
 owner liveness. It contains no task or lease IDs, credentials, or raw payloads.

@@ -1376,11 +1376,11 @@ class Supervisor:
         limits: dict[_Lane, int | None] = {'admission': self.config_values['admission_slots'],
                                           'check': self.config_values['checker_slots'], 'status': _STATUS_LIMIT,
                                           'renew': _RENEW_LIMIT, 'write': _WRITE_LIMIT, 'control': None, 'launch': None}
-        activities = (job.activity for jobs in self.operations.values() for job in jobs.values()
+        activities = ((job.kind, job.activity) for jobs in self.operations.values() for job in jobs.values()
                       if not job.future.done())
+        lanes, checker_types = _lane_samples(activities, limits, monotonic)
         return {'version': 1, 'observed_at': observed_at, 'admission': self._admission_sample(observed_at),
-                'lanes': _lane_samples(activities, limits, monotonic),
-                'attention': _attention(self.rows.values(), observed_at)}
+                'lanes': lanes, 'checker_types': checker_types, 'attention': _attention(self.rows.values(), observed_at)}
 
     def _tick(self):
         try:

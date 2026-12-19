@@ -166,6 +166,44 @@ class SupervisorTelemetryTests(unittest.IsolatedAsyncioTestCase):
         for name in ('status', 'renew', 'write'):
             self.assert_lane(self.sample()['lanes'][name], 0, 0)
 
+    async def test_checker_types_track_queued_and_running_jobs_when_saturated(self):
+        self.owner.config_values['checker_slots'] = 2
+        entered = asyncio.Queue()
+        releases = [asyncio.Event() for _ in range(5)]
+
+        async def mutate(agent, row, channel, args, job, digest):
+            index = int(agent.rsplit('-', 1)[1]) - 1
+            entered.put_nowait(index)
+            await releases[index].wait()
+            return _success()
+
+        self.enterContext(patch.object(self.owner, '_mutate_action', mutate))
+        proof = ['check', _TASK]
+        split = ['add', _TASK, '--split', 'split.json']
+
+        def start(index, args):
+            agent, aid = self.row(index + 1, 'running', task=_TASK, until=_UNTIL, lease_status='held')
+            return self.owner._start(agent, aid, 'action', args[0], lambda job: self.owner._execute_action(
+                agent, aid, 'action', args, job))
+
+        jobs = [start(index, args) for index, args in enumerate((split, split, proof, split, proof))]
+        await asyncio.wait_for(entered.get(), 1)
+        await asyncio.wait_for(entered.get(), 1)
+        sample = self.sample()
+        self.assert_lane(sample['lanes']['check'], 3, 2)
+        self.assertEqual(sample['checker_types'], {'proof': {'queued': 2, 'running': 0},
+                                                  'split': {'queued': 1, 'running': 2},
+                                                  'other': {'queued': 0, 'running': 0}})
+
+        releases[0].set()
+        await jobs[0]
+        self.assertEqual(await asyncio.wait_for(entered.get(), 1), 2)
+        sample = self.sample()
+        self.assert_lane(sample['lanes']['check'], 2, 2)
+        self.assertEqual(sample['checker_types'], {'proof': {'queued': 1, 'running': 1},
+                                                  'split': {'queued': 1, 'running': 1},
+                                                  'other': {'queued': 0, 'running': 0}})
+
     async def test_recovered_checker_cleanup_charge_is_not_a_running_check(self):
         prior_agent, _ = self.row(1, 'running', task=_TASK, until=_UNTIL, lease_status='held')
         self.owner._intent(prior_agent, self.owner.rows[prior_agent], 'action', ['check', _TASK])
@@ -186,6 +224,9 @@ class SupervisorTelemetryTests(unittest.IsolatedAsyncioTestCase):
         sample = self.sample()
         self.assert_lane(sample['lanes']['check'], 1, 0)
         self.assertEqual(sample['lanes']['check']['limit'], 1)
+        self.assertEqual(sample['checker_types'], {'proof': {'queued': 1, 'running': 0},
+                                                  'split': {'queued': 0, 'running': 0},
+                                                  'other': {'queued': 0, 'running': 0}})
         self.assertEqual(sample['attention']['checker_cleanup_unknown'], 1)
         self.assertEqual(sample['attention']['uncertain_actions'], 1)
         self.assertIsNone(sample['attention']['oldest_uncertain_seconds'])
