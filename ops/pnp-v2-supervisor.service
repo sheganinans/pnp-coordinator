@@ -1,0 +1,25 @@
+[Unit]
+Description=PNP v2 pinned OpenGoat supervisor
+After=network-online.target pnp-v2-model-broker.service
+Wants=network-online.target
+Wants=pnp-v2-model-broker.service
+ConditionPathExists=%h/.local/state/pnp/og-v2/config.json
+
+[Service]
+Type=simple
+WorkingDirectory=%h/src/pnp-og-v2
+Environment=OG_RUNTIME=/nix/store/mi7484cckkxv8hgiawq1cg89sxknc3bh-podman-5.8.6/bin/podman
+Environment=XDG_CONFIG_HOME=%h/.local/state/pnp/podman-xdg
+Environment=XDG_DATA_HOME=%h/.local/state/pnp/podman-data
+Environment=PATH=/run/wrappers/bin:/run/current-system/sw/bin:%h/.local/state/pnp/runtime/python/bin
+Delegate=yes
+CPUAccounting=yes
+ExecStart=%h/.local/state/pnp/runtime/python/bin/python3 -B -m og_runtime --root %h/.local/state/pnp/og-v2 run --og-home %h/.opengoat --config %h/.local/state/pnp/og-v2/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=120
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=default.target

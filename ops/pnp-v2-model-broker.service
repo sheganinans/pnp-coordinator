@@ -1,0 +1,16 @@
+[Unit]
+Description=PNP v2 native model authentication broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=OMP_PROFILE=pnp-live
+ExecStart=%h/.local/state/pnp/runtime/omp/bin/omp auth-broker serve --bind=127.0.0.1:19090
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

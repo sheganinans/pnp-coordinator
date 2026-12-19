@@ -57,11 +57,11 @@ accounts in the native Omp broker; do not migrate credentials or start a new
 broker over an existing one without reconciliation. The sandbox normalizes
 lead/specialist model and tier settings rather than inheriting ambient plugins.
 
-Prepare each named official agent (`proof-0001`, `proof-0002`, ...) using the
-pinned client: `--agent NAME attach pnp`, then
-`--agent NAME agent model MODEL`. Shared account limits still apply.
-Read the verified doctrine before authorizing admission. Complete official
-checker setup and confirm `og status` allowance before arming.
+Prepare each named official agent (`proof-0001`, `proof-0002`, ...) using
+`--agent NAME attach pnp --model gpt-6.2-sol`. OpenGoat model labels omit the
+provider prefix; Omp's model route remains `openai-codex/gpt-6.2-sol`.
+Shared account and named-agent limits still apply. Read the verified doctrine,
+complete official checker setup, and confirm `og status` before arming.
 
 ## Run and observe
 
@@ -119,7 +119,26 @@ A blocked slot must be diagnosed promptly without draining unrelated work.
 Do not start two owners. On reboot inspect authority, unfinished operations,
 live tasks, processes, model broker, checker runtime, disk and delivered alerts
 before restoring intake. Stopping this runtime must never stop the operator's
-own Omp console. No production service is installed or enabled by this tree.
+own Omp console.
+
+## Production services
+
+`ops/pnp-v2-model-broker.service` uses the existing `pnp-live` model accounts.
+`ops/pnp-v2-supervisor.service` runs this checkout with private state at
+`~/.local/state/pnp/og-v2`, independent of the old console and services.
+The broker is wanted, not a hard lifetime dependency: a broker restart must not
+stop lease servicing or kill every proof worker.
+
+The host provides Podman 5.8.6 with proper subordinate UID/GID ranges for `ace`.
+Use `XDG_CONFIG_HOME=$HOME/.local/state/pnp/podman-xdg` and
+`XDG_DATA_HOME=$HOME/.local/state/pnp/podman-data`, with `/run/wrappers/bin` and
+`/run/current-system/sw/bin` first on PATH. Do not use unwritable default paths.
+The supervisor delegates CPU/memory/PID controllers. Keep intake unarmed until
+the unchanged official checker sandbox passes, including UID/GID 65534:65534.
+
+Keep retired boot entrypoints disabled; do not stop `pnp-main-console-only.scope`.
+Inspect `systemctl --user status pnp-v2-supervisor pnp-v2-model-broker` and use
+the runtime CLI plus its finite alert receiver for operations.
 
 ## Verification
 
@@ -135,5 +154,11 @@ Verified locally: ten isolated regressions; 80 fixture workers through checking,
 submission, verdict observation and confirmed closeout across two generations
 with hotloaded capacity; and real Bubblewrap isolation plus native Omp model
 broker configuration. The fixture timings are not proof-performance benchmarks.
-Live provider authentication, account eligibility and the official container
-checker remain unqualified; production stays stopped and unarmed.
+Live qualification also passed: existing GitHub identity restored, Sol
+auto/priority returned READY from the actual worker sandbox, and the official
+`og lean` sandbox compiled the independent smoke file using checker digest
+`908cb6fbb3e89a62cc0d2ab63f9bc11f2ef7236c7264fa6cd01b753a70e62abb`.
+This is a toolchain/sandbox pass, not a task hand-in verdict.
+The account permits 300 held tasks but only 64 named identities; the rollout
+therefore configures 63 proof slots plus the supervisor identity and eight
+concurrent checks. Activation remains the private config's `armed` value.
