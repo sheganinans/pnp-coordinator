@@ -11,8 +11,9 @@ import hashlib
 import shutil
 import time
 
+from .feedback import FeedbackFollower, feedback_events, feedback_snapshot
 from .generations import GenerationStore
-from .supervisor import Supervisor, atomic
+from .supervisor import Supervisor, atomic, _TERMINAL_STAGES
 
 
 def database(root):
@@ -55,6 +56,21 @@ def metrics(root):
                         receipts[receipt['id']] = {'task': row.get('task'), 'stage': hand.get('stage'),
                                                   'kind': receipt.get('kind'), 'observed': at,
                                                   'first_observed_accepted_at': accepted_at}
+    for receipt_id, observed in feedback_snapshot(root).get('receipts', {}).items():
+        previous = receipts.get(receipt_id)
+        if previous is None:
+            receipts[receipt_id] = observed
+            continue
+        accepted_times = [value for value in (
+            previous.get('first_observed_accepted_at'), observed.get('first_observed_accepted_at'))
+            if value is not None]
+        old_terminal = previous.get('stage') in _TERMINAL_STAGES
+        new_terminal = observed.get('stage') in _TERMINAL_STAGES
+        newer = (observed.get('observed') or 0) >= (previous.get('observed') or 0)
+        selected = observed if (new_terminal and not old_terminal or
+                                new_terminal == old_terminal and newer) else previous
+        receipts[receipt_id] = {**selected,
+                               'first_observed_accepted_at': min(accepted_times) if accepted_times else None}
     accepted = [r for r in receipts.values() if r['stage'] in ('proved', 'passed', 'accepted', 'refuted') and r['kind'] != 'split']
     return {'submitted_tasks': len(submitted), 'accepted_answers_observed': len(accepted),
             'accepted_first_observed_last_hour': sum(r['first_observed_accepted_at'] is not None and r['first_observed_accepted_at'] >= time.time() - 3600 for r in accepted),
@@ -83,6 +99,13 @@ def main():
     events.add_argument('--count', type=int, default=100)
     watch = commands.add_parser('watch')
     watch.add_argument('--after', type=int, required=True)
+    feedback_run = commands.add_parser('feedback-run')
+    feedback_run.add_argument('--og-home', required=True)
+    feedback_run.add_argument('--once', action='store_true')
+    for name in ('feedback-events', 'feedback-watch'):
+        feedback_command = commands.add_parser(name)
+        feedback_command.add_argument('--after', type=int, default=0, required=name == 'feedback-watch')
+        feedback_command.add_argument('--count', type=int, default=100)
     init = commands.add_parser('init')
     for name in ('og-zip', 'og-sha256', 'og-version', 'model-profile', 'bwrap', 'omp', 'python',
                  'model', 'thinking', 'service-tier'):
@@ -145,6 +168,29 @@ def main():
         print(json.dumps(snapshot(root), indent=2))
     elif args.verb == 'metrics':
         print(json.dumps(metrics(root), indent=2))
+    elif args.verb == 'feedback-run':
+        follower = FeedbackFollower(root, args.og_home, poll_seconds=1)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: follower.stop.set())
+        try:
+            if args.once:
+                print(json.dumps(follower.poll()))
+            else:
+                follower.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            follower.close()
+    elif args.verb in ('feedback-events', 'feedback-watch'):
+        cursor = args.after
+        while True:
+            rows = feedback_events(root, after=cursor, count=min(max(args.count, 1), 1000))
+            for row in rows:
+                print(json.dumps(row), flush=True)
+                cursor = row['seq']
+            if rows or args.verb == 'feedback-events':
+                break
+            time.sleep(1)
     elif args.verb in ('events', 'watch'):
         cursor = args.after
         while True:

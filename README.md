@@ -91,6 +91,31 @@ so a retained pass can be handed in before its lease expires without rechecking.
 A split hand-in that finishes after worker exit, or a split failure, also wakes
 the operator.
 
+Closed or reused worker slots do not own historical verdict monitoring.
+`pnp-v2-feedback.service` follows owner evidence with read-only SQLite and,
+only when stale, the recorded client's native `status`. It never takes, renews,
+checks, publishes or releases, and never charges a worker slot.
+Its cursor, receipt observations and deduplicated alerts live in the independent
+`$STATE/feedback.sqlite`; native raw evidence uses the existing private raw store.
+Owner events are consumed each second. Fallback reads are grouped by alias,
+bounded to four concurrent calls and a 30-second floor per alias.
+
+Enable only the observer after qualification:
+
+```sh
+systemctl --user enable --now "$HOME/src/pnp-feedback-follower/ops/pnp-v2-feedback.service"
+python3 -m og_runtime --root "$STATE" feedback-events --after 0
+python3 -m og_runtime --root "$STATE" feedback-watch --after "$FEEDBACK_SEQUENCE"
+```
+
+Attach one finite `feedback-watch` alongside the owner waiter; handle and rearm
+both durable cursors immediately. A known alias/task's unregistered native
+receipt stays explicitly unlinked, never assigned to an invented admission.
+Missing receipts remain pending; accepted splits are not counted as full proofs.
+Metrics merge historical verdicts without rebasing their first-observed time.
+Rollback stops/disables only `pnp-v2-feedback.service`, retaining its database;
+the supervisor, workers and intake are unaffected.
+
 Raw command stdout/stderr are retained privately with bounded head/tail previews.
 Events are sequence-indexed; metrics distinguish local checking from official
 hand-in verdicts. Accepted answers/hour is the primary throughput goal, not
@@ -211,7 +236,7 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts test_og_split
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts test_og_split test_og_feedback test_og_feedback_cli
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or
@@ -232,5 +257,7 @@ auto/priority returned READY from the actual worker sandbox, and the official
 `908cb6fbb3e89a62cc0d2ab63f9bc11f2ef7236c7264fa6cd01b753a70e62abb`.
 This is a toolchain/sandbox pass, not a task hand-in verdict.
 The account permits 300 held tasks but only 64 named identities; the rollout
-therefore configures 63 proof slots plus the supervisor identity and eight
-concurrent checks. Activation remains the private config's `armed` value.
+therefore configures 63 proof slots plus the supervisor identity. Checker
+concurrency hotloads separately; the operator has raised it to 20. Per-checker
+memory ceilings are not reservations, so monitor actual memory pressure and
+completion throughput. Activation remains the private config's `armed` value.

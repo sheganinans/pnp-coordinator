@@ -26,6 +26,10 @@ verified official OpenGoat doctrine. Git history is reference, never live author
 - After a confirmed hand-in, free the lease through the guarded owner path;
   native `og` preserves its queued judgment and credit. Never reserve a local
   worker merely to wait for an upstream verdict.
+- Historical verdicts must remain observable after release and alias reuse.
+  Keep the read-only feedback follower and its finite feedback waiter attached;
+  rearm both owner and feedback cursors immediately. Its separate evidence must
+  never recharge slots, clear owner fences or invent an admission association.
 - Prefer bounded concurrent admissions; a slow wait or fenced identity must not
   serialize unrelated work. Native `og` owns upstream pacing and eligibility.
 - The 19 Dec 2026 parallel-intake qualification on og 2.3.32 returned identical
