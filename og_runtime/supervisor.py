@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
@@ -18,10 +18,13 @@ import stat
 import subprocess
 from threading import Event
 import time
+from typing import Literal
 import uuid
 
 from .client import OgClient
 from .generations import GenerationStore
+from .telemetry import (_Activity, _Admission, _AdmissionBlock, _AdmissionGate, _Blocked, _Lane, _Publisher,
+                        _Snapshot, _attention, _lane_samples, _uncertain)
 
 _ID = re.compile(r'[0-9a-f]{64}')
 _SESSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\.jsonl')
@@ -34,6 +37,9 @@ _BROKER_BUSY = (b'{"ok":false,"returncode":2,"failure":"broker-busy",'
                 b'"error":"too many broker requests; no action was attempted"}\n')
 _DEFAULT_ADMISSION_SLOTS = 8
 _MAX_ADMISSION_SLOTS = 64
+_STATUS_LIMIT = 8
+_RENEW_LIMIT = 16
+_WRITE_LIMIT = 8
 _TERMINAL_STAGES = {'proved', 'passed', 'accepted', 'refuted', 'rejected', 'withdrawn'}
 _RETAINED = {'files-pending', 'draft-not-writable'}
 
@@ -251,6 +257,19 @@ class _Job:
     kind: str
     cancel: Event = field(default_factory=Event)
     future: asyncio.Task | None = None
+    activity: dict[_Lane, _Activity] = field(default_factory=dict)
+
+    @asynccontextmanager
+    async def limited(self, lane: _Lane, semaphore: asyncio.Semaphore):
+        item = self.activity.get(lane)
+        if item is None:
+            item = self.activity[lane] = _Activity()
+        try:
+            async with semaphore:
+                item.running = True
+                yield
+        finally:
+            del self.activity[lane]
 
 
 @dataclass
@@ -284,6 +303,7 @@ class Supervisor:
                               'admission_slots': _DEFAULT_ADMISSION_SLOTS,
                               'stall_seconds': 900, 'status_seconds': 30}
         self.config_error = None
+        self.generation_unavailable = False
         self.cursor = 0
         self.check_queue = []
         self.checks_running = 0
@@ -304,8 +324,13 @@ class Supervisor:
             result[name] = value
         return result
 
-    def _save(self, agent, row, kind, evidence=None, **changes):
+    def _save(self, agent, row, kind, evidence=None, *, uncertainty_observed=True, **changes):
         new = {**row, **changes}
+        if _uncertain(new):
+            if uncertainty_observed and not _uncertain(row):
+                new['uncertain_since_ms'] = _ms()
+        else:
+            new.pop('uncertain_since_ms', None)
         event = {k: new[k] for k in ('admission', 'task', 'state', 'generation', 'until', 'admitted',
                                     'submitted', 'reason', 'receipt', 'finding') if k in new}
         self.journal.save(agent, new, kind, {**event, **(evidence or {})})
@@ -324,11 +349,16 @@ class Supervisor:
     def _base(self, aid):
         return self.root / 'admissions' / aid
 
-    def _start(self, agent, aid, channel, kind, work):
+    def _start(self, agent, aid, channel: Literal['admission', 'action', 'control', 'launch', 'renew', 'status'],
+               kind, work):
+        lane: _Lane = channel if channel != 'action' else 'check' if kind == 'check' else 'write'
         job = _Job(kind)
+        activity = job.activity[lane] = _Activity()
 
         async def run():
             try:
+                if lane in ('admission', 'control', 'launch'):
+                    activity.running = True
                 return await work(job)
             except Exception as exc:
                 row = self._row(agent, aid)
@@ -374,7 +404,7 @@ class Supervisor:
         return self._save(agent, row, args[0] + '-intent', {'operation': pending[channel]},
                           pending=pending, lease_epoch=epoch)
 
-    def _complete(self, agent, row, channel, result, kind, *, retain=False, **changes):
+    def _complete(self, agent, row, channel, result, kind, *, retain=False, uncertainty_observed=True, **changes):
         pending = dict(row['pending'])
         operation = pending.pop(channel)
         unresolved = dict(row.get('unresolved', {}))
@@ -384,7 +414,7 @@ class Supervisor:
                 kind = 'check-cleanup-unknown'
                 changes['check_cleanup_unknown'] = True
         return self._save(agent, row, kind, {**result, 'operation': operation},
-                          pending=pending, unresolved=unresolved, **changes)
+                          uncertainty_observed=uncertainty_observed, pending=pending, unresolved=unresolved, **changes)
 
     def _retire(self, aid):
         broker = self.servers.pop(aid, None)
@@ -733,13 +763,14 @@ class Supervisor:
                         break
                     await asyncio.sleep(0.25)
                 self.checks_running += 1
+                job.activity['check'].running = True
                 checked = True
                 self._event(agent, aid, 'check-started', queue_seconds=time.monotonic() - enqueued)
                 row = self._live_action(agent, aid, worker=True)
                 retain_file = True
                 result = await self._mutate_action(agent, row, channel, args, job, digest)
             else:
-                async with self.write_limit:
+                async with job.limited('write', self.write_limit):
                     row = self._live_action(agent, aid, worker=verb in ('submit', 'say'))
                     if verb in ('drop', 'say') and row.get('pending', {}).get('renew'):
                         raise ValueError(f'renewal is already in flight; no {verb} was attempted')
@@ -893,7 +924,7 @@ class Supervisor:
                            state='uncertain', reason='refusal does not rule out a retained admission')
 
     async def _renew(self, agent, aid, job):
-        async with self.renew_limit:
+        async with job.limited('renew', self.renew_limit):
             row = self._row(agent, aid)
             jobs = self.operations.get(aid, {})
             action = jobs.get('action')
@@ -926,7 +957,7 @@ class Supervisor:
                 self._stop_worker(aid)
 
     async def _status(self, agent, aid, job):
-        async with self.status_limit:
+        async with job.limited('status', self.status_limit):
             row = self._row(agent, aid)
             epoch = row.get('lease_epoch', 0)
             result = await self._call(agent, aid, ['status'], 45, job)
@@ -1017,8 +1048,8 @@ class Supervisor:
                 raise ValueError('resume requires a halted, clear admission and one retained exact session')
             if verb == 'release' and row.get('unresolved'):
                 raise ValueError('unresolved mutation must be reconciled before release')
-            async with self.write_limit if verb == 'release' else nullcontext():
-                async with self.status_limit:
+            async with job.limited('write', self.write_limit) if verb == 'release' else nullcontext():
+                async with job.limited('status', self.status_limit):
                     result = await self._call(agent, aid, ['status'], 45, job)
                 self._event(agent, aid, 'control-readback', task=task, verb=verb, **result)
                 row = self._row(agent, aid)
@@ -1037,7 +1068,11 @@ class Supervisor:
                     if verb == 'resume':
                         if aid in self.children or self._session(aid) != row['session']:
                             raise ValueError('cannot prove the retained worker is stopped with the exact sole session')
-                        await self._launch(agent, aid, restore=row['session'])
+                        job.activity['launch'] = _Activity(running=True)
+                        try:
+                            await self._launch(agent, aid, restore=row['session'])
+                        finally:
+                            del job.activity['launch']
                     else:
                         row = self._live_action(agent, aid)
                         result = await self._mutate_action(agent, row, 'control', args, job)
@@ -1110,8 +1145,8 @@ class Supervisor:
                     else:
                         pid, token = None, None
                         if not isinstance(exc, FileNotFoundError):
-                            row = self._save(agent, row, 'owner-error', process_unknown=True,
-                                             state='uncertain', reason='invalid exact launcher identity')
+                            row = self._save(agent, row, 'owner-error', uncertainty_observed=False,
+                                             process_unknown=True, state='uncertain', reason='invalid exact launcher identity')
                 if pid is not None and identity(pid) == token:
                     self.children[aid] = _Worker(pid, token, None)
             ipc = self._base(aid) / 'ipc'
@@ -1121,8 +1156,9 @@ class Supervisor:
             if pending:
                 unresolved = {**row.get('unresolved', {}), **{op['id']: op for op in pending.values()}}
                 check_unknown = any(op['args'][0] == 'check' for op in unresolved.values())
-                row = self._save(agent, row, 'recovered-uncertainty', pending={}, unresolved=unresolved,
-                                 state='uncertain', reason='owner restarted with unfinished mutation',
+                row = self._save(agent, row, 'recovered-uncertainty', uncertainty_observed=False,
+                                 pending={}, unresolved=unresolved, state='uncertain',
+                                 reason='owner restarted with unfinished mutation',
                                  check_cleanup_unknown=check_unknown)
                 if check_unknown:
                     self._event(agent, aid, 'check-cleanup-unknown', reason='unfinished check recovered')
@@ -1152,7 +1188,7 @@ class Supervisor:
             for channel in orphaned:
                 row = self._complete(agent, row, channel,
                                      {'returncode': None, 'payload': None, 'failure': 'uncommitted-operation',
-                                      'uncertain': True}, 'operation-uncertain', retain=True,
+                                      'uncertain': True}, 'operation-uncertain', retain=True, uncertainty_observed=False,
                                      state='uncertain', reason='unfinished operation has no live owner job')
             state = row['state']
         if state in ('ready', 'launching', 'running') and row.get('until', 0) <= _ms():
@@ -1192,6 +1228,71 @@ class Supervisor:
                 and time.time() - row.get('last_status', 0) >= self.config_values['status_seconds']):
             self._start(agent, aid, 'status', 'status', lambda job: self._status(agent, aid, job))
 
+    def _admission_usage(self):
+        charged = sum(row['state'] not in ('closed', 'idle', 'review') for row in self.rows.values())
+        acquiring = sum('admission' in jobs for jobs in self.operations.values())
+        return charged, acquiring
+
+    def _admission_gate(self) -> _AdmissionGate:
+        if self.config_error is not None:
+            return 'config-error'
+        if not self.config_values['armed']:
+            return 'unarmed'
+        if self.stop.is_set():
+            return 'stopping'
+        return 'open'
+
+    def _admission_block(self, agent, now=None) -> _AdmissionBlock | None:
+        row = self.rows.get(agent)
+        if row is not None:
+            if row['state'] not in ('idle', 'closed'):
+                return 'state'
+            if (retry_at := row.get('retry_at', 0)) and retry_at > (time.time() if now is None else now):
+                return 'retry'
+            if (row.get('pending') or row.get('unresolved')
+                    or any(row['admission'] in group for group in (self.operations, self.children, self.servers))):
+                return 'work'
+        return None
+
+    def _admission_capacity(self, charged, acquiring):
+        return min(self.config_values['slots'] - charged, self.config_values['admission_slots'] - acquiring)
+
+    def _admission_sample(self, observed_at: float) -> _Admission:
+        charged, acquiring = self._admission_usage()
+        configured = self.config_values['slots']
+        blocked: _Blocked = {'state': 0, 'retry': 0, 'work': 0}
+        reusable = configured
+        for index in range(configured):
+            reason = self._admission_block(f'proof-{index + 1:04d}', observed_at)
+            if reason is not None:
+                blocked[reason] += 1
+                reusable -= 1
+        gate = self._admission_gate()
+        if gate == 'open':
+            if charged >= configured:
+                gate = 'worker-limit'
+            elif acquiring >= self.config_values['admission_slots']:
+                gate = 'acquisition-limit'
+            elif reusable == 0:
+                gate = 'no-reusable'
+            elif self.generation_unavailable:
+                gate = 'generation-unavailable'
+        available = min(reusable, self._admission_capacity(charged, acquiring)) if gate == 'open' else 0
+        return {'configured': configured, 'charged': charged, 'headroom': max(0, configured - charged),
+                'reusable': reusable, 'available': available, 'acquiring': acquiring,
+                'acquisition_limit': self.config_values['admission_slots'], 'armed': self.config_values['armed'],
+                'gate': gate, 'blocked': blocked}
+
+    def _telemetry_snapshot(self, observed_at: float, monotonic: float) -> _Snapshot:
+        limits: dict[_Lane, int | None] = {'admission': self.config_values['admission_slots'],
+                                          'check': self.config_values['checker_slots'], 'status': _STATUS_LIMIT,
+                                          'renew': _RENEW_LIMIT, 'write': _WRITE_LIMIT, 'control': None, 'launch': None}
+        activities = (job.activity for jobs in self.operations.values() for job in jobs.values()
+                      if not job.future.done())
+        return {'version': 1, 'observed_at': observed_at, 'admission': self._admission_sample(observed_at),
+                'lanes': _lane_samples(activities, limits, monotonic),
+                'attention': _attention(self.rows.values(), observed_at)}
+
     def _tick(self):
         try:
             self.config_values = self.config()
@@ -1207,28 +1308,27 @@ class Supervisor:
             except Exception as exc:
                 self._event(agent, row['admission'], 'owner-error', error=str(exc))
         self._controls()
-        config = self.config_values
-        if self.config_error is not None or not config['armed'] or self.stop.is_set():
+        if self._admission_gate() != 'open':
             return
-        slots = config['slots']
-        active = sum(row['state'] not in ('closed', 'idle', 'review') for row in self.rows.values())
-        acquiring = sum('admission' in jobs for jobs in self.operations.values())
-        available = min(slots - active, config['admission_slots'] - acquiring)
+        charged, acquiring = self._admission_usage()
+        available = self._admission_capacity(charged, acquiring)
         if available <= 0:
             return
+        slots = self.config_values['slots']
         cursor = self.cursor
         for offset in range(slots):
             index = (cursor + offset) % slots
             agent = f'proof-{index + 1:04d}'
-            row = self.rows.get(agent)
-            if row is not None and (row['state'] not in ('idle', 'closed') or row.get('retry_at', 0) > time.time()
-                                    or row.get('pending') or row.get('unresolved')
-                                    or any(row['admission'] in group for group in (self.operations, self.children,
-                                                                                 self.servers))):
+            if self._admission_block(agent) is not None:
                 continue
-            generation = self.store.active()
-            if generation is None:
-                raise ValueError('armed with no active generation')
+            try:
+                generation = self.store.active()
+                if generation is None:
+                    raise ValueError('armed with no active generation')
+            except Exception:
+                self.generation_unavailable = True
+                raise
+            self.generation_unavailable = False
             if self.stop.is_set():
                 return
             aid = uuid.uuid4().hex
@@ -1244,18 +1344,20 @@ class Supervisor:
         # Reserve room for reads, renewals and writes even when both hotloaded
         # lanes (checks and acquiring waits) are at their maximum.
         asyncio.get_running_loop().set_default_executor(
-            concurrent.futures.ThreadPoolExecutor(max_workers=64 + 8 + 16 + 8 + _MAX_ADMISSION_SLOTS,
-                                                  thread_name_prefix='og'))
-        self.status_limit = asyncio.Semaphore(8)
-        self.renew_limit = asyncio.Semaphore(16)
-        self.write_limit = asyncio.Semaphore(8)
+            concurrent.futures.ThreadPoolExecutor(max_workers=64 + _STATUS_LIMIT + _RENEW_LIMIT + _WRITE_LIMIT
+                                                              + _MAX_ADMISSION_SLOTS, thread_name_prefix='og'))
+        self.status_limit = asyncio.Semaphore(_STATUS_LIMIT)
+        self.renew_limit = asyncio.Semaphore(_RENEW_LIMIT)
+        self.write_limit = asyncio.Semaphore(_WRITE_LIMIT)
         self._recover()
+        telemetry = _Publisher(self.root / 'supervisor-telemetry.json', atomic)
         try:
             while not self.stop.is_set():
                 try:
                     self._tick()
                 except Exception as exc:
                     self.journal.event(None, 'owner-error', {'error': str(exc)})
+                telemetry.poll(self._telemetry_snapshot)
                 futures = [job.future for jobs in self.operations.values() for job in jobs.values()]
                 if futures:
                     done, _ = await asyncio.wait(futures, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)

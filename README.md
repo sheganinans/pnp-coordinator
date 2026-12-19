@@ -92,6 +92,17 @@ Events are sequence-indexed; metrics distinguish local checking from official
 hand-in verdicts. Accepted answers/hour is the primary throughput goal, not
 agent count or local pass count. Missing measurements remain unknown.
 
+For read-only monitoring, the supervisor atomically publishes
+`$STATE/supervisor-telemetry.json` (owner-only, version 1) about every five
+seconds. `observed_at` is when the owner sampled its runtime state. Use this
+sample for admission headroom, reusable identities, the effective admission
+gate, queued and running work by lane, and uncertainty and lease deadlines.
+Lane ages are in seconds; control orchestration can overlap its sublanes.
+Unknown ages are `null`; checker cleanup reservations are not running checks.
+Treat an absent sample or one older than 20 seconds as unavailable or stale.
+Reading this file does not enqueue work, call the hub, or establish continuous
+owner liveness. It contains no task or lease IDs, credentials, or raw payloads.
+
 `proofctl submit FILE` follows the task's verifier: certificate tasks submit only
 the exact checked bytes; adoption tasks record a native `og say --kind finding`
 event. Findings are not proof receipts or accepted verdicts. Screening, adoption
