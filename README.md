@@ -88,6 +88,8 @@ handle its exact event, then rearm from the last consumed sequence. A journal
 event or a TUI label alone is not a delivered alert.
 Check completion also wakes the operator when the owning worker has exited,
 so a retained pass can be handed in before its lease expires without rechecking.
+A split hand-in that finishes after worker exit, or a split failure, also wakes
+the operator.
 
 Raw command stdout/stderr are retained privately with bounded head/tail previews.
 Events are sequence-indexed; metrics distinguish local checking from official
@@ -105,22 +107,30 @@ Treat an absent sample or one older than 20 seconds as unavailable or stale.
 Reading this file does not enqueue work, call the hub, or establish continuous
 owner liveness. It contains no task or lease IDs, credentials, or raw payloads.
 
-`proofctl submit FILE` follows the task's verifier: certificate tasks submit only
-the exact checked bytes; adoption tasks record a native `og say --kind finding`
-event. Findings are not proof receipts or accepted verdicts. Screening, adoption
-and lease release remain upstream decisions; do not resend a pending finding.
+`proofctl submit FILE` follows the task's verifier. An ordinary proof requires
+a successful check of the exact bytes. A certified split is recognized by
+`"og_split": 1` in the frozen JSON, regardless of the source filename. Submit
+it directly: the owner passes its unchanged bytes as a `.json` file to native
+`og add TASK --split FILE`, which validates, checks and hands it in. `proofctl
+check` on a split does not issue a proof receipt. A split receipt certifies a
+cut, not a full proof. Adoption tasks still record a native `og say --kind
+finding` event; findings are not proof receipts or accepted verdicts. Screening,
+adoption and lease release remain upstream decisions; do not resend a pending
+finding.
 
-After an acknowledged proof hand-in and worker exit, the owner queues one guarded
+After an acknowledged proof or split hand-in and worker exit, the owner queues one guarded
 lease release. Native `og` preserves the queued hand-in and its credit; upstream
 judging must not reserve a local proof worker. A confirmed release frees the
 worker even if its verdict remains pending. A refused or uncertain release stays
 visible for operator reconciliation, without an automatic replay.
 
-Run `proofctl check FILE` with bash `async: true, timeout: 0`, then await its
-actual result before submitting. The client waits through queueing; the owner
-still bounds native execution. A caller timeout is not a failed check or a
-reason to replay it. Status remains available during checks and reports the
-active action and successfully checked byte digest. Duplicate mutations receive
+Run both `proofctl check FILE` and `proofctl submit FILE` with bash
+`async: true, timeout: 0`, and await their results. For an ordinary proof, await
+the check before submitting. There is no client deadline after sending either
+request. Native checks and split submissions share the checker queue and slots;
+the owner bounds native execution, not queue time. A lost reply is not a failed
+check or a reason to replay a mutation. Status remains available and reports the
+active action and successfully checked proof digest. Duplicate mutations receive
 an explicit busy response; they are not executed.
 
 ## Hot reload and rollback
@@ -144,8 +154,8 @@ The official client requires the hub's **current** checker image. Existing
 checker runs keep their digest, but a later check may refuse `image-stale` after
 an upstream update. Keep both images; stage the required setup refresh rather
 than bypassing the current-image guard or claiming old-checker compatibility.
-An interrupted check whose detached runtime cleanup is unverified retains its
-checker-capacity charge until exact cleanup evidence is available.
+An interrupted check or split whose detached runtime cleanup is unverified
+retains its checker-capacity charge until exact cleanup evidence is available.
 
 ## Recovery
 
@@ -156,10 +166,15 @@ Resume requires exact fresh lease readback and an unambiguous retained session.
 Release uses the official reason and preserves evidence. Unknown mutations
 remain fenced until exact upstream evidence resolves their outcome.
 A blocked slot must be diagnosed promptly without draining unrelated work.
-An exited worker can still have a productive native check in flight. Inspect
-the exact pending operation and checker process before resuming or releasing.
-After a completed check, guarded resume keeps the retained session; successful
-exact-byte results survive worker exit only while the lease remains live and clear.
+An exited worker can still have a native check or split submission in flight;
+the owner can renew its live lease while that operation runs, not once the
+halted worker is idle. Inspect the exact pending operation and checker process
+before resuming or releasing. After a completed ordinary check, guarded resume
+keeps the retained session; successful exact-byte results survive worker exit
+only while the lease remains live and clear. A confirmed split-check refusal
+leaves a live worker able to repair its candidate; lease loss halts it. An
+uncertain split is never replayed; reconcile against a unique official split
+receipt matching the exact task, frozen digest, and intent time.
 
 Do not start two owners. On reboot inspect authority, unfinished operations,
 live tasks, processes, model broker, checker runtime, disk and delivered alerts
@@ -188,7 +203,7 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts test_og_split
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or

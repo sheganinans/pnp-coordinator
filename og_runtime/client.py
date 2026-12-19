@@ -60,6 +60,10 @@ def _mutation_possible(args: tuple[str, ...]) -> bool:
     return args[0] not in {"status", "version", "--version"}
 
 
+def _split_add(args: Sequence[str]) -> bool:
+    return len(args) == 4 and args[0] == "add" and args[2] == "--split"
+
+
 def _sync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -97,6 +101,15 @@ def _landed(payload: dict) -> bool:
             and isinstance(payload.get("closure_dir"), str))
 
 
+def _split_ack(payload: dict, task: str) -> bool:
+    receipt = payload.get("receipt")
+    return (payload.get("verb") == "add" and payload.get("ok") is True
+            and payload.get("cause") == _HUB and payload.get("task") == task
+            and isinstance(receipt, dict) and receipt.get("kind") == "split"
+            and receipt.get("task", task) == task
+            and _is_id(receipt.get("id")) and _is_id(receipt.get("bytes")))
+
+
 def _success_shape(payload: dict, args: tuple[str, ...]) -> bool:
     verb = args[0]
     if verb == "status":
@@ -122,6 +135,8 @@ def _success_shape(payload: dict, args: tuple[str, ...]) -> bool:
         return payload.get("verdict") == "pass" and isinstance(receipt, dict) and bool(receipt)
     if verb == "submit":
         return _is_id(payload.get("task")) and isinstance(receipt, dict) and _is_id(receipt.get("id"))
+    if _split_add(args):
+        return _split_ack(payload, args[1])
     if verb == "drop":
         return _is_id(payload.get("task")) and _is_id(payload.get("event"))
     if verb == "renew":

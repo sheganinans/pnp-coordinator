@@ -21,7 +21,7 @@ import time
 from typing import Literal
 import uuid
 
-from .client import OgClient
+from .client import OgClient, _split_ack, _split_add
 from .generations import GenerationStore
 from .telemetry import (_Activity, _Admission, _AdmissionBlock, _AdmissionGate, _Blocked, _Lane, _Publisher,
                         _Snapshot, _attention, _lane_samples, _uncertain)
@@ -42,6 +42,8 @@ _RENEW_LIMIT = 16
 _WRITE_LIMIT = 8
 _TERMINAL_STAGES = {'proved', 'passed', 'accepted', 'refuted', 'rejected', 'withdrawn'}
 _RETAINED = {'files-pending', 'draft-not-writable'}
+_LEASE_MUTATIONS = {'wait', 'drop', 'renew', 'submit', 'say', 'add'}
+_CHECKER_JOBS = {'check', 'add'}  # add is only used for native --split.
 
 
 def _ms():
@@ -175,12 +177,13 @@ def _readback(result):
     return held
 
 
-def _handins(result, task):
+def _handins(result, task, *, exact_cause=False):
     payload = result['payload'] or {}
+    causes = ('pnp',) if exact_cause else ('pnp', None)
     for key in ('takes', 'recent'):
         items = payload.get(key)
         for item in items if isinstance(items, list) else ():
-            if not isinstance(item, dict) or item.get('task') != task or item.get('cause') not in ('pnp', None):
+            if not isinstance(item, dict) or item.get('task') != task or item.get('cause') not in causes:
                 continue
             hands = item.get('hand_ins')
             for hand in hands if isinstance(hands, list) else ():
@@ -250,6 +253,31 @@ def _freeze(work, dest, relative):
             return digest.hexdigest()
     finally:
         os.close(fd)
+
+
+def _split_candidate(frozen):
+    try:
+        value = json.loads(frozen.read_bytes().decode('utf-8'))
+    except (ValueError, RecursionError):
+        return False
+    # Routing only. Native og validates the shape and certificate itself.
+    marker = value.get('og_split') if isinstance(value, dict) else None
+    return marker == 1 and not isinstance(marker, bool)
+
+
+def _checker_args(args):
+    return args[0] == 'check' or _split_add(args)
+
+
+def _renewable(row, action):
+    if row.get('lease_gone') or row.get('unresolved'):
+        return False
+    if row['state'] in ('ready', 'launching', 'running'):
+        return action is None or action.kind not in ('drop', 'say')
+    pending = row.get('pending', {}).get('action')
+    return (row['state'] == 'halted' and pending is not None and pending.get('task') == row.get('task')
+            and _checker_args(pending['args']) and action is not None and action.kind == pending['args'][0]
+            and action.activity['check'].running and not action.cancel.is_set())
 
 
 @dataclass
@@ -332,7 +360,7 @@ class Supervisor:
         else:
             new.pop('uncertain_since_ms', None)
         event = {k: new[k] for k in ('admission', 'task', 'state', 'generation', 'until', 'admitted',
-                                    'submitted', 'reason', 'receipt', 'finding') if k in new}
+                                    'submitted', 'reason', 'receipt', 'receipt_kind', 'finding') if k in new}
         self.journal.save(agent, new, kind, {**event, **(evidence or {})})
         self.rows[agent] = new
         return new
@@ -351,7 +379,7 @@ class Supervisor:
 
     def _start(self, agent, aid, channel: Literal['admission', 'action', 'control', 'launch', 'renew', 'status'],
                kind, work):
-        lane: _Lane = channel if channel != 'action' else 'check' if kind == 'check' else 'write'
+        lane: _Lane = channel if channel != 'action' else 'check' if kind in _CHECKER_JOBS else 'write'
         job = _Job(kind)
         activity = job.activity[lane] = _Activity()
 
@@ -400,9 +428,11 @@ class Supervisor:
     def _intent(self, agent, row, channel, args, **data):
         pending = dict(row.get('pending', {}))
         pending[channel] = {'id': uuid.uuid4().hex, 'args': args, 'started_ms': _ms(), **data}
-        epoch = row.get('lease_epoch', 0) + (args[0] in ('wait', 'drop', 'renew', 'submit', 'say'))
+        epoch = row.get('lease_epoch', 0) + (args[0] in _LEASE_MUTATIONS)
+        # Native add --split writes the same local receipt slot as a proof check.
+        checked = {'checked_sha256': None, 'judge_bytes': None} if _split_add(args) else {}
         return self._save(agent, row, args[0] + '-intent', {'operation': pending[channel]},
-                          pending=pending, lease_epoch=epoch)
+                          pending=pending, lease_epoch=epoch, **checked)
 
     def _complete(self, agent, row, channel, result, kind, *, retain=False, uncertainty_observed=True, **changes):
         pending = dict(row['pending'])
@@ -410,10 +440,13 @@ class Supervisor:
         unresolved = dict(row.get('unresolved', {}))
         if retain:
             unresolved[operation['id']] = {**operation, 'result': result}
-            if operation['args'][0] == 'check':
+            if _checker_args(operation['args']):
                 kind = 'check-cleanup-unknown'
                 changes['check_cleanup_unknown'] = True
-        return self._save(agent, row, kind, {**result, 'operation': operation},
+        evidence = {**result, 'operation': operation}
+        if _split_add(operation['args']):
+            evidence['previous_state'] = row['state']
+        return self._save(agent, row, kind, evidence,
                           uncertainty_observed=uncertainty_observed, pending=pending, unresolved=unresolved, **changes)
 
     def _retire(self, aid):
@@ -514,7 +547,7 @@ class Supervisor:
     def _stop_worker(self, aid):
         self._retire(aid)
         action = self.operations.get(aid, {}).get('action')
-        if action is not None and action.kind == 'check':
+        if action is not None and action.kind in _CHECKER_JOBS:
             action.cancel.set()
         worker = self.children.get(aid)
         if worker is not None and worker.kill_at is None:
@@ -603,10 +636,12 @@ class Supervisor:
             'harder problems, including general-purpose SAT solving when it would enable such attacks. Do not '
             'conduct or materially advance cryptanalysis regardless of framing, intent or practicality. Do not '
             'give partial solutions or workarounds. In such cases use proofctl drop --reason taken-in-error '
-            'with a minimal public scope explanation and stop. For a formal proof run proofctl check FILE with '
-            'bash async: true and timeout: 0; await its result before proofctl submit FILE. If the wait is lost, '
-            'inspect proofctl status, do not replay. A check pass is not a hub verdict. On an adoption task '
-            'write a UTF-8 finding and use proofctl submit FILE (there is no kernel check). A finding awaiting '
+            'with a minimal public scope explanation and stop. For a formal proof run proofctl check FILE '
+            'and await its result before proofctl submit FILE. For a certified split JSON use proofctl submit FILE '
+            'directly; native og checks and hands in the split together. Run both proofctl check and proofctl submit '
+            'with bash async: true and timeout: 0, then await the result. If the wait is lost, inspect proofctl '
+            'status; do not replay. A check pass is not a hub verdict. On an adoption task write a UTF-8 finding '
+            'and use proofctl submit FILE (there is no kernel check). A finding awaiting '
             'screening is not posted; do not submit it again. Use proofctl status to inspect state. Stop work '
             'once an answer is handed in or a finding is sent for screening. If unable to complete, give an '
             'honest official drop reason. '
@@ -706,6 +741,8 @@ class Supervisor:
             action = self.operations.get(aid, {}).get('action')
             result['action'] = action.kind if action is not None else None
             result['checked_sha256'] = row.get('checked_sha256')
+            if 'receipt_kind' in row:
+                result['receipt_kind'] = row['receipt_kind']
             if 'finding' in row:
                 result['finding'] = row['finding']
             return result
@@ -732,6 +769,16 @@ class Supervisor:
             try:
                 if adoption:
                     args = ['say', task, _finding_text(frozen), '--kind', 'finding']
+                elif _split_candidate(frozen):
+                    if verb == 'check':
+                        frozen.unlink()
+                        return {'ok': False, 'returncode': 2, 'failure': 'split-requires-submit',
+                                'error': 'Run proofctl submit FILE: native og checks and hands in a split together.'}
+                    envelope = frozen.with_suffix('.json')
+                    frozen.rename(envelope)
+                    frozen = envelope
+                    _sync_dir(frozen.parent)
+                    args = ['add', task, '--split', str(frozen)]
                 else:
                     if verb == 'submit' and digest != row.get('checked_sha256'):
                         raise ValueError('submit requires a successful check of the exact candidate bytes')
@@ -746,11 +793,12 @@ class Supervisor:
 
     async def _execute_action(self, agent, aid, channel, args, job, frozen=None, digest=None):
         verb = args[0]
+        checker = _checker_args(args)
         checked = False
         enqueued = None
         retain_file = False
         try:
-            if verb == 'check':
+            if checker:
                 enqueued = time.monotonic()
                 self.check_queue.append(aid)
                 self._event(agent, aid, 'check-queued', position=len(self.check_queue))
@@ -783,7 +831,7 @@ class Supervisor:
         finally:
             if checked:
                 self.checks_running -= 1
-            if verb == 'check':
+            if checker:
                 if aid in self.check_queue:
                     self.check_queue.remove(aid)
                 if enqueued is not None:
@@ -795,13 +843,17 @@ class Supervisor:
         aid, task, verb = row['admission'], row['task'], args[0]
         if verb == 'say':
             return await self._record_finding(agent, row, channel, args, job, digest)
-        previous = row.get('judge_bytes')
-        self._intent(agent, row, channel, args, task=task, candidate_sha256=digest, judge_bytes=previous)
-        result = await self._call(agent, aid, args, 7500 if verb == 'check' else 120, job)
+        split = _split_add(args)
+        expected_bytes = digest if split else row.get('judge_bytes')
+        self._intent(agent, row, channel, args, task=task, candidate_sha256=digest, judge_bytes=expected_bytes)
+        result = await self._call(agent, aid, args, 7500 if _checker_args(args) else 120, job)
         row = self._row(agent, aid)
         payload = result['payload'] or {}
         if _success(result) and (payload.get('cause') != 'pnp'
                                  or (verb != 'check' and payload.get('task') != task)):
+            result = {**result, 'failure': 'result-identity-mismatch', 'uncertain': True}
+        if (_success(result) and split
+                and (not _split_ack(payload, task) or payload['receipt']['bytes'] != digest)):
             result = {**result, 'failure': 'result-identity-mismatch', 'uncertain': True}
         changes = {}
         if verb == 'check':
@@ -819,14 +871,27 @@ class Supervisor:
                 proof = payload['receipt'].get('bytes')
                 changes.update(checked_sha256=digest, judge_bytes=proof if _hash(proof) else None)
                 kind = 'candidate-checked'
-            elif verb == 'submit':
+            elif verb == 'submit' or split:
                 changes.update(state='submitted' if not row.get('unresolved') else 'uncertain',
                                submitted=time.time(), receipt=payload['receipt']['id'], stage=payload.get('stage'))
                 kind = 'handed-in'
+                if split:
+                    changes.update(receipt_kind='split')
+                    if not row.get('unresolved'):
+                        changes['reason'] = 'native split hand-in confirmed'
+                    kind = 'split-handed-in'
             elif verb == 'drop':
                 changes.update(state='closing' if not row.get('unresolved') else 'uncertain',
                                lease_gone=True, lease_status='gone', reason='official drop confirmed')
                 kind = 'drop-confirmed'
+        elif split:
+            reason = payload.get('refused') or result['failure'] or 'unknown failure'
+            state = 'halted' if reason in {'not-holder', 'task-settled'} else row['state']
+            changes.update(state='uncertain' if row.get('unresolved') else state,
+                           reason=f'native split failed: {reason}')
+            if reason in {'not-holder', 'task-settled'}:
+                changes['lease_status'] = 'unknown'
+            kind = 'split-failed'
         elif payload.get('refused') in {'not-holder', 'task-settled'}:
             changes.update(state='halted' if not row.get('unresolved') else 'uncertain',
                            reason='official action reports lease loss', lease_status='unknown')
@@ -928,9 +993,8 @@ class Supervisor:
             row = self._row(agent, aid)
             jobs = self.operations.get(aid, {})
             action = jobs.get('action')
-            if (self.stop.is_set() or row['state'] not in ('ready', 'launching', 'running')
-                    or row.get('unresolved') or row['until'] <= _ms() or 'control' in jobs
-                    or (action is not None and action.kind in ('drop', 'say'))
+            if (self.stop.is_set() or not _renewable(row, action)
+                    or row['until'] <= _ms() or 'control' in jobs
                     or row.get('renew_attempted') == row['until']):
                 return
             old = row['until']
@@ -947,13 +1011,14 @@ class Supervisor:
                     result = {**result, 'failure': 'result-identity-mismatch', 'uncertain': True}
                 else:
                     changes.update(until=until, lease_since_ms=_ms())
+            lease_refused = p.get('refused') in {'not-holder', 'task-settled'}
             if result['uncertain']:
                 changes.update(state='uncertain', reason='uncertain renewal; exact official readback required')
-            elif p.get('refused') in {'not-holder', 'task-settled'}:
+            elif lease_refused and not (row['state'] == 'submitted' and row.get('receipt_kind') == 'split'):
                 changes.update(state='halted' if not row.get('unresolved') else 'uncertain',
                                reason='official renew reports lease loss')
             row = self._complete(agent, row, 'renew', result, 'renew-result', retain=result['uncertain'], **changes)
-            if row['state'] in ('halted', 'uncertain'):
+            if row['state'] == 'uncertain' or (row['state'] == 'halted' and lease_refused):
                 self._stop_worker(aid)
 
     async def _status(self, agent, aid, job):
@@ -975,7 +1040,7 @@ class Supervisor:
                 if stage in _TERMINAL_STAGES:
                     kind = 'verdict'
         if (epoch == row.get('lease_epoch', 0) and task is not None and 'control' not in self.operations.get(aid, {})
-                and not any(op['args'][0] in ('drop', 'submit', 'renew', 'say')
+                and not any(op['args'][0] in _LEASE_MUTATIONS
                             for op in row.get('pending', {}).values())):
             if held is None:
                 changes['lease_status'] = 'unknown'
@@ -1094,21 +1159,30 @@ class Supervisor:
         changes = {}
         for op_id, op in unresolved.items():
             verb = op['args'][0]
+            split = _split_add(op['args'])
             if verb == 'wait' and exact > _ms() and len(held) == 1 and not row.get('lease_gone'):
                 resolved.append(op_id)
                 changes.update(task=task, until=exact, lease_status='held')
             elif verb == 'renew' and exact > op['old_until'] and not row.get('lease_gone'):
                 resolved.append(op_id)
                 changes.update(until=exact, lease_status='held')
-            elif verb == 'submit' and _hash(op.get('judge_bytes')):
-                matched = {h['receipt']['id']: h for h in _handins(result, task)
+            elif (verb == 'submit' or split) and _hash(op.get('judge_bytes')):
+                if split and (op.get('task') != task or op['args'][1] != task
+                              or op.get('candidate_sha256') != op['judge_bytes']):
+                    continue
+                receipt_kind = 'split' if split else 'proof'
+                matched = {h['receipt']['id']: h for h in _handins(result, task, exact_cause=split)
                            if _hash(h['receipt'].get('id')) and h['receipt'].get('bytes') == op['judge_bytes']
-                           and h['receipt'].get('kind') == 'proof' and type(h['receipt'].get('at')) is int
+                           and h['receipt'].get('kind') == receipt_kind
+                           and (not split or h['receipt'].get('task', task) == task)
+                           and type(h['receipt'].get('at')) is int
                            and h['receipt']['at'] >= op['started_ms']}
                 if len(matched) == 1:
                     receipt, hand = matched.popitem()
                     resolved.append(op_id)
                     changes.update(receipt=receipt, stage=hand.get('stage'), submitted=hand['receipt']['at'] / 1000)
+                    if split:
+                        changes['receipt_kind'] = 'split'
             elif verb == 'drop' and task not in held:
                 recent = result['payload'].get('recent', [])
                 matching = [r for r in recent if isinstance(r, dict) and r.get('task') == task
@@ -1120,6 +1194,9 @@ class Supervisor:
         if not resolved:
             raise ValueError('readback could not positively correlate an unresolved mutation; fence remains')
         remaining = {k: op for k, op in unresolved.items() if k not in resolved}
+        if changes.get('receipt_kind') == 'split':
+            # The native hand-in follows the checker; an exact receipt proves it reached that point.
+            changes['check_cleanup_unknown'] = any(_checker_args(op['args']) for op in remaining.values())
         state = ('uncertain' if remaining else 'submitted' if changes.get('receipt', row.get('receipt'))
                  else 'closing' if changes.get('lease_gone', row.get('lease_gone')) else 'halted')
         self._save(agent, row, 'reconciled', {'resolved_operations': resolved}, unresolved=remaining,
@@ -1155,13 +1232,13 @@ class Supervisor:
             pending = row.get('pending', {})
             if pending:
                 unresolved = {**row.get('unresolved', {}), **{op['id']: op for op in pending.values()}}
-                check_unknown = any(op['args'][0] == 'check' for op in unresolved.values())
+                check_unknown = any(_checker_args(op['args']) for op in unresolved.values())
                 row = self._save(agent, row, 'recovered-uncertainty', uncertainty_observed=False,
                                  pending={}, unresolved=unresolved, state='uncertain',
                                  reason='owner restarted with unfinished mutation',
                                  check_cleanup_unknown=check_unknown)
                 if check_unknown:
-                    self._event(agent, aid, 'check-cleanup-unknown', reason='unfinished check recovered')
+                    self._event(agent, aid, 'check-cleanup-unknown', reason='unfinished checker operation recovered')
             elif row['state'] == 'taking' and row.keys() == {'state', 'admission', 'generation', 'started_ns'}:
                 # Only an untouched reservation proves no durable wait intent was written.
                 row = self._save(agent, row, 'admission-not-started', state='idle')
@@ -1191,12 +1268,16 @@ class Supervisor:
                                       'uncertain': True}, 'operation-uncertain', retain=True, uncertainty_observed=False,
                                      state='uncertain', reason='unfinished operation has no live owner job')
             state = row['state']
-        if state in ('ready', 'launching', 'running') and row.get('until', 0) <= _ms():
+        action = jobs.get('action')
+        if ((state in ('ready', 'launching', 'running') or (state == 'halted' and _renewable(row, action)))
+                and row.get('until', 0) <= _ms()):
             row = self._save(agent, row, 'worker-halted', state='halted', reason='recorded lease expired',
                              lease_status='unknown')
             self._stop_worker(aid)
             state = row['state']
-        if state in ('closing', 'submitted', 'uncertain', 'finding-recorded', 'finding-screening') or row.get('lease_gone'):
+        if (state in ('closing', 'submitted', 'uncertain', 'finding-recorded', 'finding-screening')
+                or row.get('lease_gone')
+                or (state == 'halted' and not _renewable(row, action))):
             broker = self.servers.get(aid)
             # Let the mutation reply drain, but do not let status or idle readers pin a terminal worker.
             if state == 'uncertain' or broker is None or broker.action_connection is None:
@@ -1224,12 +1305,11 @@ class Supervisor:
             if (now - log.stat().st_mtime > self.config_values['stall_seconds']
                     and now - row.get('last_alert', 0) > 300):
                 row = self._save(agent, row, 'stalled-worker-alert', last_alert=now)
-        if state in ('ready', 'launching', 'running') and not row.get('unresolved'):
+        if _renewable(row, action):
             until = row['until']
-            action = jobs.get('action')
             lead = min(120_000, max(500, (until - row.get('lease_since_ms', until - 240_000)) // 2))
             if (0 < until - _ms() <= lead and until != row.get('renew_attempted') and 'renew' not in jobs
-                    and 'control' not in jobs and (action is None or action.kind not in ('drop', 'say'))):
+                    and 'control' not in jobs):
                 self._start(agent, aid, 'renew', 'renew', lambda job: self._renew(agent, aid, job))
         if (row.get('task') and state not in ('ready', 'idle', 'closed', 'review', 'taking')
                 and 'status' not in jobs and 'control' not in jobs

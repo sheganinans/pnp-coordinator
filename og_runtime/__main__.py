@@ -33,7 +33,7 @@ def metrics(root):
     with database(root) as db:
         for at, kind, raw in db.execute('SELECT at,kind,data FROM events ORDER BY seq'):
             data = json.loads(raw)
-            if kind == 'handed-in':
+            if kind in ('handed-in', 'split-handed-in'):
                 task = data.get('admission') or data.get('task')
                 if task and task not in submitted:
                     submitted.add(task)
@@ -153,10 +153,14 @@ def main():
             emitted = False
             for seq, at, agent, kind, data in rows:
                 cursor = seq
-                completed_without_worker = (kind in {'check-result', 'candidate-checked'}
-                                            and json.loads(data).get('state') == 'halted')
+                completion = kind in {'check-result', 'candidate-checked', 'split-failed', 'split-handed-in'}
+                details = json.loads(data) if completion else None
+                completed_without_worker = (details is not None and
+                                            (details.get('state') == 'halted' or
+                                             kind == 'split-handed-in' and details.get('previous_state') == 'halted'))
                 if args.verb == 'events' or completed_without_worker or kind in {'stalled-worker-alert', 'worker-halted', 'worker-exited', 'admission-uncertain', 'admission-error', 'admission-review', 'recovered-uncertainty', 'check-cleanup-unknown', 'owner-error', 'launch-failed', 'verdict', 'service-error', 'control-refused'}:
-                    print(json.dumps({'seq': seq, 'at': at, 'agent': agent, 'kind': kind, 'data': json.loads(data)}), flush=True)
+                    print(json.dumps({'seq': seq, 'at': at, 'agent': agent, 'kind': kind,
+                                      'data': details if details is not None else json.loads(data)}), flush=True)
                     emitted = True
             if args.verb == 'events' or emitted:
                 break

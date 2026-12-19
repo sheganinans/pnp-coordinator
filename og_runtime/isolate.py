@@ -18,17 +18,19 @@ import uuid
 _STORE = Path('/nix/store')
 _SYSTEM_BIN = Path('/run/current-system/sw/bin')
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_CHECK_WAIT = (
-    ' Run proofctl check FILE with bash async: true and timeout: 0, then wait for that result before submitting. '
+_ACTION_WAIT = (
+    ' Run both proofctl check FILE and proofctl submit FILE with bash async: true and timeout: 0. '
+    'For a proof, await the check result before submitting. For a certified split JSON, submit directly: '
+    'native og checks and hands it in together. Await the submit result as well. '
     'A lost wait is not permission to repeat a mutation; inspect proofctl status instead.'
 )
 _START = (
     'Complete this exact assigned task. Read assignment.txt and all pack context first. Use proofctl for task actions.'
-    + _CHECK_WAIT
+    + _ACTION_WAIT
 )
 _RESUME = (
     'Continue this exact assigned task from the retained session. Verify the lease with proofctl status before working.'
-    + _CHECK_WAIT
+    + _ACTION_WAIT
 )
 
 

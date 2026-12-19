@@ -23,8 +23,8 @@ def main():
             sock.settimeout(5)
             sock.connect(os.environ.get('PROOF_SOCKET', '/ipc/owner.sock'))
             sock.sendall(json.dumps(request).encode() + b'\n')
-            # A check may wait in the owner's queue before its checker deadline starts.
-            sock.settimeout(None if args.verb == 'check' else 7600)
+            # A check or split submit may queue before its native deadline starts.
+            sock.settimeout(None if args.verb in ('check', 'submit') else 7600)
             with sock.makefile('rb') as incoming:
                 data = incoming.readline(_REPLY_LIMIT + 1)
         if len(data) > _REPLY_LIMIT or not data.endswith(b'\n'):
