@@ -86,6 +86,8 @@ Each wait keeps its own durable intent and uncertainty fence.
 background waiter to the operator session; completion forces a turn. Read and
 handle its exact event, then rearm from the last consumed sequence. A journal
 event or a TUI label alone is not a delivered alert.
+Check completion also wakes the operator when the owning worker has exited,
+so a retained pass can be handed in before its lease expires without rechecking.
 
 Raw command stdout/stderr are retained privately with bounded head/tail previews.
 Events are sequence-indexed; metrics distinguish local checking from official
@@ -186,7 +188,7 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or

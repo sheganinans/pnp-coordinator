@@ -153,7 +153,9 @@ def main():
             emitted = False
             for seq, at, agent, kind, data in rows:
                 cursor = seq
-                if args.verb == 'events' or kind in {'stalled-worker-alert', 'worker-halted', 'worker-exited', 'admission-uncertain', 'admission-error', 'admission-review', 'recovered-uncertainty', 'check-cleanup-unknown', 'owner-error', 'launch-failed', 'verdict', 'service-error', 'control-refused'}:
+                completed_without_worker = (kind in {'check-result', 'candidate-checked'}
+                                            and json.loads(data).get('state') == 'halted')
+                if args.verb == 'events' or completed_without_worker or kind in {'stalled-worker-alert', 'worker-halted', 'worker-exited', 'admission-uncertain', 'admission-error', 'admission-review', 'recovered-uncertainty', 'check-cleanup-unknown', 'owner-error', 'launch-failed', 'verdict', 'service-error', 'control-refused'}:
                     print(json.dumps({'seq': seq, 'at': at, 'agent': agent, 'kind': kind, 'data': json.loads(data)}), flush=True)
                     emitted = True
             if args.verb == 'events' or emitted:
