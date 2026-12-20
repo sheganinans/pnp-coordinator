@@ -252,6 +252,22 @@ For an operator-ended run use the supported `no-time` reason with the factual
 closeout context; do not invent reason codes. A schema refusal confirms no
 release and permits a corrected request, not a claim of success.
 
+Before choosing resume versus release, inspect the retained worker's latest
+explicit closeout intent and the definite action result. A drop rejected as
+`action-busy` confirms that no release was attempted; it is not a queued release.
+If that worker requested unresolved closeout, honor it through guarded release
+after the action drains and fresh lease readback succeeds, rather than blindly
+restarting the abandoned route. Do not interrupt a subsequently resumed worker
+based on an older intent, replay an uncertain mutation, or treat receipt absence
+as proof of failure.
+
+Distinguish the coordinator FIFO, a started native-client call, and actual
+checker-container execution. A pending action alone proves none of the latter
+two. The owner refuses resume/release controls while action or renewal work is
+active; do not occupy a control lane waiting for it, because that suppresses
+renewal. Adopt a healthy in-flight check, preserve its result and exact bytes,
+then act promptly on its confirmed outcome and the worker's current intent.
+
 A blocked slot must be diagnosed promptly without draining unrelated work.
 An exited worker can still have a native check or split submission in flight;
 the owner can renew its live lease while that operation runs, not once the
