@@ -136,8 +136,11 @@ owner liveness. It contains no task or lease IDs, credentials, or raw payloads.
 
 New worker generations carry completion-first guidance: early discriminating
 checks, useful bounded specialists, exact-match evidence reuse, and prompt
-honest closeout. A certified split must materially simplify a credible route;
-it is not counted as a completed proof of its parent.
+honest closeout. Before choosing a certified split, test the first load-bearing
+premise of a plausible full-answer route, or identify why no such route is
+available. Use a split only if a full answer is not feasible on this run and
+the children are materially easier and advance a credible completion route.
+A split is not counted as a completed proof of its parent.
 This adds no checker bypass, cut ban, timing hold, tool capability or budget.
 Scope screening and current official rules remain authoritative. Activating
 this guidance changes new admissions only; held work keeps its frozen generation.

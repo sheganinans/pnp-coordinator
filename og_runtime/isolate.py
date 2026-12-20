@@ -26,10 +26,12 @@ _ACTION_WAIT = (
 )
 _WORKFLOW = (
     ' For permitted proof tasks, pursue a concrete route to a complete proof or refutation of the exact statement. '
-    'Test the first load-bearing premise with the cheapest bounded diagnostic before expensive checks. '
-    'A lemma or near-witness is not completion. Use certified splits when their children are materially easier '
-    'and advance a credible completion route; choose the smallest useful fanout within all native limits, '
-    'not just the pack maximum. A certified cut is not a completed proof of the original task. '
+    'Test its first load-bearing premise with the cheapest bounded diagnostic before expensive checks or choosing a split. '
+    'Use a certified split only if a full answer is not feasible on this run: identify the failed premise or other '
+    'concrete blocker. If there is no plausible full-answer route to test, identify why rather than running a token check. '
+    'Split only if the children are materially easier and advance a credible completion route; choose the smallest '
+    'useful fanout within all native limits, not just the pack maximum. '
+    'A lemma, near-witness, or certified cut is not a completed answer to the original task. '
     'Use specialists for bounded independent checks that can change your next decision; '
     'keep proofctl mutations with the parent. '
     'Reuse prior evidence only after matching the exact task, mode, hypotheses and pin; '
