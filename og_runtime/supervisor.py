@@ -44,6 +44,8 @@ _TERMINAL_STAGES = {'proved', 'passed', 'accepted', 'refuted', 'rejected', 'with
 _RETAINED = {'files-pending', 'draft-not-writable'}
 _LEASE_MUTATIONS = {'wait', 'drop', 'renew', 'submit', 'say', 'add'}
 _CHECKER_JOBS = {'check', 'add'}  # add is only used for native --split.
+_DEFAULT_PROOF_CHECK_BURST = 3
+_MAX_PROOF_CHECK_BURST = 64
 
 
 def _ms():
@@ -329,11 +331,13 @@ class Supervisor:
         self.children = {}
         self.config_values = {'slots': 1, 'armed': False, 'checker_slots': 8,
                               'admission_slots': _DEFAULT_ADMISSION_SLOTS,
+                              'proof_check_burst': _DEFAULT_PROOF_CHECK_BURST,
                               'stall_seconds': 900, 'status_seconds': 30}
         self.config_error = None
         self.generation_unavailable = False
         self.cursor = 0
-        self.check_queue = []
+        self.check_queue: list[tuple[str, bool]] = []
+        self._proof_check_streak = 0
         self.checks_running = 0
 
     def config(self):
@@ -350,6 +354,10 @@ class Supervisor:
             if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
                 raise ValueError(f'{name} must be a positive integer' + (f' at most {maximum}' if maximum else ''))
             result[name] = value
+        burst = config.get('proof_check_burst', _DEFAULT_PROOF_CHECK_BURST)
+        if type(burst) is not int or not 0 <= burst <= _MAX_PROOF_CHECK_BURST:
+            raise ValueError(f'proof_check_burst must be an integer from 0 to {_MAX_PROOF_CHECK_BURST}')
+        result['proof_check_burst'] = burst
         return result
 
     def _save(self, agent, row, kind, evidence=None, *, uncertainty_observed=True, **changes):
@@ -791,24 +799,39 @@ class Supervisor:
         broker.action_connection = writer
         return await asyncio.shield(job)
 
+    def _next_check_index(self, burst: int) -> int:
+        if burst == 0:
+            return 0
+        prefer_split = self._proof_check_streak >= burst
+        for index, (_, is_split) in enumerate(self.check_queue):
+            if is_split == prefer_split:
+                return index
+        return 0  # Only the other class is queued.
+
     async def _execute_action(self, agent, aid, channel, args, job, frozen=None, digest=None):
         verb = args[0]
-        checker = _checker_args(args)
+        check_entry = (aid, verb == 'add') if _checker_args(args) else None
         checked = False
         enqueued = None
         retain_file = False
         try:
-            if checker:
+            if check_entry is not None:
                 enqueued = time.monotonic()
-                self.check_queue.append(aid)
+                self.check_queue.append(check_entry)
                 self._event(agent, aid, 'check-queued', position=len(self.check_queue))
                 while True:
                     self._live_action(agent, aid, worker=True)
                     unknown = sum(bool(row.get('check_cleanup_unknown')) for row in self.rows.values())
-                    if (self.check_queue[0] == aid
-                            and self.checks_running + unknown < self.config_values['checker_slots']):
-                        self.check_queue.pop(0)
-                        break
+                    if self.checks_running + unknown < self.config_values['checker_slots']:
+                        burst = self.config_values['proof_check_burst']
+                        index = self._next_check_index(burst)
+                        if self.check_queue[index] == check_entry:
+                            self.check_queue.pop(index)
+                            if check_entry[1]:
+                                self._proof_check_streak = 0
+                            else:
+                                self._proof_check_streak = min(self._proof_check_streak + 1, burst)
+                            break
                     await asyncio.sleep(0.25)
                 self.checks_running += 1
                 job.activity['check'].running = True
@@ -831,9 +854,9 @@ class Supervisor:
         finally:
             if checked:
                 self.checks_running -= 1
-            if checker:
-                if aid in self.check_queue:
-                    self.check_queue.remove(aid)
+            if check_entry is not None:
+                if check_entry in self.check_queue:
+                    self.check_queue.remove(check_entry)
                 if enqueued is not None:
                     self._event(agent, aid, 'check-finished', elapsed_seconds=time.monotonic() - enqueued)
             if frozen is not None and not retain_file:
@@ -1391,6 +1414,7 @@ class Supervisor:
             self.config_error = str(exc)
         else:
             self.config_error = None
+            self._proof_check_streak = min(self._proof_check_streak, self.config_values['proof_check_burst'])
         for agent, row in list(self.rows.items()):
             try:
                 self._service(agent, row)

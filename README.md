@@ -75,10 +75,11 @@ python3 -m og_runtime --root "$STATE" events --after 0 --count 100
 ```
 
 Set `armed` in the atomic config only when authorized. It gates new admission,
-not existing-task servicing. Update `slots`, `checker_slots` and `admission_slots`
-by writing a complete temporary JSON file and atomically replacing `config.json`.
-Do not restart the supervisor for these changes. `admission_slots` defaults to
-eight (range 1–64); concurrent native waits also consume the worker-slot limit.
+not existing-task servicing. Update `slots`, `checker_slots`, `admission_slots`
+and `proof_check_burst` by writing a complete temporary JSON file and atomically
+replacing `config.json`. Do not restart the supervisor for these changes.
+`admission_slots` defaults to eight (range 1–64); concurrent native waits also
+consume the worker-slot limit.
 Lowering a limit gates future starts, never cancels an existing wait or lease.
 Each wait keeps its own durable intent and uncertainty fence.
 
@@ -165,8 +166,16 @@ visible for operator reconciliation, without an automatic replay.
 Run both `proofctl check FILE` and `proofctl submit FILE` with bash
 `async: true, timeout: 0`, and await their results. For an ordinary proof, await
 the check before submitting. There is no client deadline after sending either
-request. Native checks and split submissions share the checker queue and slots;
-the owner bounds native execution, not queue time. A lost reply is not a failed
+request. Ordinary proof checks and certified split submissions share the checker
+queue and slots. When both types are queued, ordinary checks go first until
+`proof_check_burst` consecutive ordinary checks have started; then the oldest
+queued split goes next and resets the streak. Each type stays FIFO. The setting
+defaults to three and accepts integers from 0 to 64. Set it to `0` to restore
+FIFO across both types and clear the streak. Priority applies only to calls
+still queued by the supervisor: it cannot preempt native work already started
+or bypass `og`'s independent physical checker cap.
+
+The owner bounds native execution, not queue time. A lost reply is not a failed
 check or a reason to replay a mutation. Status remains available and reports the
 active action and successfully checked proof digest. Duplicate mutations receive
 an explicit busy response; they are not executed.
@@ -183,10 +192,12 @@ in-place source overwrite.
 
 The current engine's shutdown stops leads and cancels outstanding native work;
 recovery also stops surviving leads. Do not restart it underneath active checks.
-For an engine cutover, gate only new intake, let productive leads/checks and
-mutations finish, account for retained uncertainty, then switch the exact service
-checkout and restore the prior arm state. A worker-generation promotion alone
-does not install an engine fix.
+For an engine cutover, gate only new intake, let productive leads, checks and
+mutations finish, and account for retained uncertainty. Then switch only the
+supervisor service to the staged checkout and restore the prior arm state.
+A worker-generation promotion alone does not install an engine fix.
+Installing priority requires this one-time engine cutover. Afterward, tune it
+or roll back to FIFO with `proof_check_burst` alone; neither requires a restart.
 
 The 19 Dec 2026 live qualification on og 2.3.32 exposed identical task/expiry
 responses to concurrent named-agent waits, followed by missing-lease readbacks.
@@ -253,7 +264,7 @@ the runtime CLI plus its finite alert receiver for operations.
 ## Verification
 
 ```sh
-python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts test_og_split test_og_feedback test_og_feedback_cli
+python3 -m unittest -v test_og_runtime test_og_adoption test_og_intake test_og_broker test_og_telemetry test_og_release test_og_alerts test_og_split test_og_check_priority test_og_feedback test_og_feedback_cli
 ```
 
 These are isolated fake-client regressions, not live provider, hub, checker or

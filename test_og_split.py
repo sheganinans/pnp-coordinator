@@ -33,13 +33,13 @@ def _native(verb, task=_TASK, **fields):
             'payload': {'ok': True, 'verb': verb, 'cause': 'pnp', 'task': task, **fields}}
 
 
-def _split_ack(**receipt_fields):
-    return _native('add', stage='queued', receipt={
+def _split_ack(task=_TASK, /, **receipt_fields):
+    return _native('add', task, stage='queued', receipt={
         'kind': 'split', 'id': _RECEIPT, 'bytes': _SPLIT_DIGEST, **receipt_fields,
     })
 
 
-class SplitBrokerTests(unittest.IsolatedAsyncioTestCase):
+class _SplitBrokerFixture:
     async def asyncSetUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'owner'
         self.owner = Supervisor(root, root / 'og-home', root / 'config.json')
@@ -53,9 +53,6 @@ class SplitBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.owner.renew_limit = asyncio.Semaphore(1)
         self.owner.status_limit = asyncio.Semaphore(1)
         self.native = self.owner._call = AsyncMock(side_effect=AssertionError('unexpected native command'))
-        self.work = await self.admit(_AGENT, _ADMISSION, _TASK)
-        (self.work / _SPLIT_FILE).write_bytes(_SPLIT)
-        (self.work / 'answer.lean').write_bytes(_LEAN)
 
     async def admit(self, agent, aid, task):
         self.owner._save(agent, {}, 'fixture-admission', admission=aid,
@@ -103,6 +100,14 @@ class SplitBrokerTests(unittest.IsolatedAsyncioTestCase):
             return await self.reply(reader)
         finally:
             await self.close_client(writer)
+
+
+class SplitBrokerTests(_SplitBrokerFixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.work = await self.admit(_AGENT, _ADMISSION, _TASK)
+        (self.work / _SPLIT_FILE).write_bytes(_SPLIT)
+        (self.work / 'answer.lean').write_bytes(_LEAN)
 
     def row(self):
         return self.owner.journal.rows()[_AGENT]
@@ -160,9 +165,9 @@ class SplitBrokerTests(unittest.IsolatedAsyncioTestCase):
             split_reader, _ = await self.send('submit', file=_SPLIT_FILE)
 
             async def wait_queued():
-                while _ADMISSION not in self.owner.check_queue:
+                while (_ADMISSION, True) not in self.owner.check_queue:
                     self.assertFalse(split_started.is_set(), 'split bypassed the occupied checker slot')
-                    await asyncio.sleep(0.01)
+                    await asyncio.sleep(0)
 
             await asyncio.wait_for(wait_queued(), _WAIT)
             status = await self.request('status')
