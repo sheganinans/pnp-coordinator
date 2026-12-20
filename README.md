@@ -146,6 +146,14 @@ This adds no checker bypass, cut ban, timing hold, tool capability or budget.
 Scope screening and current official rules remain authoritative. Activating
 this guidance changes new admissions only; held work keeps its frozen generation.
 
+The worker sandbox mounts its private workspace `.tmp` directory at `/tmp`.
+Temporary data is file-backed rather than charged to a per-worker tmpfs, and
+it survives a resume in the same workspace. Keep free space and inodes on the
+workspace filesystem for both active scratch and retained work: scratch can
+now consume disk space and compete for disk I/O. Do not clear scratch needed
+by live or retained workers. This does not change the official checker image,
+resource limits, or native concurrency gates.
+
 `proofctl submit FILE` follows the task's verifier. An ordinary proof requires
 a successful check of the exact bytes. A certified split is recognized by
 `"og_split": 1` in the frozen JSON, regardless of the source filename. Submit
@@ -199,6 +207,10 @@ check, publication and resumed session keep their original generation. Capacity
 and uncertainty remain account-wide under the same sole owner. Old generations
 retire from admission routing immediately; retain their files and bindings for
 all live or retained work. Never overwrite a running generation's files.
+
+Roll out or roll back worker scratch changes with this same no-drain selector
+switch. Only new admissions switch launchers; existing and resumed work keep
+their original generation and scratch behavior.
 
 Do not hold intake waiting for a worker-generation rollout. Supervisor engine
 changes are a different boundary: stage a separate runtime release, never

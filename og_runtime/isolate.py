@@ -69,7 +69,7 @@ def _directory(path):
 @contextmanager
 def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thinking,
             service_tier, restore=None):
-    """Yield the sandbox argv and profile copy descriptors for exec."""
+    """Yield the sandbox argv and descriptors to inherit across exec."""
     mounts = [Path(value).resolve(strict=True) for value in (workspace, ipc, closure, profile)]
     work, ipc, closure, profile = mounts
     home = Path.home().resolve()
@@ -85,7 +85,8 @@ def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thin
         raise ValueError('system tool directory must resolve inside the Nix store')
     proofctl = Path(__file__).resolve().with_name('proofctl')
 
-    for directory in (work / 'closure', work / 'sessions', work / '.home'):
+    scratch = work / '.tmp'
+    for directory in (work / 'closure', work / 'sessions', work / '.home', scratch):
         _directory(directory)
     if restore is not None:
         session = Path(restore)
@@ -95,6 +96,9 @@ def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thin
             raise ValueError('--restore requires a regular session file (not a symlink)')
 
     with ExitStack() as stack:
+        # Pin the directory so a workspace rename cannot redirect the bind.
+        scratch_fd = os.open(scratch, _DIR_FLAGS)
+        stack.callback(os.close, scratch_fd)
         profile_fd = os.open(profile, _DIR_FLAGS)
         stack.callback(os.close, profile_fd)
         names = set(os.listdir(profile_fd))
@@ -112,7 +116,7 @@ def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thin
         args = [str(bwrap), '--die-with-parent', '--new-session', '--unshare-all',
                 '--unshare-user', '--disable-userns', '--share-net', '--cap-drop', 'ALL',
                 '--ro-bind', str(_STORE), str(_STORE), '--proc', '/proc', '--dev', '/dev',
-                '--tmpfs', '/tmp',
+                '--bind', f'/proc/self/fd/{scratch_fd}', '/tmp',
                 '--symlink', str(system_bin), '/bin', '--symlink', str(system_bin), '/usr/bin',
                 '--bind', str(work), '/work', '--ro-bind', str(ipc), '/ipc',
                 '--ro-bind', str(closure), '/work/closure',
@@ -143,7 +147,7 @@ def command(*, bwrap, workspace, ipc, closure, profile, omp, python, model, thin
         config_file.write(json.dumps(config).encode())
         config_file.flush()
         config_file.seek(0)
-        inherit = [config_file.fileno()]
+        inherit = [config_file.fileno(), scratch_fd]
         args += ['--perms', '0600', '--file', str(config_file.fileno()), '/model-profile/config.yml']
 
         args += ['--', str(omp), '--print', '--mode', 'json', '--wait-async', '--no-extensions',
