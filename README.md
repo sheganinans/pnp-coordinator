@@ -183,12 +183,26 @@ an explicit busy response; they are not executed.
 ## Hot reload and rollback
 
 Register a new immutable generation (`init` with the new pinned inputs, or
-`register MANIFEST.json`), then activate its ID. New admissions select it;
-in-flight admissions and held tasks keep their original generation.
-`rollback GENERATION` changes future admissions only. Keep every generation
-referenced by a retained admission. Do not replace a running generation's files.
-Supervisor engine changes use a separately staged runtime release, not an
-in-place source overwrite.
+`register MANIFEST.json`). Spill over slots without gating intake or restarting
+the owner, broker, workers, or checkers:
+
+```sh
+python3 -m og_runtime --root "$STATE" activate "$NEW" --expect-current "$OLD"
+# Rollback redirects future admissions only:
+python3 -m og_runtime --root "$STATE" rollback "$OLD" --expect-current "$NEW"
+```
+
+The expected-current check and selector replacement share the generation writer
+lock: a stale rollout fails without replacing a newer selection. New reservations
+select the new generation; an already-acquiring reservation, held task, renewal,
+check, publication and resumed session keep their original generation. Capacity
+and uncertainty remain account-wide under the same sole owner. Old generations
+retire from admission routing immediately; retain their files and bindings for
+all live or retained work. Never overwrite a running generation's files.
+
+Do not hold intake waiting for a worker-generation rollout. Supervisor engine
+changes are a different boundary: stage a separate runtime release, never
+overwrite the running owner or claim selector activation replaced its engine.
 
 The current engine's shutdown stops leads and cancels outstanding native work;
 recovery also stops surviving leads. Do not restart it underneath active checks.

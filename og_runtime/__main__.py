@@ -88,7 +88,9 @@ def main():
     reg = commands.add_parser('register')
     reg.add_argument('manifest', type=Path)
     for name in ('activate', 'rollback'):
-        commands.add_parser(name).add_argument('generation')
+        select = commands.add_parser(name)
+        select.add_argument('generation')
+        select.add_argument('--expect-current', help='reject a stale concurrent promotion or rollback')
     run = commands.add_parser('run')
     run.add_argument('--og-home', required=True)
     run.add_argument('--config', required=True)
@@ -157,8 +159,10 @@ def main():
         generation = GenerationStore(root / 'generations').register(**manifest)
         print(generation.id)
     elif args.verb in ('activate', 'rollback'):
-        getattr(GenerationStore(root / 'generations'), args.verb)(args.generation)
-        print(json.dumps({'future_admissions_generation': args.generation}))
+        getattr(GenerationStore(root / 'generations'), args.verb)(
+            args.generation, expected_current=args.expect_current)
+        print(json.dumps({'future_admissions_generation': args.generation,
+                          'held_admissions': 'unchanged', 'owner_restart': False}))
     elif args.verb == 'run':
         owner = Supervisor(root, args.og_home, args.config)
         for sig in (signal.SIGINT, signal.SIGTERM):

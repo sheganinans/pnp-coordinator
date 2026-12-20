@@ -237,15 +237,21 @@ class GenerationStore:
         with self._directory() as fd:
             return self._get(fd, generation_id)
 
-    def activate(self, generation_id: str) -> Generation:
-        """Select a verified generation for future admissions only."""
+    def activate(self, generation_id: str, *, expected_current: str | None = None) -> Generation:
+        """Select future admissions, optionally rejecting a stale rollout."""
+        if expected_current is not None:
+            _digest(expected_current)
         with self._directory(write=True) as fd:
             generation = self._get(fd, generation_id)
+            if expected_current is not None:
+                current = self._read(fd, "active")
+                if current != expected_current.encode("ascii"):
+                    raise ValueError("active generation changed; rollout was not applied")
             self._write(fd, "active", generation_id.encode("ascii"), replace=True)
             return generation
 
-    def rollback(self, generation_id: str) -> Generation:
-        return self.activate(generation_id)
+    def rollback(self, generation_id: str, *, expected_current: str | None = None) -> Generation:
+        return self.activate(generation_id, expected_current=expected_current)
 
     def _selected(self, fd: int, name: str) -> Generation | None:
         record = self._read(fd, name)
