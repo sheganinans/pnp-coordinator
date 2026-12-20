@@ -132,6 +132,16 @@ Treat an absent sample or one older than 20 seconds as unavailable or stale.
 Reading this file does not enqueue work, call the hub, or establish continuous
 owner liveness. It contains no task or lease IDs, credentials, or raw payloads.
 
+## Worker flow
+
+New worker generations carry completion-first guidance: early discriminating
+checks, useful bounded specialists, exact-match evidence reuse, and prompt
+honest closeout. A certified split must materially simplify a credible route;
+it is not counted as a completed proof of its parent.
+This adds no checker bypass, cut ban, timing hold, tool capability or budget.
+Scope screening and current official rules remain authoritative. Activating
+this guidance changes new admissions only; held work keeps its frozen generation.
+
 `proofctl submit FILE` follows the task's verifier. An ordinary proof requires
 a successful check of the exact bytes. A certified split is recognized by
 `"og_split": 1` in the frozen JSON, regardless of the source filename. Submit
@@ -198,6 +208,10 @@ existing owner. Inspect events for confirmation: queued is never confirmed.
 Resume requires exact fresh lease readback and an unambiguous retained session.
 Release uses the official reason and preserves evidence. Unknown mutations
 remain fenced until exact upstream evidence resolves their outcome.
+For an operator-ended run use the supported `no-time` reason with the factual
+closeout context; do not invent reason codes. A schema refusal confirms no
+release and permits a corrected request, not a claim of success.
+
 A blocked slot must be diagnosed promptly without draining unrelated work.
 An exited worker can still have a native check or split submission in flight;
 the owner can renew its live lease while that operation runs, not once the
@@ -258,6 +272,9 @@ auto/priority returned READY from the actual worker sandbox, and the official
 This is a toolchain/sandbox pass, not a task hand-in verdict.
 The account permits 300 held tasks but only 64 named identities; the rollout
 therefore configures 63 proof slots plus the supervisor identity. Checker
-concurrency hotloads separately; the operator has raised it to 20. Per-checker
-memory ceilings are not reservations, so monitor actual memory pressure and
-completion throughput. Activation remains the private config's `armed` value.
+concurrency hotloads separately; the operator has raised it to 20 native calls.
+The official 2.3.32 client independently limits local containers to the smaller
+of runtime memory divided by 12 GiB and CPUs divided by two: ten on the qualified
+123.8 GiB, 32-CPU host. Extra calls wait inside `og`, so coordinator running counts
+are not physical execution counts. Audit both queues and completion throughput.
+Activation remains the private config's `armed` value.

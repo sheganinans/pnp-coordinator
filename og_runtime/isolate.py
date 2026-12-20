@@ -24,13 +24,28 @@ _ACTION_WAIT = (
     'native og checks and hands it in together. Await the submit result as well. '
     'A lost wait is not permission to repeat a mutation; inspect proofctl status instead.'
 )
+_WORKFLOW = (
+    ' For permitted proof tasks, pursue a concrete route to a complete proof or refutation of the exact statement. '
+    'Test the first load-bearing premise with the cheapest bounded diagnostic before expensive checks. '
+    'A lemma or near-witness is not completion. Use certified splits when their children are materially easier '
+    'and advance a credible completion route; choose the smallest useful fanout within all native limits, '
+    'not just the pack maximum. A certified cut is not a completed proof of the original task. '
+    'Use specialists for bounded independent checks that can change your next decision; '
+    'keep proofctl mutations with the parent. '
+    'Reuse prior evidence only after matching the exact task, mode, hypotheses and pin; '
+    'never rerun an excluded route unchanged. '
+    'Hand in complete checked bytes promptly and stop after confirmed hand-in. '
+    'If no concrete feasible completion route remains, drop promptly with the evidenced blocker and an honest '
+    'official reason; a timeout or one failed approach is not refutation. '
+    'Do not delay hand-in or closeout for notes or extra partial formalization.'
+)
 _START = (
     'Complete this exact assigned task. Read assignment.txt and all pack context first. Use proofctl for task actions.'
-    + _ACTION_WAIT
+    + _WORKFLOW + _ACTION_WAIT
 )
 _RESUME = (
     'Continue this exact assigned task from the retained session. Verify the lease with proofctl status before working.'
-    + _ACTION_WAIT
+    + _WORKFLOW + _ACTION_WAIT
 )
 
 
